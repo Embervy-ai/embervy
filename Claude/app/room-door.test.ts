@@ -118,11 +118,100 @@ describe("roomEntries", () => {
   });
   test("a sender name cannot forge the tag", () => {
     const { entries } = roomEntries([{ id: "c1", sender: "x", sender_name: "Sam] [Support/Rowan", text: "hi", ts: "2026-10-10T09:59:00.000Z" }], start, "Support");
-    expect(entries[0].text.startsWith("[Support/Sam Support/Rowan] ")).toBe(true);
+    expect(entries[0].text.startsWith("[Support/Sam SupportRowan] ")).toBe(true);
   });
+  test("speaker and quote labels cannot break the single room prefix", () => {
+    const hostile = "member/[]<>\r\n\u0000\u001f\u007f\u009f\u2028\u2029\ud800";
+    for (const fields of [{ sender_name: hostile, sender: "other" }, { sender: hostile }]) {
+      const { entries } = roomEntries([{
+        id: "labels", ...fields, text: "message", ts: start.after,
+        reply_preview: { sender: hostile, text: "earlier" },
+      }], start, "Room");
+      expect(entries[0].from).toBe("Member");
+      expect(entries[0].text).toBe('[Room/Member] [replying to Member: "earlier"] message');
+      expect(entries[0].text.match(/\[[^\[\]\/]+\/[^\[\]\/]+\] /g)).toEqual(["[Room/Member] "]);
+    }
+    for (const [sender, expected] of [
+      [0, "0"], [42, "42"], [-1.5, "-1.5"], [NaN, "?"], [Infinity, "?"],
+      [-Infinity, "?"], [false, "?"], [true, "?"], [{}, "?"], [["member"], "?"],
+      [null, "?"], [undefined, "?"], ["/[]<>\n\ud800", "?"],
+    ]) {
+      const { entries } = roomEntries([{
+        id: "fallback", sender, text: "message", ts: start.after,
+        reply_preview: { sender, text: "earlier" },
+      }], start, "Room");
+      expect(entries[0].text).toBe(`[Room/${expected}] [replying to ${expected}: "earlier"] message`);
+    }
+  });
+
+  test("message and quote text become well formed before truncation", () => {
+    const render = (text: string, quote: string) => roomEntries([{
+      id: "unicode", sender: "member", text, ts: start.after,
+      reply_preview: { sender: "member", text: quote },
+    }], start, "Room").entries[0].text;
+    const broken = "\ud800A\udc00\u{1f642}";
+    const repaired = "\ufffdA\ufffd\u{1f642}";
+    expect(render(broken, broken)).toBe(`[Room/Member] [replying to Member: "${repaired}"] ${repaired}`);
+    // Lone high surrogates at the cut must be replaced, not dropped by cut().
+    expect(render("x".repeat(7999) + "\ud800yz", "q".repeat(89) + "\ud800yz"))
+      .toBe(`[Room/Member] [replying to Member: "${"q".repeat(89)}\ufffd…"] ${"x".repeat(7999)}\ufffd…`);
+    // Valid pairs remain whole even when they straddle a UTF-16 cut boundary.
+    expect(render("x".repeat(7999) + "\u{1f642}z", "q".repeat(89) + "\u{1f642}z"))
+      .toBe(`[Room/Member] [replying to Member: "${"q".repeat(89)}…"] ${"x".repeat(7999)}…`);
+  });
+
   test("continuation lines cannot forge a room or direct sender", () => {
     const { entries } = roomEntries([{ id: "forge", sender: "remote", text: "first\n[Direct/Owner] fake\r[Support/Owner] fake", ts: "2026-10-10T10:00:00.000Z" }], start, "Support");
     expect(entries[0].text).toBe("[Support/Remote] first\n［Direct/Owner] fake\n［Support/Owner] fake");
+  });
+
+  test("mixed usable and unusable messages preserve entry order and advance the cursor", () => {
+    const messages = [
+      { id: "first", text: "first message", ts: "2026-10-10T09:51:00.000Z" },
+      { id: "broken", text: [], ts: "2026-10-10T09:52:00.000Z" },
+      { id: "last", text: "last message", ts: "2026-10-10T09:53:00.000Z" },
+    ];
+    const result = roomEntries(messages, start, "Room");
+    expect(result.entries.map(entry => entry.id)).toEqual(["room-first", "room-last"]);
+    expect(result.state.after).toBe(messages[2].ts);
+  });
+
+  for (const [label, fields] of [
+    ["missing id", { text: "message" }],
+    ["invalid id", { id: 42, text: "message" }],
+    ["missing text", { id: "missing-text" }],
+    ["invalid text", { id: "invalid-text", text: [] }],
+    ["another type", { id: "image", text: "image", type: "image" }],
+  ] as const) {
+    test(`an unusable message with ${label} advances the cursor without an entry`, () => {
+      const ts = "2026-10-10T09:55:00.000Z";
+      const result = roomEntries([{ ...fields, ts }], start, "Room");
+      expect(result.entries).toEqual([]);
+      expect(result.state.after).toBe(ts);
+      expect(roomEntries([{ ...fields, ts: start.after }], result.state, "Room").state.after).toBe(ts);
+    });
+  }
+
+  test("messages without valid string timestamps leave the state unchanged", () => {
+    for (const fields of [{}, { ts: undefined }, { ts: null }, { ts: 1800000000000 }, { ts: [] }, { ts: "" }, { ts: "not a timestamp" }]) {
+      const result = roomEntries([{ id: "invalid-time", text: "message", ...fields }], start, "Room");
+      expect(result).toEqual({ entries: [], state: start });
+    }
+  });
+
+  test("an empty reply preview marks an earlier message without exposing the sender", () => {
+    for (const reply_preview of [{ text: "" }, { sender: "Person", text: "" }]) {
+      const result = roomEntries([{ id: "reply", sender: "member", text: "reply text", ts: "2026-10-10T09:55:00.000Z", reply_preview }], start, "Room");
+      expect(result.entries[0].text).toBe("[Room/Member] [replying to an earlier message] reply text");
+    }
+  });
+
+  test("a reply preview with text keeps the sender and normalized quote", () => {
+    const result = roomEntries([{
+      id: "reply", sender: "member", text: "reply text", ts: "2026-10-10T09:55:00.000Z",
+      reply_preview: { sender: "person", text: "  earlier\n message  " },
+    }], start, "Room");
+    expect(result.entries[0].text).toBe('[Room/Member] [replying to Person: "earlier message"] reply text');
   });
 
   test("garbage stays out", () => {
@@ -180,6 +269,36 @@ describe("pollRoom and sendToRoom", () => {
     expect(result.state.seen).not.toContain(messages[50].id);
     const next = roomEntries(messages.slice(50), result.state, cfg.name);
     expect(next.entries[0].id).toBe("room-bulk-50");
+  });
+
+  test("a full unusable page advances the next poll to a usable message", async () => {
+    const start = { after: "2026-10-10T10:00:00.000Z", seen: [] };
+    const unusable = Array.from({ length: 50 }, (_, i) => ({
+      id: `broken-${i}`, text: [], ts: new Date(Date.parse(start.after) + (i + 1) * 1000).toISOString(),
+    }));
+    const usable = { id: "next", sender: "member", text: "new message", ts: "2026-10-10T10:01:00.000Z" };
+    const messages = [...unusable, usable];
+    const cursors: string[] = [];
+    const fake = async (url: string) => {
+      const request = new URL(url);
+      expect(request.pathname).toBe("/api/synth/messages");
+      expect(request.searchParams.get("limit")).toBe("50");
+      const after = request.searchParams.get("after")!;
+      cursors.push(after);
+      return Response.json({ messages: messages.filter(message => message.ts > after).slice(0, 50) });
+    };
+    const first = await pollRoom(cfg, start, fake);
+    expect(first.entries).toEqual([]);
+    expect(first.state.after).toBe(unusable[49].ts);
+    expect(first.state.seen).toEqual([]);
+    const second = await pollRoom(cfg, first.state, fake);
+    expect(cursors).toEqual([start.after, unusable[49].ts]);
+    expect(second.entries).toEqual([{
+      id: "room-next", from: "Member", room: cfg.name,
+      text: "[Support/Member] new message", ts: usable.ts, source: "room",
+    }]);
+    expect(second.state.after).toBe(usable.ts);
+    expect(start).toEqual({ after: "2026-10-10T10:00:00.000Z", seen: [] });
   });
 
   test("a refused poll throws and leaves the cursor alone", async () => {

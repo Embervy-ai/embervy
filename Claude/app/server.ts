@@ -2605,7 +2605,7 @@ app.post("/api/internal/room/send", async (c) => {
   if (!ROOMS.length) return c.json({ error: "no room" }, 404);
   const body = await c.req.json().catch(() => null);
   const room = body?.room === undefined && ROOMS.length === 1 ? ROOMS[0] : ROOMS.find(room => room.name === body?.room);
-  if (!room) return c.json({ error: "choose a room by name", rooms: ROOMS.map(room => room.name) }, 400);
+  if (!room) return c.json({ error: `choose a room by name. Valid rooms: ${ROOMS.map(room => room.name).join(", ")}`, rooms: ROOMS.map(room => room.name) }, 400);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   if (!text) return c.json({ error: "text required" }, 400);
   const replyTo = typeof body?.reply_to === "string" ? body.reply_to : undefined;

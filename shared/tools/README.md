@@ -63,6 +63,80 @@ returns exit code `0` (PASS) — meaning *the local pieces look healthy*,
 not that everything was verified. Read the `skip` count in the summary
 line for the full picture.
 
+## House ownership inspection and repair
+
+`bun /path/to/house/shared/tools/house-owner-repair.ts check` (or no command)
+inspects ownership without changing anything. The house is found from the
+installed tool, even when `EMBERVY_HOME` is unset; an explicit `EMBERVY_HOME`
+must resolve to that same house. Run the installed copy, not a downloaded
+standalone copy. Linux, Bun, `/proc`, and `/usr/bin/getent` (NSS) are required.
+
+Repair requires two measured facts, not a house-kind marker:
+
+1. **Orphaned owner:** the house directory's non-root uid has **no account in
+   NSS**. An existing non-root account is a refusal, not a repair candidate.
+2. **Root system service:** the configured app unit is loaded in the **system**
+   manager, its `User` is empty or literally `root`, and its resolved
+   `WorkingDirectory` is the house or a directory inside it.
+
+Both `check`/`apply` and the doctor use the same service probe. It reads
+`EMBERVY_APP_SERVICE` from the process environment, otherwise from the house's
+`.env`, as a literal service name (adding `.service` if omitted). There is no
+fallback unit name. The file is never executed or expanded; unrelated keys are
+ignored. The only other selected key is `EMBERVY_SYSTEMD_SCOPE`: `user` in either
+the process environment or house `.env` vetoes repair, even if the other source
+says `system`. This deliberately narrow ownership-probe configuration is shared
+by the doctor and repair tool, rather than using the doctor's general app-env
+and prefix fallbacks described below.
+
+The probe calls `/usr/bin/systemctl --system show` with fixed property arguments,
+a five-second timeout and a bounded output buffer. Missing systemctl/systemd,
+a missing unit, denied access, a timeout, missing properties, a non-root User,
+or an outside/unresolvable WorkingDirectory cannot authorize `apply`. `check`
+prints both measurements (including unit, scope, User and WorkingDirectory) and
+whether `apply` would work for the current effective uid, with the reason if not.
+Only root may apply; there is no bypass flag or test-mode environment switch.
+Newly root-owned houses need no further ownership changes; `apply` is not a resume.
+
+With confirmed service evidence, the doctor warns about orphaned paths with
+path, uid, mode and a reference to manual `check`. If the service evidence cannot
+be read, it says “could not establish how this house runs” in a `SKIP` line,
+without a repair suggestion (not an ownership all-clear). Existing-account ownership gets a cautious warning without a repair
+suggestion. A warning on a parent or code directory alone is not permission to
+change it: this tool never repairs parent folders. These observations do not
+classify a house as resident or sandbox.
+
+```bash
+bun /path/to/house/shared/tools/house-owner-repair.ts check
+# Only after reviewing check and deliberately authorizing the repair, as root:
+bun /path/to/house/shared/tools/house-owner-repair.ts apply
+# Undo a specific recorded operation, as root:
+bun /path/to/house/shared/tools/house-owner-repair.ts back <timestamp>
+```
+
+`apply` changes only the orphan uid and, independently, the house gid if that
+gid has no group entry. It preserves other IDs, does not traverse symlinks or
+other filesystems, never changes modes, and never controls services. Setuid/
+setgid candidates and hard-linked files are listed and skipped; the rest can
+be repaired, but the command then exits nonzero. Keep independent filesystem
+writers idle; this is maintenance, not a defense against hostile concurrent
+root processes.
+
+Before any ownership change, a root-owned 0600 JSON rollback list is durably
+written beneath `/var/lib/embervy-owner-repair/<house-path-hash>/<timestamp>/`
+in root-owned 0700 directories, outside the repaired tree. Paths are encoded
+as base64 bytes, so newlines and non-UTF-8 names round-trip. Keep that directory
+until rollback is no longer needed. `back` reads only that metadata and restores
+recorded IDs on matching, still-root-owned entries with unchanged modes and
+expected ownership; reassigned/replaced entries are skipped and counted. A
+group-only repair on a non-root-owned file is therefore not automatically
+undone. Review skipped entries rather than overwriting their current ownership.
+A second `apply` is not a resume: once the house directory belongs to root it
+will not finish leftover orphan entries. Use `check` and review the rollback
+list before further action. Both limitations are also printed on unsuccessful
+`apply`, including refused operations and caught errors.
+The doctor, installer and updater do not invoke `apply` automatically.
+
 ## Configuration
 
 All via env. Loaded in order:

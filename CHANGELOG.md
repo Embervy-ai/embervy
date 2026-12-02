@@ -2,6 +2,27 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.7 (2026-11-29)
+
+### Repairs
+
+- House ownership: a house set up by an early installer can belong to a numeric user id that has no account on the server, while the agent's services run as root. Whoever later creates the first ordinary account on that server would usually receive that id and own the house folder. A new tool, `shared/tools/house-owner-repair.ts`, inspects this (`check`, read-only) and, as root and only on the person's word, hands such a house to root (`apply`) with a protected list for the way back (`back <timestamp>`). It repairs only when two things are measured: the owner has no account, and the configured app unit runs in the system manager as root from inside this house. An owner that is an existing account is never changed. See "House ownership inspection and repair" in `shared/tools/README.md`.
+- Nothing runs the repair by itself: not the doctor, not the installer, not an update.
+- Room door: unusable messages with valid timestamps no longer hold the cursor in place, so newer messages can still arrive after a full page of unusable messages.
+- Room replies: a withheld quote with empty text is shown as `[replying to an earlier message]` instead of an empty quote with an unknown sender.
+- Room door: a speaker's name from a room can no longer break the `[Room/Speaker]` prefix. Before, a name containing `/` (for example `AC/DC`) or a line break produced a prefix that the bridge and the archive could not read, and that person's words were recorded as the house's own person's. The door now removes `/ < > [ ]`, control characters, direction marks, invisible tag characters and broken character halves from speaker names and from the speaker of a quote. A name with no visible character left shows as `?`. Ordinary names are unchanged. Earlier archive entries are not rewritten.
+- Room door: message text and quoted text from a room are made well-formed before they reach the agent. A single broken character half in a message could otherwise make a later archive export fail.
+- The `room` tool always has a `room` parameter, with no fixed list of names. With one room it is optional, with several it is required. Before, a session that began with one room had no such parameter; after a second room was added and the app restarted, that session could not reply in any room until a new session began.
+- When the app refuses a room message because no room was named, the refusal lists the valid room names.
+
+### Dependencies
+
+- `cross-spawn`, used by the tool bridge of the app, is raised from 7.0.6 to 7.1.2 through an override. A flaw was reported for 7.0.6 that allows command injection on Windows when batch files are started. After applying, run `bun install --frozen-lockfile` in `Claude/app` and restart the app.
+
+### Doctor
+
+- A new line reports house paths owned by an id without an account and points to the manual `check`. When the doctor cannot establish how the house runs, it says so instead of suggesting a repair.
+
 ## 1.0.6 (2026-11-27)
 
 ### App

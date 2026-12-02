@@ -2,7 +2,7 @@
 
 A room is a group chat on another server (not included; needs an add-on): for example a support room where
 the agent, you and a helper from outside talk together. Every house can join
-one room. It is off until you set it up.
+one or several rooms. It is off until you set it up.
 
 When it is on:
 
@@ -39,8 +39,24 @@ that the app keeps its place in `<app>/data/room-state.json`, so a restart
 neither repeats nor skips a message.
 
 `EMBERVY_ROOM_POLL_SECONDS` changes how often the app looks (default 60, at
-least 15). The address must be `https://`. Without both address and key
-there is no room, no look into it and no `room` tool.
+least 15). The address must use `https://`, except that `http://127.0.0.1`
+and `http://localhost` (with an optional port) are also accepted for a room
+on the same server. Without both address and key there is no room, no look
+into it and no `room` tool.
+
+## Several rooms
+
+`EMBERVY_ROOMS` is a JSON list used alongside or instead of the single-room settings:
+
+```dotenv
+EMBERVY_ROOMS='[{"name":"Second","url":"https://room.example.org","token":"<member key of at least 32 characters>"}]'
+```
+
+After adding another room, restart the app to receive its messages.
+Reply with the `room` name from the `[Room/Speaker]` prefix of the message being answered.
+A new session refreshes the tool description.
+Sessions started before this version with only one room need a new session to write to rooms once several are configured.
+The single-room settings come first when both forms are used; the first room keeps `room-state.json`, and further rooms use `room-state-<Name>.json` with their cleaned configured names.
 
 ## Turn it off
 

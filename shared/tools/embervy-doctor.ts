@@ -12,6 +12,7 @@ import { dirname, resolve } from "node:path";
 import { parseEnv } from "../scripts/env-file";
 import { chatgptAuthFile } from "../scripts/house-runtime";
 import { envValue, reserveFile } from "../scripts/legacy-names";
+import { configuredDirectories, doctorOwnership } from "./house-owner-doctor";
 
 // Cron and systemd may omit user-installed binaries from PATH.
 {
@@ -1306,6 +1307,17 @@ async function checkPushSubscriptions(appPresent: boolean) {
     ...(skipped ? { fix: "Add the relay host to EMBERVY_PUSH_RELAY_HOSTS in the app settings and restart the app, or remove the skipped subscription." } : {}) });
 }
 
+function checkHouseOwnership() {
+  try {
+    const paths = configuredDirectories(EMBERVY_HOME, [APP_ENV_FILE, process.env.BRAIN_ENV_FILE,
+      INLET_SCRIPT, BRAIN_ENV.BRAIN_INLET_WORKER, BRAIN_ENV.BRAIN_SYSTEM]);
+    for (const finding of doctorOwnership(EMBERVY_HOME, paths)) add(finding);
+  } catch {
+    add({ id: "health.owner.lookup", group: "Health", label: "House ownership lookup", status: "WARN",
+      detail: "Ownership could not be checked safely (stat or NSS lookup failed); no ownership was changed." });
+  }
+}
+
 async function checkDangerousDefaults() {
   type Sub = { label: string; ok: boolean; failDetail?: string; fix?: string };
   const subs: Sub[] = [];
@@ -1541,6 +1553,7 @@ async function main() {
   checkSwap();
   await checkUnitMemory();
   checkReboot();
+  checkHouseOwnership();
   await checkDangerousDefaults();
 
   const counts = {

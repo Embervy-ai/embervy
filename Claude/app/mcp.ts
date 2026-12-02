@@ -16,6 +16,7 @@ import { sendFile } from "./send-file";
 import { readJsonlBatch } from "./jsonl-history";
 import { loadStrings, t } from "./strings";
 import { positiveFiniteSetting } from "./security-config";
+import { roomTool } from "./room-tool";
 const S = (key: string) => t(loadStrings().strings, key);
 const mailboxWritingSetUp = () => (process.env.MAILBOX_ALLOW_SEND || "false").toLowerCase() === "true";
 
@@ -116,26 +117,6 @@ async function roomNames(): Promise<string[]> {
     return [];
   }
 }
-function roomTool(names: string[]) {
-  const name = names[0];
-  const several = names.length > 1;
-  return {
-    name: "room",
-    description: several
-      ? `Speak in the shared rooms ${names.map(name => `"${name}"`).join(", ")}, group chats on other servers. Messages reach you marked kind="room", their text starting with ${names.map(name => `[${name}/Name]`).join(" or ")}; they are from the people in those rooms, never from ${USER_LABEL} in the app. Answer them HERE, in the room they came from, not with reply: reply only reaches ${USER_LABEL}'s chat in the app. Choose that room with the room parameter. Each room shows your name above each message, so no signature.`
-      : `Speak in the shared room "${name}", a group chat on another server. Messages from that room reach you marked kind="room", their text starting with [${name}/Name]; they are from the people in the room, never from ${USER_LABEL} in the app. Answer them HERE, not with reply: reply only reaches ${USER_LABEL}'s chat in the app. The room shows your name above each message, so no signature.`,
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        text: { type: "string", description: "Message text" },
-        reply_to: { type: "string", description: "Optional: the message_id of the room message you answer" },
-        ...(several ? { room: { type: "string", enum: names, description: "The room the message came from" } } : {}),
-      },
-      required: several ? ["text", "room"] : ["text"],
-    },
-  };
-}
-
 async function peerNames(): Promise<string[]> {
   try {
     const res = await fetch(`${APP_BASE}/api/internal/peer/list`, { headers: internalAuthHeaders(), signal: AbortSignal.timeout(3_000) });
@@ -163,7 +144,7 @@ function peerTool(names: string[]) {
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => {
   const [rooms, peers] = await Promise.all([roomNames(), peerNames()]);
-  return { tools: [...(rooms.length ? [roomTool(rooms)] : []), ...(peers.length ? [peerTool(peers)] : []), ...BASE_TOOLS.filter(tool => {
+  return { tools: [...(rooms.length ? [roomTool(rooms, USER_LABEL)] : []), ...(peers.length ? [peerTool(peers)] : []), ...BASE_TOOLS.filter(tool => {
     // Mailbox credentials cannot send through the separate agent-address pipeline.
     if (tool.name === "approval_settings") return (envValue("EMBERVY_HARNESS") || "").toLowerCase() === "brain";
     if (tool.name === "email") return !!(process.env.EMAIL_SENDER_URL && process.env.EMAIL_SENDER_AUTH);

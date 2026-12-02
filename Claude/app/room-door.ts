@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { defuseSenderLines } from "./message-fields";
+import { cleanRoomLabel, cleanRoomName } from "./room-names";
 
 export type RoomConfig = { name: string; base: string; token: string; pollMs: number };
 export type RoomState = { after: string; seen: string[] };
@@ -13,10 +14,6 @@ export const ROOM_TEXT_MAX = 8000;
 const SEEN_MAX = 300;
 export const ROOM_POLL_LIMIT = 50;
 const FIRST_LOOK_BACK_MS = 10 * 60 * 1000;
-
-function cleanRoomName(name: unknown): string {
-  return (typeof name === "string" ? name : "").replace(/[^\p{L}\p{N} _-]/gu, "").trim().slice(0, 40) || "Room";
-}
 
 function roomConfig(value: any): RoomConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a room object");
@@ -98,8 +95,9 @@ function cut(s: string, n: number): string {
 }
 
 function displayName(m: any): string {
-  const raw = typeof m?.sender_name === "string" && m.sender_name.trim() ? m.sender_name : String(m?.sender || "?");
-  const clean = raw.replace(/[\[\]\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "").trim().slice(0, 40) || "?";
+  const raw = typeof m?.sender_name === "string" && m.sender_name.trim() ? m.sender_name
+    : typeof m?.sender === "number" && Number.isFinite(m.sender) ? String(m.sender) : m?.sender;
+  const clean = cleanRoomLabel(raw);
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
@@ -109,9 +107,9 @@ export function roomEntries(messages: unknown, state: RoomState, roomName: strin
   let after = state.after;
   const entries: RoomEntry[] = [];
   for (const m of list as any[]) {
-    if (!m || typeof m.id !== "string" || typeof m.ts !== "string" || typeof m.text !== "string") continue;
-    if (!Number.isFinite(Date.parse(m.ts))) continue;
+    if (!m || typeof m.ts !== "string" || !Number.isFinite(Date.parse(m.ts))) continue;
     if (m.ts > after) after = m.ts;
+    if (typeof m.id !== "string" || typeof m.text !== "string") continue;
     if (seen.has(m.id)) continue;
     seen.add(m.id);
     if ((m.type || "text") !== "text" || !m.text.trim()) continue;
@@ -119,13 +117,15 @@ export function roomEntries(messages: unknown, state: RoomState, roomName: strin
     let quote = "";
     const rp = m.reply_preview;
     if (rp && typeof rp === "object" && typeof rp.text === "string") {
-      quote = `[replying to ${displayName({ sender: rp.sender })}: "${cut(rp.text.replace(/\s+/g, " ").trim(), 90)}"] `;
+      quote = rp.text === ""
+        ? "[replying to an earlier message] "
+        : `[replying to ${displayName({ sender: rp.sender })}: "${cut(rp.text.toWellFormed().replace(/\s+/g, " ").trim(), 90)}"] `;
     }
     entries.push({
       id: `room-${m.id.replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 100)}`,
       from,
       room: roomName,
-      text: `[${cleanRoomName(roomName)}/${from}] ${quote}${defuseSenderLines(cut(m.text, ROOM_TEXT_MAX))}`,
+      text: `[${cleanRoomName(roomName)}/${from}] ${quote}${defuseSenderLines(cut(m.text.toWellFormed(), ROOM_TEXT_MAX))}`,
       ts: m.ts,
       source: "room",
     });

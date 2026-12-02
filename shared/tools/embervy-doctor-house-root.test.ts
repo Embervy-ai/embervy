@@ -12,6 +12,11 @@ afterEach(() => {
 // The startup identity probe needs the CLI and its static import closure, not a house build.
 const fixtureSources = [
   "shared/tools/embervy-doctor.ts",
+  "shared/tools/house-owner-doctor.ts",
+  "shared/tools/house-owner-policy.ts",
+  "shared/tools/house-owner-fs.ts",
+  "shared/tools/house-owner-command.ts",
+  "shared/tools/house-owner-service.ts",
   "shared/scripts/env-file.ts",
   "shared/scripts/house-runtime.ts",
   "shared/scripts/legacy-names.ts",
