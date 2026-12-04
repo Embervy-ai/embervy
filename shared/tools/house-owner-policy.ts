@@ -20,12 +20,14 @@ export interface Plan {
   blocked: Entry[];
 }
 export function planRepair(euid: number, service: RootSystemService, root: Entry,
-  user: string | null, group: string | null, entries: Entry[]): Plan {
+  user: string | null, group: string | null, entries: Entry[], leftovers = 0): Plan {
   const result = (action: Plan["action"], reason: string): Plan => ({ action, reason, changes: [], blocked: [] });
   if (euid !== 0) return result("refuse", "Only root may apply ownership repairs.");
   if (root.uid !== 0 && user !== null) return result("refuse", "The house owner has an existing account; ownership may be intentional. Nothing changed.");
   if (service.status !== "confirmed") return result("refuse", `Root system service not established: ${service.reason} Nothing changed.`);
-  if (root.uid === 0) return result("noop", "nothing to do: the house directory already belongs to root; apply does not resume an earlier repair.");
+  // leftovers: entries below a root-owned house whose uid has no account. Reporting success there would hide an unfinished repair.
+  if (root.uid === 0 && leftovers > 0) return result("refuse", `The house directory already belongs to root, but ${leftovers} entries below it have a uid or gid without an account. This tool does not change them in this state. If an apply of an earlier version was interrupted, run back <timestamp> for that run and then apply again; otherwise a person must decide. Nothing changed.`);
+  if (root.uid === 0) return result("noop", "nothing to do: the house directory already belongs to root.");
   const plan = result("apply", "Repair orphaned ownership inside the house only; parents are never changed.");
   for (const before of entries) {
     if (before.dev !== root.dev) continue;
@@ -38,6 +40,9 @@ export function planRepair(euid: number, service: RootSystemService, root: Entry
       plan.blocked.push(before);
     } else plan.changes.push({ before, uid, gid });
   }
+  // The house directory's owner is what authorizes apply. Change it last, so an
+  // interrupted run leaves a state that the next apply recognizes and finishes.
+  plan.changes.sort((a, b) => Number(a.before.path === "") - Number(b.before.path === ""));
   return plan;
 }
 export function sameEntry(a: Entry, b: Entry): boolean {
@@ -62,6 +67,9 @@ export function executeRepair(plan: Plan, root: Entry, io: RepairIO) {
   let changed = 0, failed = 0;
   for (const change of plan.changes) {
     try {
+      // The house directory keeps its orphan owner unless everything before it succeeded:
+      // that owner is what lets the next apply recognize and finish the work.
+      if (change.before.path === "" && failed > 0) { failed++; continue; }
       if (!sameEntry(change.before, io.stat(change.before))) { failed++; continue; }
       io.chown(change.before, change.uid, change.gid);
       changed++;
@@ -80,7 +88,8 @@ export function executeRepair(plan: Plan, root: Entry, io: RepairIO) {
 }
 export function executeBack(changes: Change[], io: Pick<RepairIO, "stat" | "chown">) {
   let restored = 0, skipped = 0, failed = 0;
-  // Restore directories last, including the house itself.
+  // Reverse order: with the house last in the list it is restored first, so an
+  // interrupted back also leaves a state that apply recognizes.
   for (const change of [...changes].reverse()) {
     try {
       const current = io.stat(change.before);
@@ -90,6 +99,10 @@ export function executeBack(changes: Change[], io: Pick<RepairIO, "stat" | "chow
     } catch { failed++; }
   }
   return { restored, skipped, failed, code: failed ? 1 : 0 };
+}
+/** Entries whose uid or gid is non-root and has no account or group. */
+export function accountless(entries: Entry[], lookup: (db: "passwd" | "group", id: number) => string | null): number {
+  return entries.filter(e => (e.uid !== 0 && lookup("passwd", e.uid) === null) || (e.gid !== 0 && lookup("group", e.gid) === null)).length;
 }
 export interface OwnershipFinding {
   id: string; group: string; label: string; status: "WARN" | "SKIP"; detail: string; fix?: string;
@@ -107,7 +120,10 @@ export function ownershipFindings(service: RootSystemService,
       detail: `${describe(orphan)} has no account; app unit ${JSON.stringify(service.unit)} is a root system service. A future account could own code run as root.`,
       fix: `Inspect with bun '${(home + "/shared/tools/house-owner-repair.ts").replace(/'/g, "'\\''")}' check. Repair is manual and only covers an orphan-owned house, not its parents.` });
   }
-  if (named) out.push({ id: "health.owner.account", group: "Health", label: "Non-root house ownership", status: "WARN",
+  // Stay silent only where the evidence shows a non-root account running the house (user scope, or a
+  // unit with its own User): that is the ordinary arrangement. Unknown evidence keeps the warning.
+  const ownAccountRuns = service.scope === "user" || (!!service.user && service.user !== "root");
+  if (named && !ownAccountRuns) out.push({ id: "health.owner.account", group: "Health", label: "Non-root house ownership", status: "WARN",
     detail: `${describe(named)} belongs to an existing account; this may be intentional. Review the service ownership policy.` });
   return out;
 }

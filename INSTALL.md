@@ -20,6 +20,8 @@ Vectorize, R2 and Workers AI and does not run anywhere else.
 > **Prefer to click through it? There is a guided installer.**
 > A desktop app for Windows and Linux (macOS later), sold as Embervy
 > Quickstart from embervy.ai rather than shipped in this repository.
+> Only the installer app waits for macOS; the manual path below works from
+> a Mac, and the finished house opens in any browser.
 > Everything below is the manual path, which is fully self-contained.
 >
 > Either way: Cloudflare sign-in instead of token copy-pasting, resource

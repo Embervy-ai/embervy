@@ -59,6 +59,20 @@ test("user scope does not produce an orphan repair suggestion", () => {
   expect(findings.every(f => !f.fix)).toBe(true);
   expect(findings[0].detail).toContain("user scope");
 });
+test("a house owned by an existing account without a confirmed root system service gets no warning", () => {
+  const scoped = rootSystemService(home, { EMBERVY_SYSTEMD_SCOPE: "user" });
+  expect(ownershipFindings(scoped, [named], home).map(f => f.status)).toEqual(["SKIP"]);
+  const ownUser = rootSystemService(home, { EMBERVY_APP_SERVICE: "house-app" }, () => ({
+    status: 0, stdout: `LoadState=loaded\nUser=service-account\nWorkingDirectory=${home}\n`,
+  }));
+  expect(ownershipFindings(ownUser, [named], home).map(f => f.status)).toEqual(["SKIP"]);
+});
+test("unknown or missing service evidence keeps the account warning beside the honest line", () => {
+  const unknown = rootSystemService(home, { EMBERVY_APP_SERVICE: "house-app" }, () => ({ status: 1, stdout: "", stderr: "Access denied" }));
+  expect(ownershipFindings(unknown, [named], home).map(f => f.id)).toEqual(["health.owner.service", "health.owner.account"]);
+  const noUnit = rootSystemService("/nonexistent-house", {});
+  expect(ownershipFindings(noUnit, [named], home).map(f => f.id)).toEqual(["health.owner.service", "health.owner.account"]);
+});
 test("root-owned paths do not warn when service evidence is established", () => {
   expect(ownershipFindings(service, [root], home)).toEqual([]);
 });

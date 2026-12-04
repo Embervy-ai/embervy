@@ -96,13 +96,17 @@ or an outside/unresolvable WorkingDirectory cannot authorize `apply`. `check`
 prints both measurements (including unit, scope, User and WorkingDirectory) and
 whether `apply` would work for the current effective uid, with the reason if not.
 Only root may apply; there is no bypass flag or test-mode environment switch.
-Newly root-owned houses need no further ownership changes; `apply` is not a resume.
+The house directory itself is changed last, and only when every other planned
+change succeeded. While it still has the orphan owner, `apply` can simply be run
+again after an interruption or a failed entry and works on what is left.
 
 With confirmed service evidence, the doctor warns about orphaned paths with
 path, uid, mode and a reference to manual `check`. If the service evidence cannot
 be read, it says “could not establish how this house runs” in a `SKIP` line,
-without a repair suggestion (not an ownership all-clear). Existing-account ownership gets a cautious warning without a repair
-suggestion. A warning on a parent or code directory alone is not permission to
+without a repair suggestion (not an ownership all-clear). With confirmed service
+evidence, existing-account ownership gets a cautious warning without a repair
+suggestion. Where the evidence shows an account running the house itself (user
+scope, or a unit with its own `User`), account-owned directories get no warning. A warning on a parent or code directory alone is not permission to
 change it: this tool never repairs parent folders. These observations do not
 classify a house as resident or sandbox.
 
@@ -131,9 +135,17 @@ recorded IDs on matching, still-root-owned entries with unchanged modes and
 expected ownership; reassigned/replaced entries are skipped and counted. A
 group-only repair on a non-root-owned file is therefore not automatically
 undone. Review skipped entries rather than overwriting their current ownership.
-A second `apply` is not a resume: once the house directory belongs to root it
-will not finish leftover orphan entries. Use `check` and review the rollback
-list before further action. Both limitations are also printed on unsuccessful
+The path of the rollback list is printed before the first change, and `check`
+names the lists kept for the house. Each `apply` run writes its own list; `back`
+restores every entry of the given list that is still root-owned and unchanged,
+whichever run changed it. `apply` repairs only the house directory's own orphan
+uid (and gid); entries of other ids without an account stay as they are.
+A house directory that already belongs to root while entries below it have a uid
+or gid without an account is refused, not reported as done: `check` counts those
+entries. If an `apply` of an earlier version (which changed the house directory
+first) was interrupted, run `back <timestamp>` for that run and then `apply`
+again; in every other case a person must decide.
+The rollback limitation and the repeat rule are also printed on unsuccessful
 `apply`, including refused operations and caught errors.
 The doctor, installer and updater do not invoke `apply` automatically.
 

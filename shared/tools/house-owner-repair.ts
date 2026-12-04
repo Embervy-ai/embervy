@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 /** Explicit, local ownership maintenance. Never called automatically. */
 import { lstatSync } from "node:fs";
-import { cachedAccounts, displayPath, HouseTree, journalBase, loadJournal, parents, resolveHouse, saveJournal } from "./house-owner-fs";
-import { executeBack, executeRepair, planRepair } from "./house-owner-policy";
+import { cachedAccounts, displayPath, HouseTree, journalBase, listJournals, loadJournal, parents, resolveHouse, saveJournal } from "./house-owner-fs";
+import { accountless, executeBack, executeRepair, planRepair } from "./house-owner-policy";
 import { rootSystemService, serviceEvidenceLine } from "./house-owner-service";
 
-export const INCOMPLETE_APPLY_NOTES = "Rollback restores group changes only on entries still owned by root; group-only changes on non-root-owned entries require manual review.\nA second apply is not a resume: once the house directory belongs to root, apply does not finish leftover entries. Use check and review the rollback list before further action.";
+export const INCOMPLETE_APPLY_NOTES = "Rollback restores group changes only on entries still owned by root; group-only changes on non-root-owned entries require manual review.\nApply can be repeated while the house directory still has the orphan owner: the house directory is changed last, and only when every other planned change succeeded. Each run writes its own rollback list; check names them.";
 
 export function parseCommand(args: string[]): { command: "check" | "apply" | "back"; stamp?: string } {
   if (!args.length || (args.length === 1 && args[0] === "check")) return { command: "check" };
@@ -33,7 +33,12 @@ function perform({ command, stamp }: ReturnType<typeof parseCommand>): number {
   const tree = new HouseTree(home);
   try {
     const io = {
-      save: (changes: Parameters<typeof saveJournal>[1]) => saveJournal(home, changes),
+      save: (changes: Parameters<typeof saveJournal>[1]) => {
+        const file = saveJournal(home, changes);
+        // Printed before the first change: an interrupted run must still have shown where its undo list is.
+        console.log(`Rollback list (written before any change): ${JSON.stringify(file)}`);
+        return file;
+      },
       stat: tree.stat.bind(tree), chown: tree.chown.bind(tree), scan: tree.scan.bind(tree),
     };
     if (command === "back") {
@@ -72,13 +77,19 @@ function perform({ command, stamp }: ReturnType<typeof parseCommand>): number {
     const privileged = entries.filter(e => e.mode & 0o6000);
     console.log(`Setuid/setgid entries: ${privileged.length}; never changed.`);
     for (const entry of privileged) console.log(`Privileged: ${displayPath(home, entry.path)}`);
-    const plan = planRepair(euid ?? -1, service, root, user, group, entries);
+    const leftovers = root.uid === 0 ? accountless(entries, lookup) : 0;
+    if (root.uid === 0) console.log(`Entries below the root-owned house directory with a uid or gid without an account: ${leftovers}.`);
+    const stamps = listJournals(home);
+    console.log(`Rollback lists kept for this house: ${stamps === null ? "not readable for this user" : stamps.length ? stamps.join(", ") : "none"}.`);
+    const plan = planRepair(euid ?? -1, service, root, user, group, entries, leftovers);
     console.log(`Apply would ${plan.action === "apply" ? "work" : "not change ownership"} for current effective uid ${euid ?? "unknown"}: ${plan.reason}`);
     console.log(`Planned changes: ${plan.changes.length}; blocked candidates: ${plan.blocked.length}.`);
     for (const entry of plan.blocked) console.log(`Blocked (privilege bits or hard links): ${displayPath(home, entry.path)}`);
     console.log(`Rollback storage: ${JSON.stringify(journalBase(home))}/<timestamp>/manifest.json (root-owned, 0600). Parents and other filesystems are never repaired. No services are stopped or restarted.`);
     if (command === "check") return 0;
     const result = executeRepair(plan, root, io);
+    // A refusal counted nothing; a line of zeros would read like a clean result.
+    if (plan.action === "refuse") { console.log("Nothing changed: apply was refused."); return result.code; }
     console.log(`Changed: ${result.changed}; failed or raced: ${result.failed}; orphan uid remaining: ${result.remaining < 0 ? "unknown (verification scan failed)" : result.remaining}; blocked: ${plan.blocked.length}.`);
     if (result.journal) console.log(`Rollback list: ${JSON.stringify(result.journal)}`);
     return result.code;

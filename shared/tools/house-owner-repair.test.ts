@@ -3,7 +3,7 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirS
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { account, decodePath, HouseTree, parseJournal, resolveHouse } from "./house-owner-fs";
-import { executeBack, executeRepair, planRepair, type Change, type Entry } from "./house-owner-policy";
+import { accountless, executeBack, executeRepair, planRepair, type Change, type Entry } from "./house-owner-policy";
 import { rootSystemService } from "./house-owner-service";
 const confirmedService = rootSystemService(import.meta.dir, { EMBERVY_APP_SERVICE: "house-app" }, () => ({
   status: 0, stdout: `LoadState=loaded\nUser=root\nWorkingDirectory=${import.meta.dir}\n`,
@@ -43,8 +43,9 @@ test("orphan uid/gid changes are independent, journal precedes every call, forei
   expect(f.result.code).toBe(0);
   expect(f.result.changed).toBe(4);
   expect(parseJournal(f.journal(), "/house").map(c => [c.before.path, c.before.uid, c.before.gid, c.uid, c.gid])).toEqual([
-    ["", 48123, 48124, 0, 0], [encoded("own"), 48123, 48124, 0, 0],
+    [encoded("own"), 48123, 48124, 0, 0],
     [encoded("uid-only"), 48123, 55, 0, 55], [encoded("gid-only"), 56, 48124, 56, 0],
+    ["", 48123, 48124, 0, 0],
   ]);
   expect(f.state.get(encoded("foreign"))).toEqual(entries[4]);
   for (const e of entries) expect(f.state.get(e.path)?.mode).toBe(e.mode);
@@ -102,7 +103,7 @@ test("newline and arbitrary pathname bytes round-trip through manifest and back"
   const path = Buffer.from([110, 10, 255, 34]).toString("base64");
   const f = apply([entry(), entry("", { path, directory: false, mode: 0o100600, ino: 2 })]);
   const changes = parseJournal(f.journal(), "/house");
-  expect(decodePath(changes[1].before.path)).toEqual(Buffer.from([110, 10, 255, 34]));
+  expect(decodePath(changes[0].before.path)).toEqual(Buffer.from([110, 10, 255, 34]));
   expect(executeBack(changes, f.io)).toEqual({ restored: 2, skipped: 0, failed: 0, code: 0 });
   expect(f.state.get(path)?.uid).toBe(48123);
   expect(f.state.get(path)?.gid).toBe(48124);
@@ -147,7 +148,7 @@ test("symlink scan never visits an outside target; planner changes the link itse
     expect(link.symlink).toBe(true);
     const simulated = entries.map(e => ({ ...e, uid: 48123, gid: 48124 }));
     const f = apply(simulated);
-    expect(f.calls.map(c => c[0])).toEqual(["", encoded("link")]);
+    expect(f.calls.map(c => c[0])).toEqual([encoded("link"), ""]);
     expect(lstatSync(join(outside, "secret")).uid).toBe(before.uid);
     expect(readFileSync(join(outside, "secret"), "utf8")).toBe("not read");
   } finally { tree.close(); }
@@ -219,7 +220,7 @@ test("production apply cannot be enabled by invented markers; unsuccessful outpu
   expect(r.exitCode).toBe(1);
   expect(r.stdout.toString() + r.stderr.toString()).toMatch(/Only root|EMBERVY_APP_SERVICE is missing/);
   expect(r.stderr.toString()).toContain("group changes only on entries still owned by root");
-  expect(r.stderr.toString()).toContain("A second apply is not a resume");
+  expect(r.stderr.toString()).toContain("Apply can be repeated while the house directory still has the orphan owner");
   expect(readdirSync(home, { recursive: true }).sort()).toEqual(before);
 });
 test("default check is read-only and reports both evidence measurements and the apply decision", () => {
@@ -240,4 +241,88 @@ test("default check is read-only and reports both evidence measurements and the 
 test("NSS root lookup uses the system account database", () => {
   expect(account("passwd", 0)).not.toBeNull();
   expect(account("group", 0)).not.toBeNull();
+});
+
+// The tests below change real owners in a throw-away tree. That needs root; elsewhere they are skipped.
+import { chmodSync, lchownSync } from "node:fs";
+const asRoot = process.geteuid?.() === 0;
+function ownedTree() {
+  const home = temp(), outside = temp();
+  mkdirSync(join(home, "sub/deep"), { recursive: true });
+  writeFileSync(join(home, "a"), "a"); writeFileSync(join(home, "sub/b"), "b"); chmodSync(join(home, "sub/b"), 0o640);
+  writeFileSync(join(home, "sub/deep/c"), "c"); writeFileSync(join(outside, "secret"), "outside");
+  symlinkSync(join(outside, "secret"), join(home, "sub/link"));
+  const names = ["sub/deep/c", "sub/deep", "sub/link", "sub/b", "sub", "a", ""];
+  for (const name of names) lchownSync(join(home, name), 48123, 48124);
+  const owners = () => Object.fromEntries(names.map(n => [n, `${lstatSync(join(home, n)).uid}:${lstatSync(join(home, n)).gid}`]));
+  return { home, outside, names, owners };
+}
+function realIo(tree: HouseTree, stopAfter = Infinity) {
+  const journals: Change[][] = [];
+  let calls = 0;
+  return { journals, io: {
+    save(changes: Change[]) { journals.push(JSON.parse(JSON.stringify(changes))); return "/protected/stamp/manifest.json"; },
+    stat: tree.stat.bind(tree), scan: tree.scan.bind(tree),
+    chown(e: Entry, uid: number, gid: number) { if (++calls > stopAfter) throw new Error("interrupted"); tree.chown(e, uid, gid); },
+  } };
+}
+test.skipIf(!asRoot)("real apply changes every owner, keeps modes, and leaves a symlink's outside target alone; real back restores", () => {
+  const t = ownedTree(), tree = new HouseTree(t.home);
+  try {
+    const outsideBefore = lstatSync(join(t.outside, "secret"));
+    const entries = tree.scan(), root = entries.find(e => e.path === "")!;
+    const { io, journals } = realIo(tree);
+    const plan = planRepair(0, confirmedService, root, null, null, entries);
+    expect(plan.changes.at(-1)!.before.path).toBe("");
+    expect(executeRepair(plan, root, io)).toMatchObject({ code: 0, changed: 7, failed: 0, remaining: 0 });
+    expect(new Set(Object.values(t.owners()))).toEqual(new Set(["0:0"]));
+    expect(lstatSync(join(t.home, "sub/b")).mode & 0o777).toBe(0o640);
+    expect(lstatSync(join(t.outside, "secret")).uid).toBe(outsideBefore.uid);
+    expect(executeBack(journals[0], io)).toEqual({ restored: 7, skipped: 0, failed: 0, code: 0 });
+    expect(new Set(Object.values(t.owners()))).toEqual(new Set(["48123:48124"]));
+    expect(lstatSync(join(t.outside, "secret")).uid).toBe(outsideBefore.uid);
+  } finally { tree.close(); }
+});
+test.skipIf(!asRoot)("an apply that stops midway leaves the house directory with its orphan owner, and a second apply finishes", () => {
+  const t = ownedTree(), tree = new HouseTree(t.home);
+  try {
+    const first = tree.scan(), root = first.find(e => e.path === "")!;
+    const stopped = realIo(tree, 3);
+    expect(executeRepair(planRepair(0, confirmedService, root, null, null, first), root, stopped.io)).toMatchObject({ code: 1, changed: 3, failed: 4, remaining: 4 });
+    expect(t.owners()[""]).toBe("48123:48124");
+    const second = tree.scan(), again = second.find(e => e.path === "")!;
+    const resumed = realIo(tree);
+    const plan = planRepair(0, confirmedService, again, null, null, second);
+    expect(plan.action).toBe("apply"); expect(plan.changes).toHaveLength(4);
+    expect(executeRepair(plan, again, resumed.io)).toMatchObject({ code: 0, changed: 4, failed: 0, remaining: 0 });
+    expect(new Set(Object.values(t.owners()))).toEqual(new Set(["0:0"]));
+    // Both runs have their own list; undoing both restores the whole tree.
+    for (const journal of [resumed.journals[0], stopped.journals[0]]) executeBack(journal, resumed.io);
+    expect(new Set(Object.values(t.owners()))).toEqual(new Set(["48123:48124"]));
+  } finally { tree.close(); }
+});
+test("a root-owned house with leftover entries of an accountless id is refused, not reported as done", () => {
+  const root = entry("", { uid: 0, gid: 0 }), f = fake([root, entry("left")]);
+  const plan = planRepair(0, confirmedService, root, "root", "root", f.io.scan(), 1);
+  expect(plan.action).toBe("refuse"); expect(plan.reason).toContain("back <timestamp>");
+  expect(executeRepair(plan, root, f.io).code).toBe(1);
+  expect(f.calls).toHaveLength(0); expect(f.journal()).toBe("");
+});
+
+test("one failed entry keeps the house directory with its orphan owner; a repeat finishes once the entry can change", () => {
+  const entries = [entry(), entry("ok"), entry("stuck", { ino: 3 })], f = fake(entries);
+  let stuck = true;
+  const io = { ...f.io, chown(e: Entry, uid: number, gid: number) { if (stuck && e.path === encoded("stuck")) throw new Error("EPERM"); f.io.chown(e, uid, gid); } };
+  const first = executeRepair(planRepair(0, confirmedService, entries[0], null, null, entries), entries[0], io);
+  expect(first).toMatchObject({ code: 1, changed: 1, failed: 2, remaining: 2 });
+  expect(f.state.get("")!.uid).toBe(48123);
+  stuck = false;
+  const now = f.io.scan().map(e => ({ ...e })), plan = planRepair(0, confirmedService, now[0], null, null, now);
+  expect(plan.changes.map(c => c.before.path)).toEqual([encoded("stuck"), ""]);
+  expect(executeRepair(plan, now[0], io)).toMatchObject({ code: 0, changed: 2, failed: 0, remaining: 0 });
+});
+test("accountless counts a uid or a gid without an entry, never root or named ids", () => {
+  const lookup = (db: "passwd" | "group", id: number) => (id === 0 ? "root" : id === 92 ? "named" : null);
+  expect(accountless([entry("", { uid: 0, gid: 0 }), entry("u", { gid: 0 }), entry("g", { uid: 0 }),
+    entry("named", { uid: 92, gid: 92 }), entry("both")], lookup)).toBe(3);
 });

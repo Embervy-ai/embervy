@@ -158,6 +158,12 @@ function secureJournalBase(home: string, create: boolean) {
   privateDirectory(JOURNAL_ROOT, create);
   privateDirectory(journalBase(home), create);
 }
+/** Timestamps of rollback lists kept for this house; null when the directory exists but cannot be read. */
+export function listJournals(home: string): string[] | null {
+  try {
+    return readdirSync(journalBase(home)).filter(name => /^\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9]{12}$/.test(name)).sort();
+  } catch (e: any) { return e?.code === "ENOENT" ? [] : null; }
+}
 export function saveJournal(home: string, changes: Change[]): string {
   secureJournalBase(home, true);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomBytes(6).toString("hex");

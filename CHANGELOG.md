@@ -2,6 +2,17 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.8 (2026-12-04)
+
+### Repairs
+
+- House ownership repair, interrupted runs: in 1.0.7 the tool changed the house folder first. If `apply` was interrupted after that (a dropped connection, Ctrl-C), the house folder belonged to root while everything below it still belonged to the id without an account; a second `apply` then reported "nothing to do" and `check` reported no orphaned owner. Nothing was lost, but the tool said the house was repaired when it was not. The house folder is now changed last, and only when every other change succeeded, so an interrupted or partly failed `apply` can simply be run again.
+- If your house is in that half-repaired state from 1.0.7, `check` now counts the leftover entries and `apply` refuses with an error instead of reporting success. `check` names the rollback lists kept for the house: run `back <timestamp>` for the interrupted run, then `apply` again.
+- The path of the rollback list is printed before the first change, not only at the end.
+- Doctor: a house that belongs to an ordinary account and is run by that account (user scope, or a unit with its own `User`) no longer gets an ownership warning. When the doctor cannot establish how the house runs, the cautious warning stays.
+- The tool's tests now change real owners in a temporary folder, including an interrupted run and its repeat.
+- README and INSTALL say that only the setup app waits for macOS; the house itself opens in any browser, and the manual setup works from a Mac.
+
 ## 1.0.7 (2026-11-29)
 
 ### Repairs

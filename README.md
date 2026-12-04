@@ -190,6 +190,10 @@ the server, sign in with Cloudflare, import your chat history, choose your
 app password, wake your agent. Allow about an hour, most of it spent
 creating your accounts, with short videos for the tricky screens.
 
+Only this setup app is waiting for macOS. Your agent's house runs on the
+server, and you open it in a browser on any device, Mac and iPhone included;
+the manual setup in INSTALL.md works from a Mac today.
+
 It comes from [embervy.ai](https://embervy.ai) with:
 
 - help by mail while you move in;
