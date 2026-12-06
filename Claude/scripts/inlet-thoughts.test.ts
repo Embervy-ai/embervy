@@ -15,101 +15,7 @@ const classification = {
   persons: ["speaker"], places: ["venue"], turn_category: "technical",
   rag_queries: [{ q: "storage query", cat: "technical" }],
 };
-type Options = {
-  env?: Record<string, string>; root?: string; message?: string; cls?: any;
-  events?: Record<string, any[]>; failure?: string; lookup?: any; placeLookup?: any; fallback?: string;
-  temporal?: boolean; noMemory?: boolean; noClassifier?: boolean; unsetSwitch?: boolean;
-};
-
-// The classifier is redirected locally; memory and archive requests use real loopback HTTP.
-async function run(options: Options = {}) {
-  const root = options.root ?? mkdtempSync(join(tmpdir(), "inlet-thoughts-"));
-  const calls: any[] = [];
-  let thoughtCalls = 0;
-  let archiveStarted!: () => void;
-  const archiveReady = new Promise<void>(resolve => { archiveStarted = resolve; });
-  let thoughtsStarted!: () => void;
-  const thoughtsReady = new Promise<void>(resolve => { thoughtsStarted = resolve; });
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
-    async fetch(request) {
-      const url = new URL(request.url);
-      const body = request.method === "POST" ? await request.json() as any : null;
-      calls.push({ path: url.pathname, body, query: Object.fromEntries(url.searchParams) });
-      if (url.pathname === "/classify") {
-        if (options.failure === "classifier") return new Response("private failure", { status: 503 });
-        return Response.json({ choices: [{ message: { content: JSON.stringify(options.cls ?? classification) } }] });
-      }
-      if (url.pathname === "/lookup") {
-        const fallback = { card: { description: "entity context" }, recent: [], relations: [], canon: [] };
-        return Response.json(url.searchParams.get("name") === "venue"
-          ? options.placeLookup ?? options.lookup ?? fallback : options.lookup ?? fallback);
-      }
-      if (url.pathname === "/mcp") {
-        if (body.params.arguments.kind !== "observation") {
-          return Response.json({ result: { content: [{ type: "text", text: options.fallback ?? "Found 0 events" }] } });
-        }
-        const query = body.params.arguments.query;
-        if (++thoughtCalls >= 2) thoughtsStarted();
-        if (options.failure === "timeout") return await new Promise<Response>(() => {});
-        if (options.failure === "body timeout") return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"result":')); } }));
-        if (options.failure === "http") return new Response("private failure", { status: 503 });
-        if (options.failure === "envelope") return new Response("not json");
-        if (options.failure === "rpc") return Response.json({ error: { message: "private failure" } });
-        if (options.failure === "nonsense" || (options.failure === "partial" && query === "Discuss storage")) {
-          return Response.json({ result: { content: [{ type: "text", text: "Found events without JSON" }] } });
-        }
-        // A sequential implementation cannot cross these barriers. No arrival-order
-        // assumption or polling deadline: the normal test timeout bounds a deadlock.
-        if (options.failure === "parallel") await archiveReady;
-        const events = options.events ? options.events[query] ?? [] : [event()];
-        return Response.json({ result: { content: [{ type: "text", text:
-          "Found events:\n\n```json\n" + JSON.stringify({ events, archive_hits: [], total: events.length }) + "\n```",
-        }] } });
-      }
-      if (url.pathname === "/search") {
-        archiveStarted();
-        if (options.failure === "parallel") await thoughtsReady;
-        return Response.json({ results: [{ filename: "excerpt.md", chunkIndex: 0, score: 0.85,
-          sources: ["rerank"], content: "archive context", date: "2025-04-02" }] });
-      }
-      if (url.pathname === "/files") return Response.json({ files: [{ filename: "excerpt.md", date: "2025-04-02", total_chunks: 1, themes: "day context" }] });
-      if (url.pathname === "/expand") return Response.json({ results: [], vetoes: [] });
-      return new Response("Unexpected route", { status: 404 });
-    },
-  });
-  const preload = join(root, "offline.ts");
-  writeFileSync(preload, `
-    const original = globalThis.fetch;
-    globalThis.fetch = (input, init) => {
-      const url = new URL(String(input));
-      if (url.origin === "https://openrouter.ai") return original(${JSON.stringify(server.url + "classify")}, init);
-      if (url.hostname !== "127.0.0.1") throw new Error("External network disabled");
-      return original(input, init);
-    };
-  `);
-  const started = Date.now();
-  try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--preload", preload,
-      join(import.meta.dir, "inlet-worker.ts"), options.message ?? "Discuss storage"], {
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root,
-        OPENROUTER_API_KEY: options.noClassifier ? "" : "offline",
-        EMBERVY_API_KEY: options.noMemory ? "" : "offline", EMBERVY_URL: server.url.toString().replace(/\/$/, ""),
-        RAG_URL: server.url.toString().replace(/\/$/, ""), ...(options.unsetSwitch ? {} : { INLET_THOUGHTS: "1" }),
-        INLET_TEMPORAL: options.temporal ? "1" : "0", INLET_NOW: "2025-04-03T12:00:00Z",
-        EMBERVY_TIMEZONE: "UTC", EMBERVY_STRINGS_LOCAL: join(root, "missing.json"), ...options.env },
-      stdout: "pipe", stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-    ]);
-    expect(code).toBe(0);
-    return { stdout, stderr, calls, elapsed: Date.now() - started };
-  } finally {
-    server.stop(true);
-    if (!options.root) rmSync(root, { recursive: true, force: true });
-  }
-}
+import { run, type Options } from "./inlet-test-helpers";
 const searches = (result: Awaited<ReturnType<typeof run>>) => result.calls.filter(call => call.body?.params?.arguments?.kind === "observation");
 // Compare multisets, not Sets: duplicate or extra requests must still fail.
 const byQuery = (params: any[]) => [...params].sort((a, b) =>
@@ -171,7 +77,8 @@ for (const location of ["person", "place", "canon", "fallback"]) {
     if (location === "canon") options.lookup = { card: null, recent: [], canon: [event()] };
     if (location === "fallback") {
       options.placeLookup = { card: null, recent: [] };
-      options.fallback = "Found 1 events:\n[101] 2025-04-02 (observation/1) topic: already shown";
+      options.fallback = "Found 1 events";
+      options.fallbackEvents = [{ id: 101, content: 'already shown' }];
     }
     expect((await run(options)).stdout).not.toContain(heading);
   });
@@ -353,4 +260,6 @@ test("settings bound the selected count and text formatting without a cache or e
 test("structured memory parsing rejects missing JSON and accepts the product's fenced response", () => {
   expect(() => parseThoughts({ result: { content: [{ type: "text", text: "Found 0 events" }] } })).toThrow();
   expect(parseThoughts({ result: { content: [{ type: "text", text: 'Found 0 events:\n\n```json\n{"events":[]}\n```' }] } })).toEqual([]);
+  const events = [{ id: 1, content: 'Notes with ```code``` and more text' }];
+  expect(parseThoughts({ result: { content: [{ type: 'text', text: 'Preview:\n```json\n{"events":[{"id":999,"content":"Not the final payload"}]}\n```\nFound events:\n\n```json\n' + JSON.stringify({ events }) + '\n```' }] } })).toEqual(events);
 });

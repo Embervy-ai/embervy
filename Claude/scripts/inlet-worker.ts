@@ -16,7 +16,7 @@ import {
 import { envValue } from "../../shared/scripts/legacy-names.ts";
 import { contextLine } from "../../shared/scripts/context-text.ts";
 import {
-  findThoughts, renderThoughts, selectThoughts, THOUGHT_FIND_ARGS, thoughtCalibration,
+  findThoughts, parseThoughts, renderThoughts, selectThoughts, THOUGHT_FIND_ARGS, thoughtCalibration,
   thoughtCandidates, thoughtKey, thoughtQueries, thoughtSettings, type Thought,
 } from "./inlet-thoughts.ts";
 
@@ -79,6 +79,7 @@ if (!prompt.trim()) {
 }
 // Either retrieval service can supply context without the other.
 const HAS_MEMORY = !!(EMBERVY_URL && EMBERVY_KEY);
+const injectedIds = new Set<number>();
 if (!HAS_MEMORY && !RAG_URL) {
   console.log("");
   process.exit(0);
@@ -139,13 +140,16 @@ async function memoryFindResponse(query: string, limit: number, extra = {}, sign
   return await res.json();
 }
 
-async function memoryFind(query: string, limit = 5): Promise<string> {
-  if (!HAS_MEMORY) return "";
+async function memoryFind(query: string, limit = 5): Promise<{ text: string; events: any[] }> {
+  if (!HAS_MEMORY) return { text: "", events: [] };
   try {
-    const data = await memoryFindResponse(query, limit);
-    return data.result?.content?.[0]?.text || "";
+    const data = await memoryFindResponse(query, limit, { touch: false });
+    const text = data.result?.content?.[0]?.text || "";
+    let events: any[] = [];
+    try { events = parseThoughts(data); } catch { /* Plain text remains usable without trusted event IDs. */ }
+    return { text, events };
   } catch {
-    return "";
+    return { text: "", events: [] };
   }
 }
 
@@ -328,6 +332,7 @@ function formatEntityBlock(
     for (const o of lookup.recent.slice(0, 5)) {
       const c = (o.content || "").replace(/\s+/g, " ").slice(0, 200);
       lines.push(`- ${c}`);
+      if (Array.isArray(o.similar_entries) && o.similar_entries.length) lines.push(`  Similar: ${o.similar_entries.slice(0, 3).map((r: any) => `[${r.id}] ${r.ts}`).join('; ')} (${o.similar_count ?? o.similar_entries.length} older)`);
     }
   }
   if (lookup.relations && lookup.relations.length) {
@@ -369,7 +374,7 @@ async function personBlock(name: string): Promise<EntityResult> {
   const card = typeof lookup?.card?.description === "string" ? lookup.card.description : undefined;
   if (!lookup || (!lookup.card && !lookup.recent?.length)) return { block: "", canon, card };
   return { block: formatEntityBlock(name, withoutCanon(lookup, canon)), canon, card,
-    shownIds: THOUGHTS_ENABLED ? shownObservationIds(lookup, canon) : [] };
+    shownIds: shownObservationIds(lookup, canon) };
 }
 
 async function placeBlock(place: string): Promise<EntityResult> {
@@ -377,14 +382,20 @@ async function placeBlock(place: string): Promise<EntityResult> {
   const canon = canonOf(lookup);
   if (lookup?.card || lookup?.recent?.length) {
     return { block: `## Place: ${place}\n${formatEntityBlock(place, withoutCanon(lookup!, canon))}`, canon,
-      shownIds: THOUGHTS_ENABLED ? shownObservationIds(lookup!, canon) : [] };
+      shownIds: shownObservationIds(lookup!, canon) };
   }
   const search = await memoryFind(place, 5);
-  if (!search) return { block: "", canon };
-  if (search.startsWith("Found 0 events")) return { block: "", canon };
-  const trimmed = search.length > 1000 ? search.slice(0, 1000) + "\n… [truncated]" : search;
-  return { block: `## Place: ${place} (search fallback)\n${trimmed}`, canon,
-    shownIds: THOUGHTS_ENABLED ? [...trimmed.matchAll(/^\[(\d+)\]/gm)].map(match => Number(match[1])) : [] };
+  if (!search.text || search.text.startsWith("Found 0 events")) return { block: "", canon };
+  const lines: string[] = [], shownIds: number[] = [];
+  for (const event of search.events) {
+    if (!Number.isSafeInteger(event.id) || event.id <= 0 || typeof event.content !== "string") continue;
+    const line = `[${event.id}] ${event.content.replace(/\s+/g, ' ').slice(0, 200)}`;
+    if ([...lines, line].join('\n').length > 1000) break;
+    lines.push(line); shownIds.push(event.id);
+  }
+  // Unstructured legacy text is display-only, never evidence of event identities.
+  const trimmed = lines.length ? lines.join('\n') : search.text.slice(0, 1000);
+  return { block: `## Place: ${place} (search fallback)\n${trimmed}`, canon, shownIds };
 }
 
 // Canon facts of the people and places named stand above every excerpt with an explicit
@@ -566,6 +577,12 @@ function renderHit(r: Hit, vetoes: Parameters<typeof renderInletVetoes>[1], date
   const warnings = indexes
     ? indexes.map((chunkIndex) => renderInletVetoes({ filename: r.filename, chunkIndex }, vetoes)).join("")
     : renderInletVetoes(r, vetoes);
+  for (const index of indexes ?? [r.chunkIndex]) {
+    for (const veto of vetoes.get(`${r.filename}_chunk_${index}`) ?? []) {
+      const memory = /^memory:([1-9]\d*)$/.exec(veto.dst);
+      if (memory) injectedIds.add(Number(memory[1]));
+    }
+  }
   return `[${contextLine(label, 200)}] (${scoreLabel}${src}${date ? `, ${contextLine(date, 40)}` : ""})\n${r.content.slice(0, indexes ? 900 : 500)}${warnings}`;
 }
 
@@ -665,14 +682,23 @@ const [personResults, placeResults, rag, time, thoughts] = await Promise.all([
   findThoughts(thoughtSearches, (query, signal) => memoryFindResponse(query, 6, THOUGHT_FIND_ARGS, signal)),
 ]);
 
-const canonIds = THOUGHTS_ENABLED ? new Set<number>() : undefined;
+const canonIds = new Set<number>();
 const canon = canonBlock([...personResults.flatMap((r) => r.block.canon), ...placeResults.flatMap((r) => r.canon)], canonIds);
-if (canon) parts.push(canon);
+if (canon) {
+  parts.push(canon);
+  for (const id of canonIds) injectedIds.add(id);
+}
 for (const { name, block } of personResults) {
-  if (block.block) parts.push(`## Person: ${name}\n${block.block}`);
+  if (block.block) {
+    parts.push(`## Person: ${name}\n${block.block}`);
+    for (const id of block.shownIds ?? []) injectedIds.add(id);
+  }
 }
 for (const result of placeResults) {
-  if (result.block) parts.push(result.block);
+  if (result.block) {
+    parts.push(result.block);
+    for (const id of result.shownIds ?? []) injectedIds.add(id);
+  }
 }
 
 if (THOUGHTS_ENABLED && thoughts) {
@@ -684,7 +710,7 @@ if (THOUGHTS_ENABLED && thoughts) {
     ]);
     calibrationCandidates = thoughtCandidates(thoughts, excluded);
     const selected = selectThoughts(calibrationCandidates, thoughtSettings(process.env), recentlyShown);
-    const block = renderThoughts(selected);
+    const block = renderThoughts(selected, injectedIds);
     if (block) {
       parts.push(block);
       rememberChunks(selected.map(thoughtKey));
@@ -725,9 +751,38 @@ if ((process.env.INLET_FINAL_RECAP ?? "").trim() !== "0") {
   for (const { name, block } of personResults) {
     const newest = [...block.canon].sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")))[0];
     const text = newest ? newest.content : (block.card ?? "").trim();
-    if (text) recap.push(`- ${name}: ${short(text)}`);
+    if (text) {
+      recap.push(`- ${name}: ${short(text)}`);
+      if (typeof newest?.id === "number") injectedIds.add(newest.id);
+    }
   }
   if (recap.length) parts.push(`## Sure about the people named (check before writing)\n${recap.join("\n")}`);
 }
 
 console.log(parts.join("\n\n"));
+
+// The hook confirms delivery after deduplication; direct callers already own the output.
+const touchFile = process.env.INLET_TOUCH_FILE;
+if (touchFile && HAS_MEMORY && injectedIds.size) {
+  try { writeFileSync(touchFile, JSON.stringify({ source: 'membrane-injected', ids: [...injectedIds].filter(id => Number.isSafeInteger(id) && id > 0) }), { mode: 0o600 }); }
+  catch { workerLog('[inlet/touch] could not stage delivery report'); }
+}
+if (touchFile === undefined && HAS_MEMORY && injectedIds.size) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      fetch(`${EMBERVY_URL}/touch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${EMBERVY_KEY}` },
+        body: JSON.stringify({ source: "membrane-injected", ids: [...injectedIds].filter(id => Number.isSafeInteger(id) && id > 0) }),
+        signal: controller.signal,
+      }).then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new Error("timeout")); }, 250);
+      }),
+    ]);
+  } catch {
+    workerLog(`[inlet/touch] injection report ${controller.signal.aborted ? 'aborted' : 'unavailable'}; context delivered`);
+  } finally { clearTimeout(timer); controller.abort(); }
+}

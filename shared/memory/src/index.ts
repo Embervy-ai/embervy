@@ -5,12 +5,12 @@
 
 import { contentRange, parseByteRange } from "./byte-range";
 import { boundedBody, invalidIntegerQuery } from "./request-input";
-import { runDaemon, runMechanicalDecay, ensureUsedColumns, cancelArchiveAttempts, daemonSettings, daemonFailureText } from "./daemon";
+import { isInvocationBudgetError, remainingInvocationBudget, budgetedEnv, runDaemon, runMechanicalDecay, restoreArchive, archivePayload, CANON_SQL, ensureUsedColumns, cancelArchiveAttempts, daemonSettings, daemonFailureText } from "./daemon";
 import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/legacy-names";
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.9";
+export const PRODUCT_VERSION = "1.0.10";
 
 
 export interface Env {
@@ -81,6 +81,12 @@ interface EventHotRow {
   tags: string | null;
   embedded: number;
   decay_weight: number;
+  resting_since: string | null;
+  superseded_by?: number | null;
+  similar_to?: number | null;
+  found_via?: number[];
+  similar_entries?: { id: number; ts: string }[];
+  similar_count?: number;
   access_boost_until: string | null;
   last_accessed_at: string | null;
   resolved_at: string | null;
@@ -108,6 +114,7 @@ const TOOLS = [
           description: "goal: long-horizon goals the agent sets for itself (months/years) — NOT embedded, no decay, no resolve; shown as the 'Goals' block at the top of wake. Todos are days/weeks, due_at is hours.",
         },
         content: { type: "string" },
+        supersedes: { oneOf: [{ type: "integer" }, { type: "array", items: { type: "integer" }, maxItems: 50 }], description: "Observation IDs replaced by this observation; never canon. Nothing is deleted." },
         entity: { type: "string", description: "primary entity name" },
         entity_type: { type: "string", description: "for kind=entity (required)" },
         emotion: { type: "string" },
@@ -170,13 +177,14 @@ const TOOLS = [
           type: "object",
           properties: {
             content: { type: "string" },
+            supersedes: { oneOf: [{ type: "integer" }, { type: "array", items: { type: "integer" }, maxItems: 50 }], description: "Existing observation IDs replaced by this event." },
             weight: { type: "string" },
             emotion: { type: "string" },
             tags: { type: "array", items: { type: "string" } },
             status: { type: "string", enum: [...GOAL_STATUSES], description: "kind=goal only: state; every edit stamps 'checked' to now, a content change also stamps 'since'" },
           },
         },
-        re_embed: { type: "boolean" },
+        re_embed: { type: "boolean", description: "Default true. False skips replacing index vectors; observation similarity metadata is still recomputed best-effort." },
       },
       required: ["event_id", "patch"],
     },
@@ -228,7 +236,7 @@ const TOOLS = [
   {
     name: "find",
     description:
-      "Search hot memory (events_hot) and optional archive. Hybrid (vector+keyword), score threshold 0.5, recency boost (half-life 21d default, 365d with entity filter).",
+      "Search hot memory (events_hot) and optional archive. Hybrid (vector+keyword), score threshold 0.5, recency boost (half-life 21d default, 365d with entity filter); canon tags are exempt from age weighting. [resting] marks a resting result, still available in full. Superseded hits follow their chain (found_via); very similar results collapse to the newest (similar_entries).",
     inputSchema: {
       type: "object",
       properties: {
@@ -244,6 +252,8 @@ const TOOLS = [
         limit: { type: "number" },
         mode: { type: "string", enum: ["vector", "keyword", "hybrid"] },
         include_archive: { type: "boolean" },
+        include_superseded: { type: "boolean", description: "Show replaced observations themselves, with superseded_by, instead of their chain ends." },
+        collapse_similar: { type: "boolean", description: "Default true; false keeps very similar observations as separate results." },
         recency_boost: {
           description: "auto (default, entity-aware), true (21d half-life), false (off), or number (custom half-life in days)",
         },
@@ -540,6 +550,19 @@ export function eventVectorIds(eventId: number | string, content?: string | null
   return ids;
 }
 
+async function cleanupVectorIds(env: Env, id: number, row: any): Promise<string[]> {
+  const ids = new Set(eventVectorIds(id, row.content, row.entity_name));
+  if (safeJsonParse<any>(row.meta, {})?.restore_incomplete) {
+    for (const value of eventVectorIds(id)) ids.add(value);
+    const headers = await env.VECTORS.getByIds([`event-${id}`, `event-${id}-0`]);
+    for (const header of headers) {
+      const count = Number(header.metadata?.total_chunks);
+      if (Number.isSafeInteger(count) && count > 0) for (let i = 0; i < count; i++) ids.add(`event-${id}-${i}`);
+    }
+  }
+  return [...ids];
+}
+
 function safeJsonParse<T>(s: string | null | undefined, fallback: T): T {
   if (!s) return fallback;
   try {
@@ -556,7 +579,7 @@ async function upsertEventVectors(
   entity: string | null | undefined,
   kind: string,
   weight: string,
-): Promise<void> {
+): Promise<number[]> {
   const entityPrefix = entity ? `[${entity}] ` : "";
   const chunks = chunkForEmbedding(entityPrefix + content);
   const tsStr = new Date().toISOString().replace("T", " ").substring(0, 19);
@@ -579,6 +602,7 @@ async function upsertEventVectors(
     });
   }
   await env.VECTORS.upsert(upserts);
+  return upserts[0].values;
 }
 
 // Encode Uint8Array to base64 in chunks (spread args overflows stack ~64KB+).
@@ -660,11 +684,189 @@ function fmtDue(iso: string): string {
   return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : iso;
 }
 
+// Similarity is recorded at write time; delivery never reads vectors for pair comparisons.
+export const WRITE_NEIGHBOR_THRESHOLD = 0.85;
+export const VERY_SIMILAR_THRESHOLD = 0.95;
+export const RESTING_SCORE_FACTOR = 0.9;
+export const LOOKUP_CANDIDATE_LIMIT = 20;
+export const MAX_SIMILARITY_DEPTH = 32;
+const canonTags = (row: any): string[] => {
+  const tags = safeJsonParse<unknown>(row.tags, []);
+  return Array.isArray(tags) ? tags.filter(t => typeof t === 'string') : [];
+};
+const isCanon = (row: any) => canonTags(row).some(t => t === 'canon' || t.startsWith('canon:'));
+
+async function supersessionTargets(env: Env, value: any, successor: any): Promise<number[]> {
+  if (value == null) return [];
+  const ids = [...new Set(Array.isArray(value) ? value : [value])];
+  if (!ids.length) return [];
+  if (ids.length > 50 || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) throw new Error("supersedes: one to fifty positive integer IDs required");
+  if (successor.kind !== "observation") throw new Error("supersedes: only observations can supersede observations");
+  const chain = successor.id ? (await env.DB.prepare(`WITH RECURSIVE chain(id) AS (
+    SELECT id FROM events_hot WHERE id = ?
+    UNION SELECT h.superseded_by FROM events_hot h JOIN chain c ON h.id = c.id WHERE h.superseded_by IS NOT NULL
+  ) SELECT id FROM chain`).bind(successor.id).all<any>()).results : [];
+  const reachable = new Set(chain.map((r: any) => r.id));
+  for (const id of ids) {
+    if (id === successor.id) throw new Error("supersedes: cannot supersede itself");
+    let target = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
+    if (!target) {
+      const archived = await env.DB.prepare(`SELECT * FROM events_archive WHERE id = ?`).bind(id).first<any>();
+      if (archived) {
+        if (archived.kind !== 'observation') throw new Error(`supersedes: ${id} is not an observation`);
+        if (isCanon(archived)) throw new Error(`supersedes: ${id} is canon; use its key`);
+        await restoreArchive(env, [id]);
+        target = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
+        if (!target) throw new Error(`supersedes: archived observation ${id} could not be restored; retry later`);
+      }
+    }
+    if (!target) throw new Error(`supersedes: unknown observation ${id}`);
+    if (target.kind !== "observation") throw new Error(`supersedes: ${id} is not an observation`);
+    if (isCanon(target)) throw new Error(`supersedes: ${id} is canon; use its key`);
+    if (reachable.has(id)) throw new Error("supersedes: would create a cycle");
+  }
+  return ids as number[];
+}
+
+export async function deliveryRows(env: Env, rows: any[], includeSuperseded = false, collapse = true, accepts: (row: any) => boolean = () => true): Promise<any[]> {
+  if (!rows.length) return [];
+  const ids = [...new Set(rows.map(r => r.id))];
+  // One recursive read gathers the delivery graph for the whole candidate set.
+  const graph = (await env.DB.prepare(`WITH RECURSIVE delivery_graph(id) AS (
+    SELECT id FROM events_hot WHERE id IN (SELECT value FROM json_each(?))
+    UNION SELECT h.superseded_by FROM events_hot h JOIN delivery_graph g ON h.id = g.id WHERE h.superseded_by IS NOT NULL
+    UNION SELECT json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into') FROM events_hot h JOIN delivery_graph g ON h.id = g.id WHERE json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into') IS NOT NULL
+  ), similarity_graph(id, depth) AS (
+    SELECT id, 0 FROM delivery_graph
+    UNION SELECT h.similar_to, g.depth + 1 FROM events_hot h JOIN similarity_graph g ON h.id = g.id
+      WHERE h.similar_to IS NOT NULL AND g.depth < ${MAX_SIMILARITY_DEPTH}
+  ) SELECT DISTINCT h.id, h.kind, h.tags, h.superseded_by, h.similar_to,
+    json_object('consolidated_into', json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into')) AS meta
+    FROM events_hot h JOIN similarity_graph g ON h.id = g.id`).bind(JSON.stringify(ids)).all<any>()).results;
+  const all = new Map<number, any>(graph.map(r => [r.id, r]));
+  const byId = new Map<number, any>();
+  for (const original of rows) {
+    let end = all.get(original.id);
+    const seen = new Set<number>();
+    let retained: any = null;
+    while (end) {
+      if (seen.has(end.id)) { end = retained; break; }
+      seen.add(end.id);
+      const consolidation = safeJsonParse<any>(end.meta, {})?.consolidated_into;
+      const next = consolidation || (!includeSuperseded && end.superseded_by);
+      if (!next) break;
+      end = all.get(Number(next));
+      // Legacy consolidation could point back into its supersession ancestry.
+      // The explicitly retained row wins that historical mixed-link cycle.
+      if (consolidation) retained = end;
+    }
+    if (!end) continue;
+    const existing = byId.get(end.id);
+    const row = existing ?? { ...end, _final_score: original._final_score };
+    row.found_via = [...new Set([...(row.found_via ?? []), ...(original.id !== end.id ? [original.id] : [])])];
+    if (existing && original._final_score > row._final_score) row._final_score = original._final_score;
+    byId.set(end.id, row);
+  }
+  // Fetch bodies only for resolved delivery candidates, never for similarity intermediates.
+  const bodies = byId.size ? (await env.DB.prepare('SELECT * FROM events_hot WHERE id IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify([...byId.keys()])).all<any>()).results : [];
+  const delivered = bodies.filter(accepts).map(row => ({ ...row, _final_score: byId.get(row.id)._final_score, found_via: byId.get(row.id).found_via }));
+  if (!collapse) return delivered;
+  const parent = new Map<number, number>();
+  const root = (id: number): number => { const p = parent.get(id); return p === undefined || p === id ? id : root(p); };
+  for (const row of delivered) {
+    let current = row;
+    const seen = new Set<number>();
+    while (current && seen.size < MAX_SIMILARITY_DEPTH && !seen.has(current.id) && current.kind === 'observation' && !isCanon(current)) {
+      seen.add(current.id);
+      // Explicitly requested historical rows remain visible, even inside a similarity group.
+      if (includeSuperseded && current.superseded_by) break;
+      const next = all.get(current.similar_to);
+      if (!next || isCanon(next) || (includeSuperseded && next.superseded_by)) break;
+      const a = root(row.id), b = root(next.id);
+      if (a !== b) parent.set(b, a);
+      current = next;
+    }
+  }
+  const groups = new Map<number, any[]>();
+  for (const row of delivered) { const key = root(row.id); groups.set(key, [...(groups.get(key) ?? []), row]); }
+  return [...groups.values()].map(group => {
+    group.sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id);
+    const winner = group[0];
+    if (group.length > 1) {
+      winner._final_score = Math.max(...group.map(r => r._final_score ?? 0));
+      winner.similar_entries = group.slice(1, 4).map(({ id, ts }) => ({ id, ts }));
+      winner.similar_count = group.length - 1;
+      winner.found_via = [...new Set(group.flatMap(r => [r.id, ...(r.found_via ?? [])]))].filter(id => id !== winner.id);
+    }
+    return winner;
+  });
+}
+
+export async function recordNeighbors(env: Env, row: any, vector: number[], excluded: number[] = [], checked = false): Promise<any[]> {
+  if (row.kind !== "observation" || canonTags(row).some(t => t.startsWith('canon:'))) return [];
+  const response = await env.VECTORS.query(vector, { topK: 20, returnMetadata: "all" });
+  const neighbors: any[] = [];
+  const seen = new Set<number>([row.id, ...excluded]);
+  const scores = new Map<number, number>();
+  for (const match of [...response.matches].sort((a, b) => b.score - a.score).slice(0, 20)) {
+    const id = parseVectorId(match.id);
+    if (match.score >= WRITE_NEIGHBOR_THRESHOLD && id !== null && !seen.has(id) && !scores.has(id)) scores.set(id, match.score);
+  }
+  const ids = [...scores.keys()];
+  // One bounded D1 read resolves all candidate chains, including multi-chunk matches.
+  const ends = ids.length ? (await env.DB.prepare(`WITH RECURSIVE chain(matched_id, id) AS (
+    SELECT id, id FROM events_hot WHERE id IN (${ids.map(() => '?').join(',')})
+    UNION SELECT c.matched_id, h.superseded_by FROM chain c JOIN events_hot h ON h.id = c.id WHERE h.superseded_by IS NOT NULL
+  ) SELECT c.matched_id, h.* FROM chain c JOIN events_hot h ON h.id = c.id WHERE h.superseded_by IS NULL`).bind(...ids).all<any>()).results : [];
+  const byMatch = new Map<number, any>(ends.map((candidate: any) => [candidate.matched_id, candidate] as [number, any]));
+  let nearest: number | null = null;
+  for (const [id, score] of scores) {
+    const candidate = byMatch.get(id);
+    if (!candidate || seen.has(candidate.id) || candidate.kind !== 'observation' || safeJsonParse<any>(candidate.meta, {})?.consolidated_into) continue;
+    seen.add(candidate.id);
+    if (nearest === null && score >= VERY_SIMILAR_THRESHOLD && !isCanon(row) && !isCanon(candidate) &&
+      (candidate.entity_name ?? null) === (row.entity_name ?? null) &&
+      (candidate.ts < row.ts || candidate.ts === row.ts && candidate.id < row.id)) nearest = candidate.id;
+    if (neighbors.length < 3) neighbors.push(candidate);
+  }
+  await env.DB.prepare(`UPDATE events_hot SET similar_to = (SELECT id FROM events_hot WHERE id = ? AND NOT COALESCE(${CANON_SQL}, 0)), similarity_checked_at = CASE WHEN ? THEN datetime('now') ELSE NULL END WHERE id = ?`).bind(nearest, checked || nearest !== null ? 1 : 0, row.id).run();
+  return neighbors;
+}
+
+export async function backfillSimilarity(env: Env) {
+  await ensureUsedColumns(env);
+  const limit = Math.min(150, Math.max(0, Math.floor((remainingInvocationBudget(env) - 20) / 5)));
+  if (!limit) throw new Error('Similarity maintenance deferred: invocation subrequest budget exhausted');
+  const rows = (await env.DB.prepare(`SELECT * FROM events_hot WHERE kind = 'observation' AND embedded = 1
+    AND julianday(ts) <= julianday('now', '-1 hour') AND similarity_checked_at IS NULL AND superseded_by IS NULL
+    AND (meta IS NULL OR json_valid(meta))
+    AND NOT COALESCE(${CANON_SQL}, 0)
+    AND NOT COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.consolidated_into'), 0)
+    AND NOT COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.embedding_failed'), 0)
+    ORDER BY COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.similarity_attempted_at'), ''), id LIMIT ?`).bind(limit).all<any>()).results;
+  for (const row of rows) {
+    if (remainingInvocationBudget(env) < 25) break;
+    try {
+      await env.DB.prepare(`UPDATE events_hot SET meta = json_set(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.similarity_attempted_at', ?) WHERE id = ? AND (meta IS NULL OR json_valid(meta))`).bind(new Date().toISOString(), row.id).run();
+      const vectors = await env.VECTORS.getByIds([`event-${row.id}`, `event-${row.id}-0`]);
+      const vector = vectors.find(v => v.values?.length)?.values;
+      if (vector) await recordNeighbors(env, row, Array.from(vector), [], true);
+      // An absent or not-yet-visible vector must remain eligible for a later pass.
+    } catch (error) {
+      if (String(error).includes('subrequest budget')) throw error;
+      // Retry unavailable indexes on the next night, without embedding.
+    }
+  }
+}
+
 async function toolWrite(env: Env, args: any) {
   const kind = args.kind as EventKind;
   if (!kind) throw new Error("write: kind required");
   if (!args.content || typeof args.content !== "string") throw new Error("write: content required");
 
+  await ensureUsedColumns(env);
+  const supersedes = await supersessionTargets(env, args.supersedes, { kind });
   // Journals and goals are private records, not search material.
   const embedded = kind === "journal" || kind === "goal" ? 0 : 1;
 
@@ -687,7 +889,7 @@ async function toolWrite(env: Env, args: any) {
   }
   if (args.relation_context) meta.relation_context = args.relation_context;
 
-  const result = await env.DB.prepare(
+  const insert = env.DB.prepare(
     `INSERT INTO events_hot (
       kind, content, entity_name, entity_type, emotion, weight, source, certainty, tags,
       embedded, mood_at_write, meta
@@ -706,10 +908,11 @@ async function toolWrite(env: Env, args: any) {
       embedded,
       moodAtWrite,
       Object.keys(meta).length ? JSON.stringify(meta) : null,
-    )
-    .run();
-
+    );
+  const [result] = await env.DB.batch([insert, ...supersedes.map(id => env.DB.prepare(
+    `UPDATE events_hot SET superseded_by = last_insert_rowid(), resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(id))]);
   const eventId = Number(result.meta.last_row_id);
+  let neighbors: any[] = [];
 
   let superseded = 0;
   if (kind === "observation" && args.entity && Array.isArray(args.tags)) {
@@ -770,7 +973,11 @@ async function toolWrite(env: Env, args: any) {
 
   if (embedded) {
     try {
-      await upsertEventVectors(env, eventId, args.content, args.entity, kind, args.weight ?? "medium");
+      const vector = await upsertEventVectors(env, eventId, args.content, args.entity, kind, args.weight ?? "medium");
+      try {
+        const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(eventId).first<any>();
+        neighbors = await recordNeighbors(env, row, vector, supersedes);
+      } catch { /* Optional similarity must never fail a write. */ }
     } catch (e) {
       console.error("Embedding failed", isErr(e));
       const existingMeta = Object.keys(meta).length ? meta : {};
@@ -784,8 +991,9 @@ async function toolWrite(env: Env, args: any) {
 
   return jsonText(
     `Wrote event ${eventId} (kind=${kind}, weight=${args.weight ?? "medium"}, embedded=${embedded})` +
-      (superseded ? ` — canon upsert: replaced ${superseded} older entry(ies) with the same key` : ""),
-    { event_id: eventId, kind, embedded: embedded === 1, ...(superseded ? { canon_superseded: superseded } : {}) },
+      (superseded ? ` — canon upsert: replaced ${superseded} older entry(ies) with the same key` : "") +
+      (neighbors.length ? `\nNearby observations:\n${neighbors.map(r => `[${r.id}] ${r.ts}: ${r.content.replace(/\s+/g, ' ').slice(0, 160)}`).join('\n')}\nDoes this entry supersede any of these? Use edit(event_id=${eventId}, patch={supersedes:[IDs]}) or supersedes on a future write.` : ""),
+    { event_id: eventId, kind, embedded: embedded === 1, ...(superseded ? { canon_superseded: superseded } : {}), ...(neighbors.length ? { nearby_ids: neighbors.map(r => r.id) } : {}) },
   );
 }
 
@@ -872,9 +1080,10 @@ async function toolTodo(env: Env, args: any) {
 }
 
 async function toolDelete(env: Env, args: any) {
+  await ensureUsedColumns(env);
   const id = Number(args.event_id);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error("delete: positive integer event_id required");
-  type Task = { label: string; sql?: string; binds?: any[]; vectors?: string[]; key?: string; embed?: boolean; replacement?: boolean };
+  type Task = { label: string; sql?: string; binds?: any[]; vectors?: string[]; key?: string; embed?: boolean; preserveSimilar?: boolean; replacement?: boolean; replacement_version?: number };
   let replacing = false;
   const completed: string[] = [];
   const failed: string[] = [];
@@ -894,19 +1103,21 @@ async function toolDelete(env: Env, args: any) {
       if (args.expectedKind && !tasks.some(task => task.label === `kind:${args.expectedKind}`)) return { ...jsonText(`Pending event ${id} is not verified as a ${args.expectedKind}; use delete to resume its cleanup.`), isError: true };
       if (args.replacement && !tasks.some(task => task.replacement)) return { ...jsonText(`Deletion is pending for event ${id}; retry delete first.`), isError: true };
       const replacement = tasks.find(task => task.replacement);
-      if (args.replacement?.fields?.[0] === "content = ?" && replacement?.binds?.[0] !== args.replacement.values[0]) return { ...jsonText(`A different replacement is pending for event ${id}; retry its original content or delete the event.`), isError: true };
+      if (args.replacement?.fields?.[0] === "content = ?" && replacement?.binds?.[0] !== args.replacement.values[0]) return { ...jsonText(`A different replacement is pending for event ${id}; retry edit with its original content.`), isError: true };
     } else if (args.replacement) {
       const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
       if (!row) return { ...jsonText(`Event ${id} not found in hot storage; archived edits are unsupported.`), isError: true };
       const { fields, values, reembed } = args.replacement;
-      tasks = [{ label: `replacement ${id}`, replacement: true, sql: `UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`, binds: [...values, id] }];
+      tasks = [{ label: `replacement ${id}`, replacement: true, replacement_version: 1, sql: `UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`, binds: [...values, id] }];
+      if (args.replacement.clearSimilar) tasks.push({ label: `clear similarity ${id}`, sql: 'UPDATE events_hot SET similar_to = NULL, similarity_checked_at = NULL WHERE similar_to = ?', binds: [id] });
+      for (const target of args.replacement.supersedes ?? []) tasks.push({ label: `supersession ${target}`, sql: `UPDATE events_hot SET superseded_by = ?, resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`, binds: [id, target] });
       if (row.kind === "entity" && row.entity_name) {
         tasks.push({ label: `entity card ${id}`, sql: `UPDATE entity_cards SET description = (SELECT content FROM events_hot WHERE id = ?), updated_at = datetime('now') WHERE name = ? AND description = ?`, binds: [id, row.entity_name, row.content] });
       }
-      if ((reembed || args.replacement.removeVectors) && row.embedded) {
-        tasks.push({ label: `vectors ${id}`, vectors: eventVectorIds(id, row.content, row.entity_name) });
-        if (reembed) tasks.push({ label: `embedding ${id}`, embed: true });
+      if ((reembed || args.replacement.removeVectors) && (row.embedded || safeJsonParse<any>(row.meta, {})?.restore_incomplete)) {
+        tasks.push({ label: `vectors ${id}`, vectors: await cleanupVectorIds(env, id, row) });
       }
+      if (reembed && !['journal', 'goal'].includes(row.kind)) tasks.push({ label: `embedding ${id}`, embed: true, preserveSimilar: args.replacement.preserveSimilar });
       if (args.replacement.removeVectors) tasks.push({ label: "consolidation" });
       await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?)`).bind(id, JSON.stringify(tasks)).run();
     } else {
@@ -934,27 +1145,36 @@ async function toolDelete(env: Env, args: any) {
           await env.DB.prepare(`SELECT * FROM events_archive WHERE id = ?`).bind(eventId).first<any>(),
         ].filter(Boolean);
         if (eventRows[0]) tasks.push({ label: `kind:${eventRows[0].kind}` });
-        const keys = new Set([`archive/${eventId}.json`, ...eventRows.map(r => r.r2_path).filter(Boolean)]);
+        const retained = tables.has("restored_archive_objects")
+          ? (await env.DB.prepare(`SELECT r2_path FROM restored_archive_objects WHERE event_id = ?`).bind(eventId).all<any>()).results : [];
+        const keys = new Set([`archive/${eventId}.json`, ...eventRows.map(r => r.r2_path).filter(Boolean), ...retained.map(r => r.r2_path)]);
         const vectors = new Set<string>();
         for (const row of eventRows) {
-          if (row.content != null) for (const v of eventVectorIds(eventId, row.content, row.entity_name)) vectors.add(v);
+          for (const v of await cleanupVectorIds(env, eventId, row)) vectors.add(v);
         }
         for (const key of keys) {
           const obj = await env.ARCHIVE.get(key);
           if (obj) {
             found = true;
-            const full = await obj.json<any>();
-            for (const v of eventVectorIds(eventId, full.content, full.entity_name)) vectors.add(v);
+            try {
+              const full = await obj.json<any>();
+              for (const v of eventVectorIds(eventId, full.content, full.entity_name)) vectors.add(v);
+            } catch {
+              for (const v of eventVectorIds(eventId)) vectors.add(v);
+            }
           }
           tasks.push({ label: `R2 ${key}`, key });
         }
         if (!vectors.size) for (const v of eventVectorIds(eventId)) vectors.add(v);
-        if (!found && (await env.VECTORS.getByIds([...vectors])).length) found = true;
+        if (!found) for (let start = 0; start < vectors.size; start += 20) {
+          if ((await env.VECTORS.getByIds([...vectors].slice(start, start + 20))).length) found = true;
+        }
         tasks.push({ label: `vectors ${eventId}`, vectors: [...vectors] });
         const video = `videos/${eventId}.mp4`;
         if (await env.ARCHIVE.head(video)) found = true;
         tasks.push({ label: `R2 ${video}`, key: video });
         const linked: [string, string, any[]][] = [
+          ["restored_archive_objects", "event_id = ?", [eventId]],
           ["images_data", "event_id = ?", [eventId]],
           ["event_edges", "from_event = ? OR to_event = ?", [eventId, eventId]],
           ["relations", "source_event_id = ?", [eventId]],
@@ -978,7 +1198,18 @@ async function toolDelete(env: Env, args: any) {
     await cancelArchiveAttempts(env, id);
     replacing = tasks.some(task => task.replacement);
     const archived = await env.DB.prepare(`SELECT r2_path FROM events_archive WHERE id = ?`).bind(id).first<any>();
-    if (replacing && archived) throw new Error("Event was archived before replacement; retry delete or edit a hot event");
+    if (replacing && archived) {
+      const hot = await env.DB.prepare(`SELECT id FROM events_hot WHERE id = ?`).bind(id).first();
+      if (!hot) {
+        await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(id).run();
+        throw new Error('Replacement requires a hot event; restore it and retry edit');
+      }
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS restored_archive_objects (event_id INTEGER NOT NULL, r2_path TEXT NOT NULL, PRIMARY KEY (event_id, r2_path))`).run();
+      await env.DB.batch([
+        env.DB.prepare(`INSERT OR IGNORE INTO restored_archive_objects SELECT id, r2_path FROM events_archive WHERE id = ? AND r2_path IS NOT NULL`).bind(id),
+        env.DB.prepare(`DELETE FROM events_archive WHERE id = ?`).bind(id),
+      ]);
+    }
     if (!replacing && archived?.r2_path && !tasks.some(task => task.key === archived.r2_path)) {
       tasks.push({ label: `R2 ${archived.r2_path}`, key: archived.r2_path });
       await env.DB.prepare(`UPDATE event_deletions SET tasks = ? WHERE id = ?`).bind(JSON.stringify(tasks), id).run();
@@ -989,6 +1220,7 @@ async function toolDelete(env: Env, args: any) {
       await env.DB.batch(sqlTasks.map(task => env.DB.prepare(task.sql!).bind(...(task.binds ?? []))));
       completed.push(...sqlTasks.map(task => task.label));
     } catch (err) {
+      if (isInvocationBudgetError(err)) throw err;
       console.error("memory deletion transaction failed:", err);
       failed.push(...sqlTasks.map(task => `${task.label}: D1 cleanup unavailable`));
     }
@@ -1001,10 +1233,15 @@ async function toolDelete(env: Env, args: any) {
           if (failed.length) continue;
           const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
           if (!row) throw new Error("Replacement target disappeared");
-          await upsertEventVectors(env, id, row.content, row.entity_name, row.kind, row.weight);
+          const vector = await upsertEventVectors(env, id, row.content, row.entity_name, row.kind, row.weight);
+          await env.DB.prepare(`UPDATE events_hot SET embedded = 1 WHERE id = ?`).bind(id).run();
+          if (!task.preserveSimilar) {
+            try { await recordNeighbors(env, row, vector); } catch { /* Optional metadata. */ }
+          }
         }
         completed.push(task.label);
       } catch (err) {
+        if (isInvocationBudgetError(err)) throw err;
         console.error("memory deletion task failed:", task.label, err);
         failed.push(`${task.label}: cleanup unavailable`);
       }
@@ -1015,11 +1252,12 @@ async function toolDelete(env: Env, args: any) {
     }
     if (!failed.length) await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(id).run();
   } catch (err) {
+    if (isInvocationBudgetError(err)) throw err;
     console.error("memory deletion preparation or finalization failed:", err);
     failed.push("cleanup preparation or finalization unavailable");
   }
   const details = { completed, failed };
-  if (failed.length) return { ...jsonText(`Deletion incomplete for event ${id}. Completed (deleted or already absent): ${completed.join(", ") || "none"}. Failed: ${failed.join("; ")}. Retry delete with the same event_id.`, details), isError: true };
+  if (failed.length) return { ...jsonText(`Deletion incomplete for event ${id}. Completed (deleted or already absent): ${completed.join(", ") || "none"}. Failed: ${failed.join("; ")}. Retry ${replacing ? 'edit with the original patch' : 'delete with the same event_id'}.`, details), isError: true };
   if (replacing) {
     if (!args.replacement) return toolDelete(env, args);
     return jsonText(`Edited event ${id}`, details);
@@ -1029,6 +1267,13 @@ async function toolDelete(env: Env, args: any) {
 }
 
 export async function consolidateEvent(env: Env, id: number, keepId: number, reason: string) {
+  const keep = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(keepId).first<any>();
+  if (!keep || keep.kind !== 'observation' || keep.superseded_by || safeJsonParse<any>(keep.meta, {}).consolidated_into || id === keepId) throw new Error('Consolidation requires a live, independent target');
+  const predecessors = (await env.DB.prepare(`WITH RECURSIVE chain(id) AS (
+    SELECT id FROM events_hot WHERE superseded_by = ?
+    UNION SELECT h.id FROM events_hot h JOIN chain c ON h.superseded_by = c.id
+  ) SELECT id FROM chain`).bind(id).all<any>()).results;
+  if (predecessors.some(r => r.id === keepId)) throw new Error('Cannot consolidate into a predecessor');
   const row = await env.DB.prepare(`SELECT kind, meta FROM events_hot WHERE id = ?`).bind(id).first<any>();
   if (!row || row.kind !== "observation") throw new Error(`Consolidation target ${id} not found in hot storage`);
   const meta = { ...safeJsonParse<any>(row.meta, {}), consolidated_into: keepId, consolidation_reason: reason };
@@ -1053,10 +1298,14 @@ async function eventExists(env: Env, id: number): Promise<boolean> {
 }
 
 async function toolEdit(env: Env, args: any) {
+  await ensureUsedColumns(env);
   if (!args.event_id) throw new Error("edit: event_id required");
   // Some MCP wrappers serialize nested objects as JSON strings.
   const rawPatch = args.patch ?? {};
   const patch = typeof rawPatch === "string" ? JSON.parse(rawPatch) : rawPatch;
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('edit: patch must be an object');
+  if (patch.content !== undefined && typeof patch.content !== 'string') throw new Error('edit: content must be a string');
+  for (const key of ['weight', 'emotion']) if (patch[key] !== undefined && patch[key] !== null && typeof patch[key] !== 'string') throw new Error(`edit: ${key} must be a string or null`);
   const fields: string[] = [];
   const values: any[] = [];
   if (patch.content !== undefined) {
@@ -1075,9 +1324,10 @@ async function toolEdit(env: Env, args: any) {
     fields.push("tags = ?");
     values.push(JSON.stringify(patch.tags));
   }
-  const metaRow = await env.DB.prepare(`SELECT kind, meta FROM events_hot WHERE id = ?`)
+  if (patch.supersedes !== undefined && !await env.DB.prepare(`SELECT id FROM events_hot WHERE id = ?`).bind(args.event_id).first()) await restoreArchive(env, [Number(args.event_id)]);
+  const metaRow = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`)
     .bind(args.event_id)
-    .first<{ kind: string; meta: string | null }>();
+    .first<any>();
   if (!metaRow) return { ...jsonText(`Event ${args.event_id} not found in hot storage; archived edits are unsupported.`), isError: true };
   if (metaRow.kind === "goal") {
     const m = safeJsonParse<Record<string, unknown>>(metaRow.meta, {});
@@ -1088,13 +1338,36 @@ async function toolEdit(env: Env, args: any) {
     fields.push("meta = ?");
     values.push(JSON.stringify(m));
   }
-  if (!fields.length) return jsonText("Nothing to edit.");
+  const contentChanged = patch.content !== undefined && patch.content !== metaRow.content;
+  if (contentChanged && safeJsonParse<any>(metaRow.meta, {}).restore_incomplete) {
+    fields.push("meta = json_set(COALESCE(meta, '{}'), '$.restore_edited', 1)");
+  }
+  const targets = await supersessionTargets(env, patch.supersedes, metaRow);
+  if (!fields.length && !targets.length) return jsonText("Nothing to edit.");
+  if (patch.tags !== undefined && isCanon({ tags: JSON.stringify(patch.tags) }) && metaRow.superseded_by) throw new Error("edit: a superseded observation cannot become canon");
+  fields.push("resting_since = CASE WHEN superseded_by IS NULL THEN NULL ELSE resting_since END", "last_engaged_at = CASE WHEN superseded_by IS NULL THEN datetime('now') ELSE last_engaged_at END");
+  if (contentChanged) fields.push("similar_to = NULL", "similarity_checked_at = NULL");
+  if (contentChanged && args.re_embed === false) fields.push("embedded = 0");
+  const clearSimilar = contentChanged || patch.tags !== undefined && isCanon({ tags: JSON.stringify(patch.tags) });
+  if (!contentChanged && clearSimilar) fields.push('similar_to = NULL', 'similarity_checked_at = NULL');
 
   if (patch.content !== undefined) {
-    return toolDelete(env, { event_id: args.event_id, replacement: { fields, values, reembed: args.re_embed !== false } });
+    const result = await toolDelete(env, { event_id: args.event_id, replacement: { fields, values, reembed: args.re_embed !== false, preserveSimilar: !contentChanged, supersedes: targets, clearSimilar } });
+    if (contentChanged && !result.isError && args.re_embed === false && metaRow.kind === 'observation') {
+      try {
+        const current = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(args.event_id).first<any>();
+        if (!isCanon(current)) {
+          const text = `${current.entity_name ? `[${current.entity_name}] ` : ''}${current.content}`;
+          await recordNeighbors(env, current, await getEmbedding(env, chunkForEmbedding(text)[0]));
+        }
+      } catch { /* Optional metadata stays empty if fresh similarity cannot be determined. */ }
+    }
+    return result;
   }
   values.push(args.event_id);
-  const result = await env.DB.prepare(`UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`).bind(...values).run();
+  const [result] = await env.DB.batch([env.DB.prepare(`UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`).bind(...values),
+    ...(clearSimilar ? [env.DB.prepare('UPDATE events_hot SET similar_to = NULL, similarity_checked_at = NULL WHERE similar_to = ?').bind(args.event_id)] : []),
+    ...targets.map(id => env.DB.prepare(`UPDATE events_hot SET superseded_by = ?, resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(args.event_id, id))]);
   if (!result.meta.changes) return { ...jsonText(`Event ${args.event_id} not found.`), isError: true };
 
   return jsonText(`Edited event ${args.event_id}`);
@@ -1329,7 +1602,7 @@ async function retryFailedEmbeddings(env: Env, limit = 25): Promise<{ scanned: n
   const rows = (
     await env.DB.prepare(
       `SELECT id, content, entity_name, kind, weight, meta FROM events_hot
-       WHERE embedded = 1 AND meta LIKE '%"embedding_failed":true%'
+       WHERE meta LIKE '%"embedding_failed":true%' AND kind NOT IN ('journal', 'goal')
        ORDER BY id LIMIT ?`,
     )
       .bind(limit)
@@ -1345,11 +1618,12 @@ async function retryFailedEmbeddings(env: Env, limit = 25): Promise<{ scanned: n
       } catch {}
       delete meta.embedding_failed;
       delete meta.embedding_error;
-      await env.DB.prepare(`UPDATE events_hot SET meta = ? WHERE id = ?`)
+      await env.DB.prepare(`UPDATE events_hot SET embedded = 1, meta = ? WHERE id = ?`)
         .bind(Object.keys(meta).length ? JSON.stringify(meta) : null, row.id)
         .run();
       ok++;
     } catch (e) {
+      if (String(e).includes('subrequest budget')) throw e;
       console.error(`Embedding retry failed for event ${row.id}`, isErr(e));
     }
   }
@@ -1394,6 +1668,7 @@ export const VECTORIZE_MAX_TOPK_WITH_METADATA = 50;
 
 async function findStructured(env: Env, args: any): Promise<{ events: EventHotRow[]; archive_hits: any[] }> {
   if (!args.query) throw new Error("find: query required");
+  await ensureUsedColumns(env);
   const limit = clampLimit(args.limit, 20, 100);
   const mode = args.mode ?? "hybrid";
   const kindFilter = args.kind
@@ -1402,6 +1677,7 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
       : [args.kind]
     : null;
 
+  if (kindFilter && kindFilter.length > 50) throw new Error("find: at most 50 kinds allowed");
   const recencyMode = args.recency_boost ?? "auto";
   let halflifeDays: number;
   if (recencyMode === false) {
@@ -1445,18 +1721,27 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     }
   }
 
-  if (mode === "keyword" || (mode === "hybrid" && hits.length < limit)) {
+  const accepts = (h: any) => (!kindFilter || kindFilter.includes(h.kind)) && (!args.entity || h.entity_name === args.entity) && (args.resolved === undefined || !!h.resolved_at === args.resolved);
+  let deliveredVectors = await deliveryRows(env, hits.map(h => ({ ...h, _final_score: (vectorScores.get(h.id) ?? 0) * (isCanon(h) ? 1 : recencyFactor(h.ts, halflifeDays)) })), args.include_superseded === true, args.collapse_similar !== false, accepts);
+  const needsKeywords = deliveredVectors.length < limit;
+  let addedKeywords = false;
+  if (mode === "keyword" || mode === "hybrid" && needsKeywords) {
     // Bounded terms avoid D1's LIKE complexity limit on long queries.
     const terms = kwTerms(args.query);
     try {
-      const where = terms.map(() => "content LIKE ?").join(" AND ");
+      const filters = terms.map(() => "(content LIKE ? OR tags LIKE ?)");
+      const binds: any[] = terms.flatMap(t => [`%${t}%`, `%${t}%`]);
+      if (kindFilter) { filters.push(`kind IN (${kindFilter.map(() => "?").join(",")})`); binds.push(...kindFilter); }
+      if (args.entity) { filters.push("entity_name = ?"); binds.push(args.entity); }
+      if (args.resolved === true) filters.push("resolved_at IS NOT NULL");
+      if (args.resolved === false) filters.push("resolved_at IS NULL");
       const kw = await env.DB.prepare(
-        `SELECT * FROM events_hot WHERE ${where} ORDER BY ts DESC LIMIT ?`,
+        `SELECT * FROM events_hot WHERE ${filters.join(" AND ")} ORDER BY ts DESC LIMIT ?`,
       )
-        .bind(...terms.map((t) => `%${t}%`), limit)
+        .bind(...binds, mode === 'keyword' ? Math.min(limit * 4, 400) : limit)
         .all<EventHotRow>();
       const seen = new Set(hits.map((h) => h.id));
-      for (const r of kw.results) if (!seen.has(r.id)) hits.push(r);
+      for (const r of kw.results) if (!seen.has(r.id)) { hits.push(r); addedKeywords = true; }
     } catch (e) {
       console.error("Keyword search failed", isErr(e));
     }
@@ -1467,24 +1752,18 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
   if (args.resolved === true) hits = hits.filter((h) => h.resolved_at);
   if (args.resolved === false) hits = hits.filter((h) => !h.resolved_at);
 
-  hits = hits.filter((h) => {
-    if (!h.meta) return true;
-    try {
-      const meta = safeJsonParse<any>(h.meta, {});
-      return !meta.consolidated_into;
-    } catch {
-      return true;
-    }
-  });
-
   hits = hits
     .map((h) => {
       const vs = vectorScores.get(h.id) ?? 0.5;
-      const rf = recencyFactor(h.ts, halflifeDays);
+      const rf = isCanon(h) ? 1 : recencyFactor(h.ts, halflifeDays);
       return { ...h, _final_score: vs * rf };
     })
     .sort((a, b) => (b as any)._final_score - (a as any)._final_score);
 
+  hits = addedKeywords ? await deliveryRows(env, hits, args.include_superseded === true, args.collapse_similar !== false, accepts) : deliveredVectors;
+  for (const hit of hits) if (hit.resting_since) (hit as any)._final_score *= RESTING_SCORE_FACTOR;
+  const hasVector = (h: any) => vectorScores.has(h.id) || (h.found_via ?? []).some((id: number) => vectorScores.has(id));
+  hits.sort((a, b) => Number(hasVector(b)) - Number(hasVector(a)) || (b as any)._final_score - (a as any)._final_score);
   hits = hits.slice(0, limit) as EventHotRow[];
 
   // Automated searches can disable touches so retrieval alone does not reinforce its own ranking.
@@ -1492,18 +1771,18 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     const ids = hits.map((h) => h.id);
     const placeholders = ids.map(() => "?").join(",");
     await env.DB.prepare(
-      `UPDATE events_hot SET last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1 WHERE id IN (${placeholders})`,
+      `UPDATE events_hot SET last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1 WHERE superseded_by IS NULL AND id IN (${placeholders})`,
     )
       .bind(...ids)
       .run();
 
     const qualifiedIds = hits
-      .filter((h) => (vectorScores.get(h.id) ?? 0) >= VECTOR_SCORE_THRESHOLD)
+      .filter((h) => !h.superseded_by && Math.max(vectorScores.get(h.id) ?? 0, ...(h.found_via ?? []).map(id => vectorScores.get(id) ?? 0)) >= VECTOR_SCORE_THRESHOLD)
       .map((h) => h.id);
     if (qualifiedIds.length) {
       const qph = qualifiedIds.map(() => "?").join(",");
       await env.DB.prepare(
-        `UPDATE events_hot SET last_searched_at = datetime('now') WHERE id IN (${qph})`,
+        `UPDATE events_hot SET last_searched_at = datetime('now'), resting_since = NULL WHERE superseded_by IS NULL AND id IN (${qph})`,
       )
         .bind(...qualifiedIds)
         .run();
@@ -1530,8 +1809,8 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     // Keyword fallback on summary — content is usually NULL after R2 archival.
     if (archiveHits.length < Math.min(limit, 20)) {
       const terms = kwTerms(args.query);
-      const where = terms.map(() => "(summary LIKE ? OR content LIKE ?)").join(" AND ");
-      const binds = terms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+      const where = terms.map(() => "(summary LIKE ? OR content LIKE ? OR tags LIKE ?)").join(" AND ");
+      const binds = terms.flatMap((t) => [`%${t}%`, `%${t}%`, `%${t}%`]);
       try {
         const arch = await env.DB.prepare(
           `SELECT * FROM events_archive WHERE ${where} ORDER BY ts DESC LIMIT ?`,
@@ -1552,6 +1831,15 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     (!args.entity || h.entity_name === args.entity) &&
     (args.resolved !== true || !!h.resolved_at) &&
     (args.resolved !== false || !h.resolved_at));
+  let archiveReads = 0;
+  for (const hit of archiveHits) {
+    if (hit.r2_path && archiveReads++ >= 5) { hit.content = hit.summary ?? ""; hit.content_truncated = true; continue; }
+    try {
+      const payload = await archivePayload(env, hit);
+      hit.content = payload.value.content;
+      if (payload.incomplete) hit.content_truncated = true;
+    } catch { hit.content = hit.summary ?? ""; hit.content_truncated = true; }
+  }
   return { events: hits, archive_hits: archiveHits };
 }
 
@@ -1561,9 +1849,9 @@ async function toolFind(env: Env, args: any) {
   const lines = events
     .map(
       (h) =>
-        `[${h.id}] ${h.ts} (${h.kind}/${h.weight}) ${h.entity_name ?? "—"}: ${h.content.slice(0, 200)}${
+        `[${h.id}]${h.resting_since ? " [resting]" : ""} ${h.ts} (${h.kind}/${h.weight}) ${h.entity_name ?? "—"}: ${h.content.slice(0, 200)}${
           h.content.length > 200 ? "..." : ""
-        }`,
+        }${h.superseded_by ? ` [superseded by ${h.superseded_by}]` : ""}${h.found_via?.length ? ` [found via ${h.found_via.join(', ')}]` : ""}${h.similar_entries?.length ? `\n  Similar: ${h.similar_entries.map(r => `[${r.id}] ${r.ts}`).join('; ')} (${h.similar_count} older)` : ""}`,
     )
     .join("\n");
 
@@ -1705,6 +1993,7 @@ export function isTemplateSurface(pattern: string, observations: string[]): bool
 }
 
 async function toolWake(env: Env) {
+  await ensureUsedColumns(env);
   const now = new Date();
   const utc = now.toISOString().replace("T", " ").substring(0, 19);
   const zone = timezone(env);
@@ -1757,7 +2046,7 @@ async function toolWake(env: Env) {
     for (const chunk of bindChunks([...new Set(s.source_event_ids)])) {
       const placeholders = chunk.map(() => "?").join(",");
       const rows = await env.DB.prepare(
-        `SELECT id, ts, content FROM events_hot WHERE id IN (${placeholders}) ORDER BY ts ASC`,
+        `SELECT id, ts, content FROM events_hot WHERE superseded_by IS NULL AND id IN (${placeholders}) ORDER BY ts ASC`,
       ).bind(...chunk).all<{ id: number; ts: string; content: string }>();
       evidence.push(...rows.results);
     }
@@ -1786,8 +2075,8 @@ async function toolWake(env: Env) {
     `SELECT e.id, e.from_event, e.to_event, e.relation, e.strength, e.proposed_by, e.reason,
             substr(f.content, 1, 90) AS from_content, substr(t.content, 1, 90) AS to_content
      FROM event_edges e
-     LEFT JOIN events_hot f ON f.id = e.from_event
-     LEFT JOIN events_hot t ON t.id = e.to_event
+     LEFT JOIN events_hot f ON f.id = e.from_event AND f.superseded_by IS NULL AND COALESCE(json_extract(CASE WHEN json_valid(f.meta) THEN f.meta ELSE '{}' END, '$.consolidated_into'), 0) = 0
+     LEFT JOIN events_hot t ON t.id = e.to_event AND t.superseded_by IS NULL AND COALESCE(json_extract(CASE WHEN json_valid(t.meta) THEN t.meta ELSE '{}' END, '$.consolidated_into'), 0) = 0
      WHERE e.status = 'tentative' ORDER BY e.created_at DESC LIMIT 5`,
   ).all<{ id: number; from_event: number; to_event: number; relation: string; strength: number; proposed_by: string; reason: string | null; from_content: string | null; to_content: string | null }>();
   const tentativeTotal = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM event_edges WHERE status = 'tentative'`).first<{ n: number }>())?.n ?? 0;
@@ -1808,12 +2097,12 @@ async function toolWake(env: Env) {
 
   const unresolvedObs = await env.DB.prepare(
     `SELECT id, content, weight, ts FROM events_hot
-     WHERE kind = 'observation' AND resolved_at IS NULL AND weight IN ('medium','heavy')
+     WHERE kind = 'observation' AND resolved_at IS NULL AND resting_since IS NULL AND superseded_by IS NULL AND weight IN ('medium','heavy')
      ORDER BY COALESCE(salience, 0) DESC, CASE weight WHEN 'heavy' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, ts ASC LIMIT 10`,
   ).all<{ id: number; content: string; weight: string; ts: string }>();
 
   const unresolvedTotalRow = await env.DB.prepare(
-    `SELECT COUNT(*) as n FROM events_hot WHERE kind = 'observation' AND resolved_at IS NULL`,
+    `SELECT COUNT(*) as n FROM events_hot WHERE kind = 'observation' AND resolved_at IS NULL AND resting_since IS NULL AND superseded_by IS NULL AND weight IN ('medium','heavy')`,
   ).first<{ n: number }>();
   const unresolvedTotal = unresolvedTotalRow?.n ?? 0;
 
@@ -1900,6 +2189,25 @@ async function toolWake(env: Env) {
 }
 
 async function toolHealth(env: Env) {
+  let resting: any = null, canonArchive: any = null, incomplete: any = null;
+  try {
+    await ensureUsedColumns(env);
+    resting = await env.DB.prepare(`SELECT
+      SUM(resting_since IS NULL) AS awake_count,
+      SUM(resting_since IS NOT NULL) AS resting_count,
+      SUM(superseded_by IS NOT NULL) AS superseded_count,
+      SUM(kind = 'observation' AND resolved_at IS NULL AND weight IN ('medium','heavy')
+        AND resting_since IS NULL AND superseded_by IS NULL) AS unresolved_awake,
+      SUM(resting_since IS NOT NULL AND COALESCE(${CANON_SQL}, 0)) AS canon_resting_count
+      FROM events_hot`).first<any>();
+    canonArchive = await env.DB.prepare(`SELECT COUNT(*) AS n FROM events_archive WHERE ${CANON_SQL}`).first<{ n: number }>();
+    incomplete = await env.DB.prepare(`SELECT COUNT(*) AS n,
+      SUM(NOT COALESCE(json_extract(meta, '$.restore_edited'), 0)
+        AND NOT COALESCE(json_extract(meta, '$.restore_retry_missing'), 0)
+        AND NOT COALESCE(json_extract(meta, '$.restore_retry_invalid'), 0)
+        AND (CASE WHEN json_type(meta, '$.restore_summary') IS NULL THEN last_engaged_at IS NULL ELSE content = json_extract(meta, '$.restore_summary') END)) AS pending
+      FROM events_hot WHERE json_valid(meta) AND json_extract(meta, '$.restore_incomplete') = 1`).first<any>();
+  } catch { /* Optional state queries must not disable health. */ }
   // Older houses may not have applied the additive dream-runs migration yet.
   // Keep all pre-existing health fields available even if this optional read fails.
   const dreamAttempt = async () => {
@@ -1943,7 +2251,16 @@ async function toolHealth(env: Env) {
     ...daemonSettings(env),
     hot_count: hotCount?.n ?? 0,
     archive_count: archCount?.n ?? 0,
+    awake_count: resting ? resting.awake_count ?? 0 : null,
+    resting_count: resting ? resting.resting_count ?? 0 : null,
+    superseded_count: resting ? resting.superseded_count ?? 0 : null,
+    restore_pending_count: archCount?.n ?? 0,
+    restore_incomplete_count: incomplete?.n ?? null,
+    restore_retry_pending_count: incomplete ? incomplete.pending ?? 0 : null,
+    canon_resting_count: resting ? resting.canon_resting_count ?? 0 : null,
+    canon_archive_count: canonArchive?.n ?? null,
     unresolved_observations: openCount?.n ?? 0,
+    unresolved_awake: resting ? resting.unresolved_awake ?? 0 : null,
     daemon_last_run: daemonRow?.started_at ?? null,
     daemon_last_ok: daemonRow?.ok === 1,
     dream_last_run: dreamRow?.created_at ?? null,
@@ -1961,7 +2278,8 @@ async function toolHealth(env: Env) {
     `Daemon settings: model=${out.daemon_llm_model}, max_tokens=${out.daemon_max_tokens}, timeout_ms=${out.daemon_timeout_ms}`,
     `Hot events: ${out.hot_count}`,
     `Archived events: ${out.archive_count}`,
-    `Unresolved observations: ${out.unresolved_observations}`,
+    `Memory state: ${out.awake_count} awake, ${out.resting_count} resting, ${out.superseded_count} superseded, ${out.restore_pending_count} awaiting restoration; canon: ${out.canon_resting_count} resting, ${out.canon_archive_count} archived`,
+    `Unresolved observations: ${out.unresolved_observations} (${out.unresolved_awake ?? "unknown"} awake)`,
     `Daemon last run: ${out.daemon_last_run ?? "never"} (${out.daemon_last_ok ? "ok" : "failed"})`,
     `Daemon mode: ${out.daemon_mode} (backlog cursor=${out.backlog_cursor})`,
     `Dream last run: ${out.dream_last_run ?? "never"}`,
@@ -1973,30 +2291,24 @@ async function toolHealth(env: Env) {
 }
 
 async function toolResolve(env: Env, args: any) {
+  await ensureUsedColumns(env);
   if (!args.event_id || !args.note) throw new Error("resolve: event_id and note required");
   const target = await env.DB.prepare(`SELECT id FROM events_hot WHERE id = ?`).bind(args.event_id).first();
   if (!target) return { ...jsonText(`Event ${args.event_id} not found in hot storage; archived resolution is unsupported.`), isError: true };
+  const note = String(args.note);
+  const engage = note.length > 20 && !(/^→\s*Surface\s+#?\d+/.test(note.trim()) || /Bookkeeping/i.test(note));
   await env.DB.prepare(
-    `UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = ? WHERE id = ?`,
+    `UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = ?, resting_since = CASE WHEN ? AND superseded_by IS NULL THEN NULL ELSE resting_since END, last_engaged_at = CASE WHEN ? AND superseded_by IS NULL THEN datetime('now') ELSE last_engaged_at END WHERE id = ?`,
   )
-    .bind(args.note, args.event_id)
+    .bind(args.note, engage ? 1 : 0, engage ? 1 : 0, args.event_id)
     .run();
 
-  // Bookkeeping notes must not count as engagement or bulk resolution would distort ranking.
-  const note = String(args.note);
-  const isPointerNote = /^→\s*Surface\s+#?\d+/.test(note.trim()) || /Bookkeeping/i.test(note);
-  if (note.length > 20 && !isPointerNote) {
-    await env.DB.prepare(
-      `UPDATE events_hot SET last_engaged_at = datetime('now') WHERE id = ?`,
-    )
-      .bind(args.event_id)
-      .run();
-  }
 
   return jsonText(`Resolved event ${args.event_id} with note: ${args.note}`);
 }
 
 async function toolEngage(env: Env, args: any) {
+  await ensureUsedColumns(env);
   if (!args.surface_id || !args.meaning) throw new Error("engage: surface_id and meaning required");
   const surface = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ? AND kind = 'surface'`)
     .bind(args.surface_id)
@@ -2007,7 +2319,7 @@ async function toolEngage(env: Env, args: any) {
   const sourceIds: number[] = meta.source_event_ids ?? [];
 
   await env.DB.prepare(
-    `UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = ? WHERE id = ?`,
+    `UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = ?, resting_since = NULL WHERE id = ?`,
   )
     .bind(args.meaning, args.surface_id)
     .run();
@@ -2019,8 +2331,9 @@ async function toolEngage(env: Env, args: any) {
        SET access_boost_until = datetime('now', '+7 days'),
            last_accessed_at  = datetime('now'),
            last_engaged_at   = datetime('now'),
+           resting_since     = NULL,
            access_count      = COALESCE(access_count,0) + 1
-       WHERE id IN (${placeholders})`,
+       WHERE superseded_by IS NULL AND id IN (${placeholders})`,
     )
       .bind(...chunk)
       .run();
@@ -2076,7 +2389,6 @@ async function toolCollide(env: Env, args: any) {
         allHits.push({ seed, events: [], cold: cold.hits });
         continue;
       }
-      ids.forEach((id) => allTouchedIds.add(id));
       const placeholders = ids.map(() => "?").join(",");
       const rows = await env.DB.prepare(
         `SELECT * FROM events_hot WHERE id IN (${placeholders})`,
@@ -2084,7 +2396,9 @@ async function toolCollide(env: Env, args: any) {
         .bind(...ids)
         .all<EventHotRow>();
       const cold = await recallStructured(env, { query: seed, limit: limitPerSeed });
-      allHits.push({ seed, events: rows.results, cold: cold.hits });
+      const delivered = await deliveryRows(env, rows.results);
+      delivered.forEach(row => allTouchedIds.add(row.id));
+      allHits.push({ seed, events: delivered, cold: cold.hits });
     } catch (e) {
       console.error(`Collide seed "${seed}" failed`, isErr(e));
       const cold = await recallStructured(env, { query: seed, limit: limitPerSeed }).catch(() => ({ hits: [] }));
@@ -2095,7 +2409,7 @@ async function toolCollide(env: Env, args: any) {
   for (const ids of bindChunks([...allTouchedIds])) {
     const ph = ids.map(() => "?").join(",");
     await env.DB.prepare(
-      `UPDATE events_hot SET last_searched_at = datetime('now'), last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1 WHERE id IN (${ph})`,
+      `UPDATE events_hot SET last_searched_at = datetime('now'), resting_since = NULL, last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1 WHERE superseded_by IS NULL AND id IN (${ph})`,
     )
       .bind(...ids)
       .run();
@@ -2784,6 +3098,7 @@ async function toolSeeVideo(env: Env, args: any) {
 
 
 async function callTool(env: Env, name: string, args: any) {
+  if (["wake", "edit", "resolve", "engage", "collide"].includes(name)) await ensureUsedColumns(env);
   switch (name) {
     case "write": return toolWrite(env, args);
     case "todo": return toolTodo(env, args);
@@ -2919,16 +3234,16 @@ export default {
       if (!ids.length) return new Response("ids required", { status: 400 });
       const source = typeof body?.source === "string" ? body.source.slice(0, 40) : "touch";
       const counterFor: Record<string, string> = {
-        "membrane-used": `last_used_at = datetime('now'), used_count = COALESCE(used_count,0) + 1`,
-        "membrane-injected": `last_injected_at = datetime('now'), injected_count = COALESCE(injected_count,0) + 1`,
+        "membrane-used": `resting_since = NULL, last_used_at = datetime('now'), used_count = COALESCE(used_count,0) + 1`,
+        "membrane-injected": `resting_since = NULL, last_injected_at = datetime('now'), injected_count = COALESCE(injected_count,0) + 1`,
         "membrane-distracting": `distracting_count = COALESCE(distracting_count,0) + 1`,
       };
       const knownSource = Object.prototype.hasOwnProperty.call(counterFor, source);
       const set = knownSource ? counterFor[source] : `last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1`;
-      if (knownSource) await ensureUsedColumns(env);
+      await ensureUsedColumns(env);
       let touched: number | null = 0;
       for (const chunk of bindChunks(ids)) {
-        const r = await env.DB.prepare(`UPDATE events_hot SET ${set} WHERE id IN (${chunk.map(() => "?").join(",")})`)
+        const r = await env.DB.prepare(`UPDATE events_hot SET ${set} WHERE superseded_by IS NULL AND id IN (${chunk.map(() => "?").join(",")})`)
           .bind(...chunk).run();
         touched = touched === null || r.meta?.changes == null ? null : touched + r.meta.changes;
       }
@@ -2998,17 +3313,21 @@ export default {
       )
         .bind(name, name)
         .all();
+      await ensureUsedColumns(env);
       const recent = await env.DB.prepare(
-        `SELECT id, ts, kind, content, weight FROM events_hot WHERE entity_name = ? AND kind = 'observation' ORDER BY ts DESC LIMIT 3`,
+        `SELECT * FROM events_hot WHERE entity_name = ? AND kind = 'observation'
+          AND superseded_by IS NULL
+          AND NOT COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.consolidated_into'), 0)
+          ORDER BY ts DESC, id DESC LIMIT ?`,
       )
-        .bind(name)
+        .bind(name, LOOKUP_CANDIDATE_LIMIT)
         .all();
       const canon = await env.DB.prepare(
         `SELECT id, ts, content FROM events_hot WHERE entity_name = ? AND kind = 'observation' AND (tags LIKE ? OR tags LIKE ?) ORDER BY ts DESC LIMIT 12`,
       )
         .bind(name, '%"canon"%', '%"canon:%')
         .all();
-      return Response.json({ card, relations: rels.results, recent: recent.results, canon: canon.results });
+      return Response.json({ card, relations: rels.results, recent: (await deliveryRows(env, recent.results, false, true, row => row.entity_name === name && row.kind === 'observation')).sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id).slice(0, 3), canon: canon.results });
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
@@ -3183,6 +3502,11 @@ export default {
       return Response.json(result);
     }
 
+    if (url.pathname === "/daemon/restore" && request.method === "POST") {
+      const result = await restoreArchive(env, undefined, url.searchParams.get('force') === '1');
+      return Response.json(result, { status: result.failed ? 503 : 200 });
+    }
+
     if (url.pathname === "/daemon/decay" && request.method === "POST") {
       const result = await runMechanicalDecay(env);
       return Response.json(result, { status: result.ok ? 200 : 503 });
@@ -3280,6 +3604,7 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext) {
+    env = budgetedEnv(env);
     // Cloudflare stops invocations at the CPU limit; run the semantic pass before housekeeping.
     try {
       const result = await runDaemon(env);
@@ -3288,7 +3613,7 @@ export default {
       console.error("Daemon failed:", e instanceof Error ? e.message : e);
     }
     try {
-      await runMechanicalDecay(env);
+      console.log('Mechanical decay:', JSON.stringify(await runMechanicalDecay(env)));
     } catch (e) {
       console.error("Mechanical decay failed:", e instanceof Error ? e.message : e);
     }
@@ -3297,6 +3622,12 @@ export default {
       if (retry.scanned > 0) console.log("Embedding retry:", JSON.stringify(retry));
     } catch (e) {
       console.error("Embedding retry failed:", e instanceof Error ? e.message : e);
+    }
+    try {
+      await backfillSimilarity(env);
+      console.log('Similarity maintenance complete');
+    } catch (e) {
+      console.error('Similarity maintenance stopped:', e instanceof Error ? e.message : e);
     }
   },
 };

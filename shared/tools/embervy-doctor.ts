@@ -436,7 +436,7 @@ function nightModelHint(kind: "daemon" | "dream", status: unknown): string {
 // Accept only the bounded new grammar; old workers may still return provider bodies.
 function daemonFailureExplanation(warnings: string[]): string {
   const value = warnings.find(w => w.startsWith("last daemon run failed: "))?.slice("last daemon run failed: ".length) ?? "";
-  const fixed = value === value.trim() && /^(provider_http(?: [1-5][0-9]{2})?|provider_unreachable|provider_timeout|provider_response(?: [1-5][0-9]{2})?|write_failed|unexpected)$/.test(value);
+  const fixed = value === value.trim() && /^(provider_http(?: [1-5][0-9]{2})?|provider_unreachable|provider_timeout|provider_response(?: [1-5][0-9]{2})?|write_failed|budget_exhausted|unexpected)$/.test(value);
   const legacyStatus = /^OpenRouter ([1-5][0-9]{2})(?=[: ]|$)/.exec(value)?.[1]
     ?? /^details withheld \(recorded before 1\.0\.3\) \(HTTP ([1-5][0-9]{2})\)$/.exec(value)?.[1];
   const detail = fixed ? value : `details withheld (recorded before 1.0.3)${legacyStatus ? ` (HTTP ${legacyStatus})` : ""}`;
@@ -493,6 +493,14 @@ async function checkMemoryNightly() {
     const health = rpc?.result?.structuredContent || (fenced ? JSON.parse(fenced[1]) : null);
     if (!record(health)) {
       return report("WARN", "not checked — cannot read memory health: invalid response");
+    }
+    const counts = ["restore_pending_count", "canon_resting_count", "canon_archive_count"];
+    if (counts.every(key => typeof health[key] === "number" && health[key] >= 0)) {
+      const pending = health.restore_pending_count;
+      const canon = health.canon_resting_count + health.canon_archive_count;
+      add({ id: "memory.resting", group: "Core", label: "Memory resting and restoration",
+        status: pending > 0 || (health.restore_retry_pending_count ?? health.restore_incomplete_count) > 0 ? "WARN" : canon > 0 ? "FAIL" : "OK",
+        detail: `${health.restore_incomplete_count > 0 && health.restore_retry_pending_count === 0 ? 'Info: no outstanding restoration retries; ' : ''}${health.awake_count ?? 'unknown'} awake, ${health.resting_count ?? 'unknown'} resting; ${health.restore_incomplete_count ?? 'unknown'} incomplete; ${pending} events awaiting restoration; canon: ${health.canon_resting_count} resting, ${health.canon_archive_count} archived` });
     }
     if (!["daemon_last_run", "daemon_last_ok", "dream_last_run"].every(key => key in health)) {
       return report("WARN", "not checked — memory health has no nightly run fields");

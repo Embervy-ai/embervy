@@ -8,6 +8,21 @@ deployed as a Cloudflare Worker backed by D1 (relational), Vectorize
 Interface version: `0.3.0` (reported by `health`); `product_version` identifies
 the product release separately.
 
+## Archive restoration
+
+Authenticated `POST /daemon/restore` may be repeated manually until `remaining` is 0.
+Each call is bounded; repeating it brings a large archive back in one day instead of waiting for several nightly runs.
+Restoration samples up to twenty object paths spread across eligible rows, excluding pending deletions.
+It stops only if every sampled object is missing and at least five were checked; `stopped_reason` and `checked_ids` identify the sample.
+Check the R2 bucket binding first. If the objects are known to be permanently lost, authenticated `POST /daemon/restore?force=1` bypasses the stop.
+Partial absence restores marked summaries; longer D1 content is a complete fallback.
+Incomplete restorations retain their paths and retry in rotating batches, least recently attempted first; edited rows are excluded.
+The `health` tool reports `restore_incomplete_count` and `restore_retry_pending_count` separately from pending archive rows.
+After a retry confirms a missing object, doctor shows an informational count rather than a permanent warning; later calls can still repair it.
+
+The free plan can restore only a few rows per invocation; use repeated manual `POST /daemon/restore` calls there.
+The shared budget covers daemon work and maintenance, but closing a `daemon_runs` record is exempt so budget exhaustion cannot leave a run locked open.
+
 ## Tools exposed (MCP)
 
 The worker exposes an opinionated set of 22 tools — enough to live in,
@@ -18,7 +33,7 @@ not enough to drown in.
 | `wake` | Full wake-up snapshot: time, goals, mood, surfaces, tentative edges, open todos, due reminders, unresolved observations, latest dream, daemon status. One call, replaces orient + ground + identity + observation round. |
 | `write` | Universal insert — observation, relation, entity, journal, todo, goal. Discriminator is `kind`. Journals and goals are never embedded. Tag `canon:<key>` + entity turns an observation into a canon fact: a new stamp with the same (entity, key) replaces the old one (upsert). A todo may carry `due_at` (see Due reminders). |
 | `edit` / `delete` | Lifecycle on existing events. `edit` patches content, weight, emotion, tags (and `status` for goals); a content change re-embeds by default and stamps goals as `checked`. |
-| `find` | Hybrid (vector + keyword) search across hot memory and optional archive. Score threshold 0.5, recency-boosted (21-day half-life, 365 days with an entity filter). Hits count as a touch unless `touch: false`. |
+| `find` | Hybrid (vector + keyword) search across hot memory and optional archive. Score threshold 0.5, recency-boosted (21-day half-life, 365 days with an entity filter); canon tags are exempt from age weighting. Hits count as a touch unless `touch: false`. |
 | `scan` | Hot memory + chronicle (RAG) in parallel, sorted chronologically. |
 | `recall` | Long-term chronicle lookup (hits the rag worker via service binding or `RAG_URL`). |
 | `journal` | Browse the inner space: read own journals in full, chronologically. Deliberately no search — journals are a shelf, not a database. Reading leaves no ranking traces. |
@@ -63,8 +78,9 @@ not a task for the user. The worker stores `due_epoch` and exposes:
 - **`events_hot`** (D1) — every active event in one stream-centric table.
   Discriminator: `kind` (observation, relation, journal, todo, goal,
   surface, image, video, entity_card).
-- **`events_archive`** (D1 + R2) — passive full-text archive after decay
-  evicts an event. The summary stays in D1, the body lives in R2.
+- **`events_archive`** (D1 + R2) — legacy entries awaiting restoration;
+  the summary stays in D1 and the body lives in R2 until read back.
+  `restored_archive_objects` retains object paths for later explicit deletion.
 - **`event_edges`** (D1) — causal edges between events for `edge` /
   `trace` (from_event, to_event, relation, strength, status
   tentative/confirmed/rejected, proposed_by agent/daemon, reason). Only
@@ -117,26 +133,19 @@ added lazily by the worker (`ensureUsedColumns`), so an older database
 keeps working after an upgrade; `schema.sql` carries them for fresh
 installs.
 
-## Eviction
+## Resting and restoration
 
-**Eviction is paused.** The nightly run keeps every observation in working
-memory. The rule described below moved entries out of reach that a house
-still relied on (it made no exception for `canon`, heavy or unresolved
-entries, and being served by the inlet did not count as a touch), and
-nothing brought an evicted entry back. It will be replaced by resting
-entries that stay in working memory and wake when touched. Entries evicted
-before the pause keep their summary in D1 and their full body in R2.
+Resting is a state, not a move: `resting_since` is null while awake, and full content always remains in `events_hot`. The worker adds the column automatically. Each night, observations older than 21 days rest if never touched or if all search, engagement, use and injection timestamps are older than 28 days. Only `canon` and `canon:<key>` never rest; heavy entries follow the same clock as other observations. Resting takes nothing away (full text, every search, and inlet delivery that wakes the entry), while exempting heavy entries would leave a house that writes many of them without useful ordering. Counter damping and salience calculation continue unchanged. Resting observations are omitted only from wake's unresolved list and the nightly `unresolved_old` reading; lookup, editing, resolution, deletion and graph operations still reach them.
 
-The rule as it ran until then: hot memory pruned itself by stagnation, not by inherent class. The
-nightly daemon evicts to the cold archive when **both** `last_searched_at`
-and `last_engaged_at` are stale (~21–28 days, depending on whether the
-event has ever been touched). Evicted events keep their summary in D1 and
-move their full body to R2 (insert and delete run in one transaction);
-they remain reachable via `recall`.
+Find ranks by relevance in every mode; resting entries receive only the named `RESTING_SCORE_FACTOR` discount (0.9) on their final score, not a separate rank. Results retain `resting_since`, `[resting]` labels and full content in the JSON block below the text. Keyword matching includes tags. Hybrid keyword search runs only if resolved vector delivery leaves fewer than the requested number of hits; keyword-only hits do not precede vector evidence just because of their default score. Search wakes a result at the existing vector-score touch threshold; editing, substantive resolution (not pointer or bookkeeping notes), engaging and `/touch` with `membrane-injected` or `membrane-used` also wake it. `touch: false` neither stamps nor wakes: retrieval alone is not delivery. Health reports awake, resting and pending restoration counts, including canon exceptions; the doctor flags pending restoration and canon entries left resting.
 
-The effect: anything you keep reaching for stays hot indefinitely;
-anything you stop touching for a few weeks moves to the archive without
-being lost. Goals and journals never decay.
+Each nightly mechanical pass restores legacy archive entries in batches of ten, canon first, until 150 entries, a 750-call budget for the paid plan or 20 seconds is reached; authenticated `POST /daemon/restore` runs the same process and returns `restored`, `skipped`, `failed`, `incomplete`, `remaining` and per-entry `errors`. Pending deletions and failed entries do not block later entries within the run. Archived fields and full R2 content are preserved, initially resting since `archived_at` (or restoration time if missing) except for canon; an existing hot row wins. Counters and touch timestamps start anew, boost and migration fields start null, and decay weight uses the schema default. Inserted and repaired rows receive the nightly salience calculation before restoration returns, within the shared call budget; a salience update failure does not fail restoration. A missing object or a fully read but invalid payload uses longer D1 text when available, otherwise the summary with `meta.restore_incomplete`; transport failures, including body-stream errors, retain the archive row for retry. Legacy D1 content without an object path is already full content. Hot insertion, retained-object registration and archive deletion are one transaction. Available base or chunk vectors are recognized, and missing vectors enter the existing failed-embedding retry. `include_archive` reads at most five objects per search; remaining summaries carry `content_truncated`, not a restoration flag. Editing a restored entry deliberately retains its old full R2 text as a backup until explicit deletion.
+
+### Supersession and similar observations
+
+Use `write(kind="observation", content=..., supersedes=[IDs])` or `edit(event_id=successor, patch={supersedes:[IDs]})`; a single ID is also accepted. Supersession never deletes anything: `superseded_by` records the successor, and the predecessor rests without being touched or woken while replaced. Only observations may participate, and self-links, cycles, unknown IDs and canon targets are rejected with a reason; canon replacement still uses its existing key. Archived observations are restored before linking. Find and lookup follow chains to their ends once (`found_via` records matched predecessors), and wake and nightly reading omit replaced observations. `find(include_superseded=true)` exposes the old entries and their successor IDs; `recall` remains chronicle search. Deleting a successor clears incoming links without waking or deleting predecessors. Health includes `superseded_count`.
+
+Observation writes reuse the first vector already embedded for a short hint of up to three neighbors scoring at least 0.85 (find accepts 0.5); hints show IDs in `nearby_ids`, never stamp or wake neighbors, and never supersede anything automatically. Keyed canon skips the hint. Failed embeddings or neighbor queries silently omit it. At 0.95, the nearest older observation with the same entity (including two absent entities) is recorded in `similar_to`; canon neither receives nor supplies this link. Delivery follows explicit successors and then consolidation destinations; consolidation cannot target a predecessor or a superseded entry. Similarity groups follow only `similar_to`, never an explicit supersession step. Explicitly requested superseded entries remain visible. After explicit chains are resolved, connected observations present in the same result collapse to the newest timestamp, with up to three older ID/date references in `similar_entries` and the total in `similar_count`. A lone older hit remains itself. `find(collapse_similar=false)` disables this presentation step. Links alone never hide, rest or replace an entry; deletion clears incoming links, and content edits recompute the outgoing link; explicit `re_embed: false` skips index replacement but still computes one fresh query vector for this optional metadata, never using a stale text vector. Delivery compares only stored D1 links, with no extra index calls; similarity traversal is bounded by `MAX_SIMILARITY_DEPTH` (32) and reads no intermediate bodies. Tag-only edits preserve links except when becoming canon; text changes also clear inbound links for rechecking. Nightly backfill uses the remaining budget for up to 150 entries, using stored base/first-chunk vectors without new embeddings, starting no earlier than one hour after writing. Consolidated, superseded and failed-embedding entries are excluded. Attempts rotate least recently tried first. A missing vector never receives a check stamp; a completed check does, even without neighbors. Writes without a similarity link remain eligible for that later check, accommodating delayed index visibility. The scheduled invocation shares one subrequest budget across phases, retries embeddings before similarity maintenance, and logs exhausted phases independently.
 
 ## Daemon
 
@@ -159,7 +168,7 @@ Medium 3.5), validates the JSON, and proposes:
   summarization. Removes the whole chunk range of the duplicate.
 - **Mechanical decay** — weight-dependent decay, counter damping
   (`access_count` ×0.97, `used_count` ×0.99), salience recompute,
-  archive eviction, embedding retry.
+  resting, bounded archive restoration, embedding retry.
 
 The daemon proposes; the worker code executes. The LLM has no direct DB
 access. The prompt names the agent via `AGENT_NAME` (default "the
@@ -243,7 +252,7 @@ was in use.
 | `GET /images/<id>` | Image bytes (auth-gated unless `PUBLIC_IMAGES=true`). |
 | `GET /videos/<id>` | Video bytes from R2. |
 | `POST /transcribe?language=<tag>` | Voice input from the app: the recording's bytes (webm/opus or mp4/aac, up to 20 MB) in, `{text}` out. Whisper large-v3-turbo on Workers AI in this account, about $0.0005 per audio minute. `language` is a hint (`de-DE` → `de`). |
-| `POST /daemon/run`, `/daemon/decay`, `/daemon/retry-embeddings`, `/daemon/mode?mode=normal|backlog` | Manual daemon triggers. |
+| `POST /daemon/run`, `/daemon/decay`, `/daemon/restore`, `/daemon/retry-embeddings`, `/daemon/mode?mode=normal|backlog` | Manual daemon triggers. |
 | `POST /migration/import`, `/import-entities`, `/import-relations`, `/import-dreams` | One-time import of an existing memory (`origin` in the body labels the rows). |
 
 ## Environment

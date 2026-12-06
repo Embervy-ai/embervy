@@ -1,5 +1,5 @@
 /**
- * Consolidates memory each night and archives inactive observations.
+ * Consolidates memory each night and rests inactive observations.
  * Validates model proposals before applying them; the model has no database access.
  */
 
@@ -30,22 +30,27 @@ export function daemonSettings(env: Pick<Env, "DAEMON_LLM_MODEL" | "DAEMON_MAX_T
 }
 
 // error_message contains only a fixed class/status, never exception or provider text.
-type DaemonErrorCode = "provider_http" | "provider_unreachable" | "provider_timeout" | "provider_response" | "write_failed" | "unexpected";
+type DaemonErrorCode = "provider_http" | "provider_unreachable" | "provider_timeout" | "provider_response" | "write_failed" | "budget_exhausted" | "unexpected";
 class DaemonFailure extends Error {
   constructor(readonly code: DaemonErrorCode, readonly status?: number) {
     super(code + (status === undefined ? "" : ` ${status}`));
   }
 }
+export function isInvocationBudgetError(error: unknown): boolean {
+  return error instanceof DaemonFailure && error.code === 'budget_exhausted'
+    || String(error).includes('Invocation subrequest budget exhausted');
+}
 // Internal diagnostics belong only in this house's Worker log, never in the run trace.
 function daemonFailure(error: unknown, code: "unexpected" | "write_failed" = "unexpected"): DaemonFailure {
   if (error instanceof DaemonFailure) return error;
+  if (isInvocationBudgetError(error)) return new DaemonFailure('budget_exhausted');
   const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   console.error("memory daemon failed:", code, detail.slice(0, 500));
   return new DaemonFailure(code);
 }
 const timeoutError = (error: unknown) => error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
 export function daemonFailureText(value: unknown): string {
-  if (typeof value === "string" && value === value.trim() && /^(provider_http(?: [1-5][0-9]{2})?|provider_unreachable|provider_timeout|provider_response(?: [1-5][0-9]{2})?|write_failed|unexpected)$/.test(value)) return value;
+  if (typeof value === "string" && value === value.trim() && /^(provider_http(?: [1-5][0-9]{2})?|provider_unreachable|provider_timeout|provider_response(?: [1-5][0-9]{2})?|write_failed|budget_exhausted|unexpected)$/.test(value)) return value;
   const status = typeof value === "string" ? /^OpenRouter ([1-5][0-9]{2})(?=[: ]|$)/.exec(value)?.[1] : undefined;
   return `details withheld (recorded before 1.0.3)${status ? ` (HTTP ${status})` : ""}`;
 }
@@ -473,6 +478,7 @@ export async function runDaemon(env: Env, pause?: RetryPause, modelPause: RetryP
 
 async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelPause: RetryPause): Promise<{ ok: boolean; mode: string; reason?: string }> {
   if (!env.OPENROUTER_API_KEY) return { ok: false, mode: "?", reason: "OPENROUTER_API_KEY missing" };
+  const invocationBudget = invocationBudgets.get(env.DB);
   env = { ...env, DB: daemonRetryDatabase(env.DB, pause) };
 
   // Manual and scheduled runs can overwrite each other's proposals; unfinished runs expire after 30 minutes.
@@ -489,11 +495,13 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
   let failedResponse: string | null = null;
 
   try {
+    await ensureUsedColumns(env);
     await retryConsolidations(env);
     const recentStreamRaw = await env.DB.prepare(
       `SELECT id, ts, kind, content, entity_name, emotion, weight, source, resolved_at, decay_weight, mood_at_write, meta
        FROM events_hot
        WHERE ts > datetime('now', '-7 days')
+         AND superseded_by IS NULL
          AND kind IN ('observation', 'surface')
        ORDER BY ts DESC`,
     ).all();
@@ -512,10 +520,11 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
       return out;
     });
 
+    await ensureUsedColumns(env);
     const unresolvedRaw = await env.DB.prepare(
       `SELECT id, ts, kind, content, entity_name, weight, decay_weight, mood_at_write
        FROM events_hot
-       WHERE resolved_at IS NULL
+       WHERE resolved_at IS NULL AND resting_since IS NULL AND superseded_by IS NULL
          AND ts < datetime('now', '-24 hours')
          AND kind = 'observation'
        ORDER BY CASE weight WHEN 'heavy' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, ts ASC
@@ -548,6 +557,7 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
     const settings = daemonSettings(env);
     const { response: llmResp } = await callModelWithRetry(async () => {
       const signal = AbortSignal.timeout(settings.daemon_timeout_ms);
+      invocationBudget?.take();
       try {
         return await fetch(env.DAEMON_LLM_URL || DEFAULT_LLM_URL, {
           method: "POST",
@@ -688,7 +698,8 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
         // Between proposal and confirmation an event can be archived, merged or deleted; a stale
         // proposal is dropped instead of failing the whole night.
         const hotObservation = async (id: number) => (await env.DB.prepare(
-          `SELECT kind FROM events_hot WHERE id = ?`,
+          `SELECT kind FROM events_hot WHERE id = ? AND superseded_by IS NULL
+            AND COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.consolidated_into'), 0) = 0`,
         ).bind(id).first<{ kind: string }>())?.kind === "observation";
         const liveDupIds: number[] = [];
         for (const dupId of dupIds) if (await hotObservation(dupId)) liveDupIds.push(dupId);
@@ -905,17 +916,31 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
   }
 }
 
-let usedColumnsEnsured = false;
+const usedColumnsEnsured = new WeakSet<object>();
 export async function ensureUsedColumns(env: Env): Promise<void> {
-  if (usedColumnsEnsured) return;
+  if (usedColumnsEnsured.has(env.DB)) return;
   const cols = await env.DB.prepare(`PRAGMA table_info(events_hot)`).all();
   const names = new Set((cols.results || []).map((r: any) => String(r.name)));
-  if (!names.has("used_count")) await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN used_count REAL DEFAULT 0`).run();
-  if (!names.has("last_used_at")) await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN last_used_at TEXT`).run();
-  if (!names.has("injected_count")) await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN injected_count REAL DEFAULT 0`).run();
-  if (!names.has("last_injected_at")) await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN last_injected_at TEXT`).run();
-  if (!names.has("distracting_count")) await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN distracting_count REAL DEFAULT 0`).run();
-  usedColumnsEnsured = true;
+  const columns: Record<string, string> = { used_count: "REAL DEFAULT 0", last_used_at: "TEXT", injected_count: "REAL DEFAULT 0", last_injected_at: "TEXT", distracting_count: "REAL DEFAULT 0", resting_since: "TEXT", superseded_by: "INTEGER", similar_to: "INTEGER", similarity_checked_at: "TEXT" };
+  for (const [name, type] of Object.entries(columns)) {
+    if (names.has(name)) continue;
+    try { await env.DB.prepare(`ALTER TABLE events_hot ADD COLUMN ${name} ${type}`).run(); }
+    catch (error) {
+      const current = await env.DB.prepare(`PRAGMA table_info(events_hot)`).all();
+      if (!current.results.some((row: any) => row.name === name)) throw error;
+    }
+  }
+  await env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS memory_links_delete AFTER DELETE ON events_hot BEGIN
+    UPDATE events_hot SET superseded_by = NULL WHERE superseded_by = OLD.id;
+    UPDATE events_hot SET similar_to = NULL WHERE similar_to = OLD.id;
+  END`).run();
+  await env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS memory_supersession_guard BEFORE UPDATE OF superseded_by ON events_hot WHEN NEW.superseded_by IS NOT NULL BEGIN
+    SELECT RAISE(ABORT, 'supersedes: only observations') WHERE NEW.kind != 'observation' OR NOT EXISTS (SELECT 1 FROM events_hot WHERE id = NEW.superseded_by AND kind = 'observation');
+    SELECT RAISE(ABORT, 'supersedes: canon requires its key') WHERE COALESCE(NEW.tags, '') LIKE '%"canon"%' OR COALESCE(NEW.tags, '') LIKE '%"canon:%';
+    SELECT RAISE(ABORT, 'supersedes: self or cycle') WHERE NEW.superseded_by = NEW.id OR EXISTS (
+      WITH RECURSIVE chain(id) AS (SELECT NEW.superseded_by UNION SELECT h.superseded_by FROM events_hot h JOIN chain c ON h.id = c.id WHERE h.superseded_by IS NOT NULL) SELECT 1 FROM chain WHERE id = NEW.id);
+  END`).run();
+  usedColumnsEnsured.add(env.DB);
 }
 
 export async function cancelArchiveAttempts(env: Env, eventId?: number) {
@@ -927,20 +952,247 @@ export async function cancelArchiveAttempts(env: Env, eventId?: number) {
     const cancelled = JSON.stringify([{ ...task, cancelled: true }]);
     // Cancelling the intent fences an in-flight writer before its object is removed.
     await env.DB.prepare(`UPDATE event_deletions SET tasks = ? WHERE id = ?`).bind(cancelled, plan.id).run();
-    const referenced = await env.DB.prepare(`SELECT id FROM events_archive WHERE r2_path = ?`).bind(task.key).first();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS restored_archive_objects (event_id INTEGER NOT NULL, r2_path TEXT NOT NULL, PRIMARY KEY (event_id, r2_path))`).run();
+    const referenced = await env.DB.prepare(`SELECT id FROM events_archive WHERE r2_path = ? UNION ALL SELECT event_id AS id FROM restored_archive_objects WHERE r2_path = ?`).bind(task.key, task.key).first();
     if (!referenced) await env.ARCHIVE.delete(task.key);
     // A cancelled intent remains as a content-free tombstone until its writer acknowledges cleanup.
     if (referenced || task.finished) await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ? AND tasks = ?`).bind(plan.id, cancelled).run();
   }
 }
 
-// Archiving is paused. The archive rule moved facts out of reach that the house still relies on:
-// an archived observation leaves the working memory, the people block and the nightly reading, and
-// nothing brings it back. Until resting entries can wake again, the nightly run keeps everything.
-// Counters and salience are still updated. Pass { archive: true } only to exercise the old path.
-export async function runMechanicalDecay(env: Env, options: { archive?: boolean } = {}) {
-  const report = { ok: true, archiving: (options.archive ? "on" : "paused") as "on" | "paused", candidates: 0, archived: 0, failed: [] as { id: number | null; error: string }[] };
-  // Embeddings remain searchable after archival; only the full content moves to object storage.
+// Match the canon tags recognized by lookup, including unkeyed canon facts.
+export const CANON_SQL = `(tags LIKE '%"canon"%' OR tags LIKE '%"canon:%')`;
+
+// A small sequential batch bounds object reads, index reads and database writes.
+export const RESTORE_BATCH_SIZE = 10;
+export async function archivePayload(env: Env, row: any): Promise<{ value: any; incomplete: boolean; missing?: boolean }> {
+  if (!row.r2_path && typeof row.content === "string") return { value: { content: row.content }, incomplete: false };
+  // Transport errors must propagate; only absent or unreadable objects permit a summary fallback.
+  const object = row.r2_path ? await env.ARCHIVE.get(row.r2_path) : null;
+  let value: any = null;
+  if (object) {
+    const text = await object.text(); // Body transport failures must leave the archive row intact.
+    try { value = JSON.parse(text); } catch { /* Fully read, invalid JSON. */ }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) value = {};
+  if (typeof value.content !== "string") {
+    if (typeof row.content === 'string' && row.content.length > String(row.summary ?? '').length)
+      return { value: { ...value, content: row.content }, incomplete: false, missing: !object };
+    return { value: { ...value, content: String(row.summary ?? "") }, incomplete: true, missing: !object };
+  }
+  return { value, incomplete: false };
+}
+
+export const RESTORE_MAX_ENTRIES = 150;
+export const RESTORE_CALL_BUDGET = 750;
+export class InvocationBudget {
+  used = 0;
+  constructor(readonly limit = RESTORE_CALL_BUDGET) {}
+  get remaining() { return this.limit - this.used; }
+  take(count = 1) {
+    if (count > this.remaining) throw new Error('Invocation subrequest budget exhausted');
+    this.used += count;
+  }
+}
+const invocationBudgets = new WeakMap<object, InvocationBudget>();
+export function remainingInvocationBudget(env: Env) { return invocationBudgets.get(env.DB)?.remaining ?? RESTORE_CALL_BUDGET; }
+export function budgetedEnv(env: Env, budget = new InvocationBudget()): Env {
+  if (invocationBudgets.has(env.DB)) return env;
+  const statements = new WeakMap<object, any>();
+  const wrapStatement = (statement: any): any => {
+    const wrapped = new Proxy(statement, { get(target, key) {
+      if (key === 'bind') return (...args: any[]) => wrapStatement(target.bind(...args));
+      const value = target[key];
+      if (typeof value !== 'function') return value;
+      return (...args: any[]) => { budget.take(); return value.apply(target, args); };
+    } });
+    statements.set(wrapped, statement);
+    return wrapped;
+  };
+  const DB = new Proxy(env.DB, { get(target: any, key) {
+    // A run must always be closed, including when its work exhausted the budget.
+    if (key === 'prepare') return (sql: string) => /^\s*UPDATE\s+daemon_runs\s+SET\s+finished_at\b/i.test(sql) ? target.prepare(sql) : wrapStatement(target.prepare(sql));
+    if (key === 'batch') return (items: any[]) => { budget.take(items.length); return target.batch(items.map(s => statements.get(s) ?? s)); };
+    const value = target[key];
+    return typeof value === 'function' ? (...args: any[]) => { budget.take(); return value.apply(target, args); } : value;
+  } });
+  invocationBudgets.set(DB, budget);
+  const service = (object: any) => object && new Proxy(object, { get(target, key) {
+    const value = target[key];
+    return typeof value === 'function' ? (...args: any[]) => { budget.take(); return value.apply(target, args); } : value;
+  } });
+  return { ...env, DB, ARCHIVE: service(env.ARCHIVE), VECTORS: service(env.VECTORS), AI: service(env.AI) };
+}
+
+export const RESTORE_TIME_MS = 20_000;
+export async function restoreArchive(env: Env, eventIds?: number[], force = false) {
+  env = budgetedEnv(env);
+  const budget = invocationBudgets.get(env.DB)!;
+  if (budget.remaining < 100) return { restored: 0, repaired: 0, skipped: 0, failed: 0, incomplete: 0, remaining: null, stopped_reason: 'Restoration deferred: invocation subrequest budget exhausted', checked_ids: [] as number[], errors: [] };
+  await ensureUsedColumns(env);
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS restored_archive_objects (event_id INTEGER NOT NULL, r2_path TEXT NOT NULL, PRIMARY KEY (event_id, r2_path))`).run();
+  const report = { restored: 0, repaired: 0, skipped: 0, failed: 0, incomplete: 0, remaining: 0, stopped_reason: null as string | null, checked_ids: [] as number[], errors: [] as { id: number; reason: string }[] };
+  const changedIds = new Set<number>();
+  // Evenly spaced ranks cover the eligible stock, not just its oldest prefix.
+  const probes = force ? [] : (await env.DB.prepare(`WITH eligible AS (
+    SELECT *, ROW_NUMBER() OVER (ORDER BY id) - 1 AS rank, COUNT(*) OVER () AS total
+    FROM events_archive WHERE r2_path IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM events_hot WHERE events_hot.id = events_archive.id)
+    AND NOT EXISTS (SELECT 1 FROM event_deletions WHERE event_deletions.id = events_archive.id)
+    ${eventIds?.length ? `AND id IN (${eventIds.map(() => '?').join(',')})` : ''}
+  ), slots AS (SELECT value AS slot FROM json_each('[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'))
+    SELECT * FROM eligible WHERE total <= 20 OR rank IN (SELECT CAST(slot * (total - 1) / 19 AS INTEGER) FROM slots)
+    ORDER BY id LIMIT 20`).bind(...(eventIds ?? [])).all<any>()).results;
+  report.checked_ids = probes.map(row => row.id);
+  const payloads = new Map<number, Awaited<ReturnType<typeof archivePayload>>>();
+  const payloadErrors = new Map<number, unknown>();
+  for (const row of probes) {
+    try { payloads.set(row.id, await archivePayload(env, row)); }
+    catch (error) { payloadErrors.set(row.id, error); }
+  }
+  if (probes.length >= 5 && probes.every(r => payloads.get(r.id)?.missing)) {
+    report.stopped_reason = `All sampled archive objects are missing; check the archive bucket binding (checked IDs: ${report.checked_ids.join(', ')}); use force=1 only if the objects are known to be lost`;
+    report.remaining = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM events_archive`).first<any>())?.n ?? 0;
+    return report;
+  }
+  const incompleteRows = (await env.DB.prepare(`SELECT h.*, r.r2_path FROM events_hot h JOIN restored_archive_objects r ON r.event_id = h.id
+    WHERE json_valid(h.meta) AND json_extract(h.meta, '$.restore_incomplete') = 1
+    AND NOT COALESCE(json_extract(h.meta, '$.restore_edited'), 0)
+    AND (CASE WHEN json_type(h.meta, '$.restore_summary') IS NULL THEN h.last_engaged_at IS NULL ELSE h.content = json_extract(h.meta, '$.restore_summary') END)
+    AND NOT EXISTS (SELECT 1 FROM event_deletions d WHERE d.id = h.id)
+    ORDER BY COALESCE(json_extract(h.meta, '$.restore_attempted_at'), ''), h.id LIMIT 10`).all<any>()).results;
+  for (const row of incompleteRows) {
+    try {
+      const meta = JSON.parse(row.meta);
+      if (meta.restore_edited || (meta.restore_summary === undefined ? row.last_engaged_at != null : row.content !== meta.restore_summary)) continue;
+      // Persist before the read so transport failures rotate too.
+      const attemptedMeta = JSON.stringify({ ...meta, restore_attempted_at: new Date().toISOString() });
+      const attempt = await env.DB.prepare('UPDATE events_hot SET meta = ? WHERE id = ? AND meta = ?')
+        .bind(attemptedMeta, row.id, row.meta).run();
+      if (!attempt.meta.changes) continue;
+      row.meta = attemptedMeta;
+      const payload = await archivePayload(env, { ...row, content: null });
+      if (payload.incomplete) {
+        await env.DB.prepare(`UPDATE events_hot SET meta = json_set(meta, '$.restore_retry_missing', ?, '$.restore_retry_invalid', ?) WHERE id = ? AND meta = ?`)
+          .bind(payload.missing ? 1 : 0, payload.missing ? 0 : 1, row.id, row.meta).run();
+        continue;
+      }
+      delete meta.restore_incomplete; delete meta.restore_summary;
+      meta.embedding_failed = true;
+      const result = await env.DB.prepare(`UPDATE events_hot SET content = ?, meta = ?, embedded = 0, similar_to = NULL, similarity_checked_at = NULL
+        WHERE id = ? AND content = ? AND meta = ? AND NOT EXISTS (SELECT 1 FROM event_deletions WHERE id = ?)`)
+        .bind(payload.value.content, JSON.stringify(meta), row.id, row.content, row.meta, row.id).run();
+      report.repaired += result.meta.changes ?? 0;
+      if (result.meta.changes) changedIds.add(row.id);
+    } catch (error) { report.failed++; report.errors.push({ id: row.id, reason: String(error) }); }
+  }
+  const started = Date.now();
+  let visited = 0, priority = 2, cursor = 0;
+  while (visited < RESTORE_MAX_ENTRIES && budget.remaining >= 100 && Date.now() - started < RESTORE_TIME_MS) {
+    const rows = (await env.DB.prepare(`SELECT a.*, COALESCE(${CANON_SQL}, 0) AS priority,
+      EXISTS (SELECT 1 FROM events_hot h WHERE h.id = a.id) AS restore_hot_exists
+      FROM events_archive a WHERE (EXISTS (SELECT 1 FROM events_hot h WHERE h.id = a.id) OR NOT EXISTS (SELECT 1 FROM event_deletions d WHERE d.id = a.id))
+      ${eventIds?.length ? `AND a.id IN (${eventIds.map(() => '?').join(',')})` : ''}
+      AND (COALESCE(${CANON_SQL}, 0) < ? OR (COALESCE(${CANON_SQL}, 0) = ? AND a.id > ?))
+      ORDER BY priority DESC, a.id LIMIT ?`).bind(...(eventIds ?? []), priority, priority, cursor, RESTORE_BATCH_SIZE).all<any>()).results;
+    if (!rows.length) break;
+    for (const row of rows) {
+      if (visited >= RESTORE_MAX_ENTRIES || budget.remaining < 100 || Date.now() - started >= RESTORE_TIME_MS) break;
+      visited++; priority = row.priority; cursor = row.id;
+      try {
+        let incomplete = false;
+        const statements: D1PreparedStatement[] = [];
+        if (!row.restore_hot_exists) {
+          if (payloadErrors.has(row.id)) throw payloadErrors.get(row.id);
+          const payload = payloads.get(row.id) ?? await archivePayload(env, row);
+          incomplete = payload.incomplete;
+          const fields = ["kind", "content", "entity_name", "entity_type", "emotion", "weight", "source", "certainty", "tags", "resolved_at", "resolution_note", "mood_at_write", "meta"];
+          const restored: any = { ...row };
+          for (const field of fields) if (Object.prototype.hasOwnProperty.call(payload.value, field)) restored[field] = payload.value[field];
+          for (const field of ["tags", "meta"]) if (restored[field] != null && typeof restored[field] !== "string") restored[field] = JSON.stringify(restored[field]);
+          let meta: any;
+          try { meta = JSON.parse(restored.meta ?? "{}"); } catch { meta = { archive_meta: restored.meta }; }
+          if (!meta || typeof meta !== "object" || Array.isArray(meta)) meta = { archive_meta: meta };
+          if (incomplete) {
+            meta.restore_incomplete = true; meta.restore_summary = restored.content;
+            if (!payload.missing) meta.restore_retry_invalid = true;
+          }
+          const ids = eventVectorIds(row.id, restored.content, restored.entity_name);
+          const found = new Set<string>();
+          // Bound checks for exceptionally long entries; the existing retry can rebuild them.
+          for (let start = 0; start < Math.min(ids.length, 80); start += 20) {
+            for (const vector of await env.VECTORS.getByIds(ids.slice(start, start + 20))) found.add(vector.id);
+          }
+          const expected = ids.length === 2 ? ids.slice(0, 1) : ids.slice(1);
+          const embedded = found.has(`event-${row.id}`) || expected.every(id => found.has(id)) ? 1 : 0;
+          if (!embedded && !["journal", "goal"].includes(restored.kind)) meta.embedding_failed = true;
+          restored.meta = Object.keys(meta).length ? JSON.stringify(meta) : null;
+          const neverRest = /"canon(?:"|:)/.test(restored.tags ?? "");
+          statements.push(env.DB.prepare(`INSERT INTO events_hot
+            (id, ts, ${fields.join(", ")}, embedded, salience, resting_since)
+            SELECT ?, ?, ${fields.map(() => "?").join(", ")}, ?, NULL, ?
+            WHERE EXISTS (SELECT 1 FROM events_archive WHERE id = ? AND r2_path IS ?)
+            AND NOT EXISTS (SELECT 1 FROM event_deletions WHERE id = ?)
+            ON CONFLICT(id) DO NOTHING`)
+            .bind(row.id, row.ts, ...fields.map(field => restored[field] ?? null), embedded,
+              neverRest ? null : row.archived_at ?? new Date().toISOString(), row.id, row.r2_path, row.id));
+        }
+        statements.push(
+          env.DB.prepare(`INSERT OR IGNORE INTO restored_archive_objects (event_id, r2_path)
+            SELECT id, r2_path FROM events_archive WHERE id = ? AND r2_path IS NOT NULL
+            AND EXISTS (SELECT 1 FROM events_hot WHERE id = ?)
+            AND (? OR NOT EXISTS (SELECT 1 FROM event_deletions WHERE id = ?))`).bind(row.id, row.id, row.restore_hot_exists, row.id),
+          env.DB.prepare(`DELETE FROM events_archive WHERE id = ? AND EXISTS (SELECT 1 FROM events_hot WHERE id = ?)
+            AND (? OR NOT EXISTS (SELECT 1 FROM event_deletions WHERE id = ?))`).bind(row.id, row.id, row.restore_hot_exists, row.id));
+        // A legacy replacement blocked by the archive duplicate cannot be resumed safely.
+        // Clear only replacement plans here, never a deletion or consolidation plan.
+        if (row.restore_hot_exists) statements.push(env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?
+          AND NOT EXISTS (SELECT 1 FROM events_archive WHERE id = ?)
+          AND EXISTS (SELECT 1 FROM json_each(tasks) WHERE json_extract(value, '$.replacement') = 1)
+          AND NOT EXISTS (SELECT 1 FROM json_each(tasks) WHERE json_extract(value, '$.replacement_version') IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM json_each(tasks) WHERE json_extract(value, '$.label') = 'consolidation')`).bind(row.id, row.id));
+        const results = await env.DB.batch(statements);
+        if (!row.restore_hot_exists && results[0].meta.changes) {
+          changedIds.add(row.id);
+          report.restored++;
+          if (incomplete) report.incomplete++;
+        }
+        else report.skipped++;
+      } catch (error) {
+        report.failed++;
+        report.errors.push({ id: row.id, reason: error instanceof Error ? error.message : "Restoration failed" });
+        console.error("Memory restore failed for event", row.id, error);
+      }
+    }
+  }
+  if (budget.remaining < 100) report.stopped_reason = 'Restoration stopped: invocation subrequest budget reserved for later maintenance';
+  report.remaining = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM events_archive`).first<{ n: number }>())?.n ?? 0;
+  if (changedIds.size) {
+    try { await updateSalience(env, [...changedIds]); }
+    catch (error) { console.error("Memory restore salience update failed:", error); }
+  }
+  return report;
+}
+
+async function updateSalience(env: Env, eventIds?: number[]) {
+  if (eventIds && !eventIds.length) return;
+  // One JSON binding keeps targeted restoration below D1's parameter limit.
+  const statement = env.DB.prepare(
+    `UPDATE events_hot SET salience =
+       (CASE weight WHEN 'heavy' THEN 2.0 WHEN 'medium' THEN 1.0 ELSE 0.5 END)
+       * (1.0 + 0.3 * (CASE WHEN emotion IS NOT NULL AND emotion != '' THEN 0.5 ELSE 0.0 END))
+       * (CASE certainty WHEN 'known' THEN 1.0 WHEN 'believed' THEN 0.9 ELSE 0.7 END)
+       * (0.3 + 0.7 * exp(-(julianday('now') - julianday(ts)) / 30.0))
+       * (1.0 + ln(1.0 + COALESCE(access_count, 0)))
+       * (1.0 + 1.5 * ln(1.0 + min(COALESCE(used_count, 0), 12.0)))
+       ${eventIds ? 'WHERE id IN (SELECT value FROM json_each(?))' : ''}`,
+  );
+  await (eventIds ? statement.bind(JSON.stringify(eventIds)) : statement).run();
+}
+
+export async function runMechanicalDecay(env: Env) {
+  const report = { ok: true, resting: 0, restore: null as Awaited<ReturnType<typeof restoreArchive>> | null, failed: [] as { id: number | null; error: string }[] };
   try {
     await cancelArchiveAttempts(env);
   } catch (error) {
@@ -957,104 +1209,20 @@ export async function runMechanicalDecay(env: Env, options: { archive?: boolean 
                            injected_count    = COALESCE(injected_count, 0) * 0.99,
                            distracting_count = COALESCE(distracting_count, 0) * 0.99`,
   ).run();
-  await env.DB.prepare(
-    `UPDATE events_hot SET salience =
-       (CASE weight WHEN 'heavy' THEN 2.0 WHEN 'medium' THEN 1.0 ELSE 0.5 END)
-       * (1.0 + 0.3 * (CASE WHEN emotion IS NOT NULL AND emotion != '' THEN 0.5 ELSE 0.0 END))
-       * (CASE certainty WHEN 'known' THEN 1.0 WHEN 'believed' THEN 0.9 ELSE 0.7 END)
-       * (0.3 + 0.7 * exp(-(julianday('now') - julianday(ts)) / 30.0))
-       * (1.0 + ln(1.0 + COALESCE(access_count, 0)))
-       * (1.0 + 1.5 * ln(1.0 + min(COALESCE(used_count, 0), 12.0)))`,
-  ).run();
+  await updateSalience(env);
 
-  const archiveQuery = `
-    SELECT id, ts, kind, content, entity_name, entity_type, emotion, weight, source, certainty,
-           tags, resolved_at, resolution_note, mood_at_write, meta,
-           CASE
-             WHEN last_searched_at IS NULL AND last_engaged_at IS NULL THEN 'fast'
-             WHEN last_searched_at IS NULL OR last_engaged_at IS NULL THEN 'medium-stagnant'
-             ELSE 'slow-stagnant'
-           END AS archive_class
-    FROM events_hot
-    WHERE kind = 'observation'
-      AND (
-        (last_searched_at IS NULL AND last_engaged_at IS NULL AND ts < datetime('now', '-21 days'))
-        OR
-        (
-          (last_searched_at IS NOT NULL OR last_engaged_at IS NOT NULL)
-          AND (last_searched_at IS NULL OR last_searched_at < datetime('now', '-28 days'))
-          AND (last_engaged_at IS NULL OR last_engaged_at < datetime('now', '-28 days'))
-          AND ts < datetime('now', '-21 days')
-        )
-      )
-  `;
-  const candidates = (await env.DB.prepare(archiveQuery).all<any>()).results;
-  report.candidates = candidates.length;
-  if (!options.archive) return report;
-
-  for (const row of candidates) {
-    const attemptId = -Math.floor(Math.random() * (Number.MAX_SAFE_INTEGER - 1) + 1);
-    const r2Path = `archive/${row.id}/${crypto.randomUUID()}.json`;
-    const intent = JSON.stringify([{ label: "archive attempt", eventId: row.id, key: r2Path }]);
-    const finishedIntent = JSON.stringify([{ label: "archive attempt", eventId: row.id, key: r2Path, finished: true }]);
-    await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?)`).bind(attemptId, intent).run();
-    const archivePayload = {
-      id: row.id,
-      ts: row.ts,
-      kind: row.kind,
-      content: row.content,
-      entity_name: row.entity_name,
-      entity_type: row.entity_type,
-      emotion: row.emotion,
-      weight: row.weight,
-      source: row.source,
-      certainty: row.certainty,
-      tags: row.tags,
-      resolved_at: row.resolved_at,
-      resolution_note: row.resolution_note,
-      mood_at_write: row.mood_at_write,
-      meta: row.meta,
-      archived_at: new Date().toISOString().replace("T", " ").substring(0, 19),
-      archive_reason: row.archive_class,
-    };
-    try {
-      await env.ARCHIVE.put(r2Path, JSON.stringify(archivePayload), {
-        httpMetadata: { contentType: "application/json" },
-      });
-    } catch (e) {
-      await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET tasks = excluded.tasks`).bind(attemptId, finishedIntent).run();
-      console.error("memory archive write failed:", e);
-      report.failed.push({ id: row.id, error: "archive write failed" });
-      continue;
-    }
-
-    const summary = String(row.content ?? "").slice(0, 200);
-    try {
-      // A D1 batch is atomic, so a crash cannot leave the event in both tables.
-      const columns = ["id", "ts", "kind", "content", "entity_name", "entity_type", "emotion", "weight", "source", "certainty", "tags", "resolved_at", "resolution_note", "mood_at_write", "meta"];
-      const matches = columns.map(column => `${column} IS ?`).join(" AND ");
-      // Snapshot comparison and intent ownership prevent stale archival from replacing a changed or deleted event.
-      const result = await env.DB.batch([
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO events_archive (
-             id, ts, kind, content, entity_name, entity_type, emotion, weight, source, certainty,
-             tags, resolved_at, resolution_note, mood_at_write, meta, archive_reason, r2_path, summary
-           ) SELECT id, ts, kind, NULL, entity_name, entity_type, emotion, weight, source, certainty,
-             tags, resolved_at, resolution_note, mood_at_write, meta, ?, ?, ? FROM events_hot
-             WHERE ${matches} AND EXISTS (SELECT 1 FROM event_deletions WHERE id = ? AND tasks = ?)
-             AND NOT EXISTS (SELECT 1 FROM event_deletions WHERE id = events_hot.id)`,
-        ).bind(row.archive_class, r2Path, summary, ...columns.map(column => row[column] ?? null), attemptId, intent),
-        env.DB.prepare(`DELETE FROM events_hot WHERE id = ? AND EXISTS (SELECT 1 FROM events_archive WHERE id = ? AND r2_path = ?)`).bind(row.id, row.id, r2Path),
-      ]);
-      if (result[0].meta.changes) report.archived++;
-      else await env.ARCHIVE.delete(r2Path);
-      await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(attemptId).run();
-    } catch (e) {
-      await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET tasks = excluded.tasks`).bind(attemptId, finishedIntent).run();
-      console.error("memory archive finalization failed:", e);
-      report.failed.push({ id: row.id, error: "archive finalization failed" });
-    }
-  }
-  report.ok = report.failed.length === 0;
+  // Every touch channel protects an observation. Only canon never rests.
+  await env.DB.prepare(`UPDATE events_hot SET resting_since = NULL WHERE resting_since IS NOT NULL AND superseded_by IS NULL AND ${CANON_SQL}`).run();
+  const result = await env.DB.prepare(`UPDATE events_hot SET resting_since = datetime('now')
+    WHERE kind = 'observation' AND resting_since IS NULL
+      AND superseded_by IS NULL AND NOT COALESCE(${CANON_SQL}, 0)
+      AND julianday(ts) < julianday('now', '-21 days')
+      AND (last_searched_at IS NULL OR julianday(last_searched_at) < julianday('now', '-28 days'))
+      AND (last_engaged_at IS NULL OR julianday(last_engaged_at) < julianday('now', '-28 days'))
+      AND (last_used_at IS NULL OR julianday(last_used_at) < julianday('now', '-28 days'))
+      AND (last_injected_at IS NULL OR julianday(last_injected_at) < julianday('now', '-28 days'))`).run();
+  report.resting = result.meta.changes ?? 0;
+  report.restore = await restoreArchive(env);
+  report.ok = report.restore.failed === 0;
   return report;
 }

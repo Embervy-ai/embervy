@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import worker from "./src/index";
+import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
 import dreamWorker from "./dream-worker/src/index";
 
 test("dream operational errors do not return the upstream exception", async () => {
@@ -127,9 +129,11 @@ test("health is liveness only and never reads D1, including with credentials", a
 
 test("MCP health requires the bearer token and retains detail", async () => {
   let reads = 0;
-  const env: any = { EMBERVY_API_KEY: token, DB: { prepare() {
+  const db = new Database(":memory:");
+  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+  const env: any = { EMBERVY_API_KEY: token, DB: { prepare(sql: string) {
     reads++;
-    return { first: async () => null };
+    return { first: async () => db.query(sql).get(), all: async () => ({ results: db.query(sql).all() }), run: async () => ({ meta: db.query(sql).run() }) };
   } } };
   for (const authorized of [false, true]) {
     const response = await worker.fetch(new Request("https://memory.example/mcp", {
@@ -137,13 +141,16 @@ test("MCP health requires the bearer token and retains detail", async () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health", arguments: {} } }),
     }), env);
     expect(response.status).toBe(authorized ? 200 : 401);
-    expect(reads).toBe(authorized ? 7 : 0);
+    if (authorized) expect(reads).toBeGreaterThanOrEqual(10);
+    else expect(reads).toBe(0);
     if (authorized) {
       const text = await response.text();
       expect(text).toContain("hot_count");
       expect(text).toContain("dream_last_attempt");
       expect(text).toContain("dream_last_result");
       expect(text).toContain("dream_last_error");
+      expect(text).toContain("resting_count");
     }
   }
+  db.close();
 });

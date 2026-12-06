@@ -22,6 +22,12 @@ embervy_env_load -x "$EMBERVY_HOME/.env" 2>/dev/null
 
 INPUT=$(cat)
 . "$(dirname -- "$ENV_LIB")/house-runtime.sh"
+if [ -f "$(dirname -- "$ENV_LIB")/curl-auth.sh" ]; then
+  . "$(dirname -- "$ENV_LIB")/curl-auth.sh"
+else
+  mkdir -p "$EMBERVY_HOME/logs" 2>/dev/null || true
+  printf '%s\n' '[inlet/touch] auth helper unavailable; injection report skipped' >> "$EMBERVY_HOME/logs/inlet.log" 2>/dev/null || true
+fi
 embervy_hook_owns_input "$INPUT" "${EMBERVY_HOOK_HOME:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}" || exit 0
 
 PROMPT=$(echo "$INPUT" | jq -r '.prompt // empty' 2>/dev/null)
@@ -37,6 +43,11 @@ fi
 mkdir -p "$EMBERVY_HOME/logs" || true
 TRANSCRIPT=$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null || true)
 CHUNK_SESSION=$(echo "$INPUT" | jq -r '.session_id | select(type == "string")' 2>/dev/null || true)
+INLET_TOUCH_FILE=$(mktemp 2>/dev/null) || INLET_TOUCH_FILE=""
+# An empty exported path keeps hook mode active without staging or sending a report.
+export INLET_TOUCH_FILE
+trap 'rm -f "$INLET_TOUCH_FILE"' EXIT
+DELIVER_MEMORY=1
 RESULT=$(timeout 25s bash -s -- "$PROMPT" "$TRANSCRIPT" "$CHUNK_SESSION" 2>>"$EMBERVY_HOME/logs/inlet.log" <<'WORKER' || true
 # Never inherit another session's repeat state, including for invalid IDs.
 unset INLET_COUNTER_FILE INLET_CHUNK_CACHE_DIR
@@ -172,6 +183,7 @@ WORKER
 # legitimate occurrence of the word "BYPASS" inside an injected snippet would
 # discard the whole context block.
 if [ -z "$RESULT" ] || [ "$RESULT" = "BYPASS" ]; then
+  DELIVER_MEMORY=0
   RESULT=""
 fi
 
@@ -217,6 +229,7 @@ if [ -n "$RESULT" ]; then
     if [ "$DIFF" -ge 0 ] && [ "$DIFF" -lt "$TURN_TTL" ]; then
       echo "$(date -Iseconds) dedupe suppress hash=$HASH turn-diff=$DIFF (TTL=$TURN_TTL)" \
         >> "$DEBUG_LOG" 2>/dev/null
+      DELIVER_MEMORY=0
       # A repeated retrieval block must not hide a degraded turn.
       case "$RESULT" in
         '(Memory search ran without its query step this turn;'*) RESULT=${RESULT%%$'\n'*} ;;
@@ -301,4 +314,11 @@ cat <<EOF
   }
 }
 EOF
+# Reporting starts only after actual output, with detached descriptors and a bounded deadline.
+if [ "$DELIVER_MEMORY" = "1" ] && [ -s "$INLET_TOUCH_FILE" ] && declare -F embervy_curl_bearer >/dev/null; then
+  TOUCH_BODY=$(cat "$INLET_TOUCH_FILE")
+  (embervy_curl_bearer "${EMBERVY_API_KEY:-}" --silent --fail --max-time 1 -X POST "${EMBERVY_URL:-}/touch" \
+    -H 'Content-Type: application/json' --data "$TOUCH_BODY" >/dev/null 2>&1 ||
+    printf '%s\n' '[inlet/touch] injection report failed' >> "$EMBERVY_HOME/logs/inlet.log") </dev/null >/dev/null 2>&1 &
+fi
 exit 0

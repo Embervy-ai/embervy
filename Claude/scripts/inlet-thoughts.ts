@@ -2,6 +2,7 @@
 export type Thought = {
   id: number; ts: string; kind: "observation"; content: string;
   entity_name?: string | null; _final_score: number;
+  similar_entries?: { id: number; ts: string }[]; similar_count?: number;
 };
 type Query = { q: string; cat?: string };
 
@@ -20,10 +21,13 @@ export const THOUGHT_FIND_ARGS = {
 
 export function parseThoughts(response: any): unknown[] {
   if (response?.error || response?.result?.isError) throw new Error("Memory search failed");
+  if (Array.isArray(response?.result?.structuredContent?.events)) return response.result.structuredContent.events;
   for (const part of response?.result?.content ?? []) {
     if (part?.type !== "text" || typeof part.text !== "string") continue;
-    for (const match of part.text.matchAll(/```json\s*\n([\s\S]*?)\n```/g)) {
-      const data = JSON.parse(match[1]);
+    const start = [...part.text.matchAll(/^```json[ \t]*\r?\n/gm)].at(-1);
+    const fenced = start && part.text.slice(start.index).match(/^```json[ \t]*\r?\n([\s\S]*)\r?\n```\s*$/);
+    if (fenced) {
+      const data = JSON.parse(fenced[1]);
       if (Array.isArray(data?.events)) return data.events;
     }
   }
@@ -112,13 +116,15 @@ export function selectThoughts(candidates: Thought[], settings: { min: number; m
     .sort((a, b) => b._final_score - a._final_score || a.id - b.id).slice(0, settings.max);
 }
 
-export function renderThoughts(events: Thought[]): string {
+export function renderThoughts(events: Thought[], shownIds?: Set<number>): string {
   if (!events.length) return "";
   const flat = (text: string) => text.replace(/\s+/g, " ").trim();
   return "## Thoughts (memory): your own earlier conclusions, the state of that moment, not the truth\n" +
     events.map(event => {
+      shownIds?.add(event.id);
       const entity = typeof event.entity_name === "string" ? flat(event.entity_name) : "";
-      return `- Thought from ${event.ts.slice(0, 10)}${entity ? ` (${entity})` : ""}: ${flat(event.content).slice(0, 1500)} [#${event.id}]`;
+      return `- Thought from ${event.ts.slice(0, 10)}${entity ? ` (${entity})` : ""}: ${flat(event.content).slice(0, 1500)} [#${event.id}]` +
+        (event.similar_entries?.length ? `\n  Similar: ${event.similar_entries.slice(0, 3).map(r => `[${r.id}] ${r.ts}`).join('; ')} (${event.similar_count ?? event.similar_entries.length} older)` : '');
     }).join("\n");
 }
 

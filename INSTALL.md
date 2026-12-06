@@ -367,6 +367,19 @@ secret does not prove its value: the authenticated request does.
 
 ## 3. Deploy the memory worker (episodic memory)
 
+### Restoring an existing memory archive
+
+With the memory API credential, repeat `POST /daemon/restore` until `remaining` is 0.
+Calls are bounded; repeat them manually rather than waiting for nightly runs.
+Restoration stops only if all of a distributed sample of up to twenty object paths
+(at least five, excluding pending deletions) are missing. Check `stopped_reason`,
+`checked_ids` and the bucket binding. If those objects are known to be permanently
+lost, `POST /daemon/restore?force=1` bypasses this check and restores marked summaries.
+Full D1 text, when available, takes precedence over summaries.
+The health tool reports `restore_incomplete_count` and `restore_retry_pending_count`;
+confirmed missing objects remain informational after their retry, not a permanent warning.
+
+
 ```bash
 cd $EMBERVY_HOME/shared/memory
 bun install --frozen-lockfile --backend=copyfile
@@ -455,8 +468,8 @@ database, apply only the missing statements after reviewing the data updates.
 There is no complete migration runner. Other missing columns must be added
 by hand with `ALTER TABLE ... ADD COLUMN ...`, copying the exact column
 definition from `schema.sql`. Rerunning its CREATE TABLE statements does
-not add columns. Runtime repair covers only five usage/injection columns
-in `events_hot` on selected requests or daemon execution, not the full schema.
+not add columns. Runtime repair covers usage/injection, resting, supersession and similarity columns
+in `events_hot` on relevant requests or daemon execution, not the full schema.
 Inspect other tables with the same PRAGMA command if they differ.
 
 ```bash

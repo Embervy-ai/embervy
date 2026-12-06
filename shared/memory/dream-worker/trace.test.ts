@@ -32,6 +32,7 @@ function fixture() {
       return {
         bind(...values: any[]) { args = values; return this; },
         async first() { return db.query(sql).get(...args); },
+        async all() { return { results: db.query(sql).all(...args) }; },
         async run() {
           writes.push(sql);
           if ([...failures].some(part => sql.includes(part))) throw new Error(marker);

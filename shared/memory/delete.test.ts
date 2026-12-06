@@ -1,94 +1,7 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
 import worker, { eventVectorIds, consolidateEvent, retryConsolidations } from "./src/index";
 import { runMechanicalDecay } from "./src/daemon";
-
-const KEY = "delete-test-key";
-function fixture() {
-  const db = new Database(":memory:");
-  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
-  const objects = new Map<string, string>();
-  const vectors = new Set<string>();
-  const failures = new Set<string>();
-  const env: any = {
-    EMBERVY_API_KEY: KEY,
-    DB: {
-      async batch(statements: any[]) {
-        db.exec("BEGIN");
-        try {
-          const results = [];
-          for (const statement of statements) results.push(await statement.run());
-          db.exec("COMMIT");
-          return results;
-        } catch (err) { db.exec("ROLLBACK"); throw err; }
-      },
-      prepare(sql: string) {
-      let binds: any[] = [];
-      return {
-        bind(...args: any[]) { binds = args; return this; },
-        async first() { return db.query(sql).get(...binds); },
-        async all() { return { results: db.query(sql).all(...binds) }; },
-        async run() {
-          if (failures.has(sql)) throw new Error("D1 unavailable");
-          const result = db.query(sql).run(...binds);
-          return { meta: { ...result, last_row_id: Number(result.lastInsertRowid) } };
-        },
-      };
-    } },
-    AI: { async run() {
-      if (failures.has("embedding")) throw new Error("AI unavailable");
-      return { data: [[1, 0, 0]] };
-    } },
-    ARCHIVE: {
-      async put(key: string, value: string) {
-        if (failures.has("put")) throw new Error("R2 unavailable");
-        objects.set(key, value);
-      },
-      async get(key: string) {
-        const value = objects.get(key);
-        return value === undefined ? null : { json: async () => JSON.parse(value), body: value };
-      },
-      async head(key: string) { return objects.has(key) ? { size: objects.get(key)!.length } : null; },
-      async delete(key: string) {
-        if (failures.has(key)) throw new Error("R2 unavailable");
-        objects.delete(key);
-      },
-    },
-    VECTORS: {
-      // Like the real index: with metadata, a topK above 50 fails the whole query.
-      async query(_vec: number[], opts: { topK: number; returnMetadata?: string }) {
-        if (opts.returnMetadata === "all" && opts.topK > 50) throw new Error("VECTOR_QUERY_ERROR: topK too large");
-        return { matches: [...vectors].slice(0, opts.topK).map(id => ({ id, score: 0.9 })) };
-      },
-      async upsert(rows: any[]) { rows.forEach(row => vectors.add(row.id)); },
-      async getByIds(ids: string[]) { return ids.filter(id => vectors.has(id)).map(id => ({ id })); },
-      async deleteByIds(ids: string[]) {
-        if (failures.has("vectors")) throw new Error("Vectorize unavailable");
-        ids.forEach(id => vectors.delete(id));
-      },
-    },
-  };
-  const request = (path: string) => worker.fetch(new Request(`https://memory.example${path}`, { headers: { Authorization: `Bearer ${KEY}` } }), env);
-  async function tool(name: string, args: any) {
-    const response = await worker.fetch(new Request("https://memory.example/mcp", {
-      method: "POST", headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-    }), env);
-    const reply: any = await response.json();
-    expect(reply.error).toBeUndefined();
-    return reply.result;
-  }
-  function seed(id: number, kind = "observation", archived = false) {
-    const content = "private needle ".repeat(2000);
-    if (archived) {
-      db.run("INSERT INTO events_archive (id, ts, kind, summary, r2_path) VALUES (?, datetime('now'), ?, ?, ?)", [id, kind, "private needle", `archive/${id}.json`]);
-      objects.set(`archive/${id}.json`, JSON.stringify({ content }));
-    } else db.run("INSERT INTO events_hot (id, kind, content) VALUES (?, ?, ?)", [id, kind, content]);
-    eventVectorIds(id, content).forEach(v => vectors.add(v));
-  }
-  return { db, objects, vectors, failures, env, request, tool, seed };
-}
+import { fixture } from "./testing/fixture";
 
 for (const kind of ["hot", "archive", "image", "video"]) {
   test(`delete removes ${kind}, vectors and all media access`, async () => {
@@ -292,83 +205,56 @@ test("canon supersession includes archive and resumes failed plans", async () =>
   } finally { f.db.close(); }
 });
 
-test("consolidation persists vector retry and stays suppressed after archival", async () => {
+test("consolidation persists vector retry and stays suppressed while resting", async () => {
   const f = fixture();
   try {
     f.seed(1);
+    f.db.exec("INSERT INTO events_hot (id, kind, content) VALUES (2, 'observation', 'retained conclusion')");
     f.failures.add("vectors");
     await expect(consolidateEvent(f.env, 1, 2, "duplicate")).rejects.toThrow("incomplete");
     f.failures.clear();
     await retryConsolidations(f.env);
     expect(f.vectors.size).toBe(0);
     f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
-    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
-    expect(f.db.query("SELECT * FROM events_archive WHERE id = 1").get()).not.toBeNull();
+    expect((await runMechanicalDecay(f.env)).ok).toBe(true);
+    expect((f.db.query("SELECT resting_since FROM events_hot WHERE id = 1").get() as any).resting_since).not.toBeNull();
     expect((await f.tool("find", { query: "private needle", mode: "keyword", include_archive: true })).content[0].text).not.toContain("private needle");
   } finally { f.db.close(); }
 });
 
-test("decay reports failed R2 archival and retries from hot storage", async () => {
+test("resting never writes R2 and explicit deletion removes a resting event", async () => {
   const f = fixture();
   try {
     f.seed(1);
-    f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
-    f.failures.add("put");
-    const first = await runMechanicalDecay(f.env, { archive: true });
-    expect(first.ok).toBe(false);
-    expect(first.failed.map(row => row.id)).toEqual([1]);
-    expect(first.archived).toBe(0);
-    expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
-    f.failures.clear();
-    const second = await runMechanicalDecay(f.env, { archive: true });
-    expect(second.ok).toBe(true);
-    expect(second.archived).toBe(1);
-    expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).toBeNull();
+    f.db.run("UPDATE events_hot SET ts = datetime('now', '-60 days') WHERE id = 1");
+    f.env.ARCHIVE.put = async () => { throw new Error("Unexpected archive write"); };
+    const report = await runMechanicalDecay(f.env);
+    expect(report.ok).toBe(true);
+    expect(report.resting).toBe(1);
+    expect((f.db.query("SELECT resting_since FROM events_hot WHERE id = 1").get() as any).resting_since).not.toBeNull();
+    expect(f.objects.size).toBe(0);
+    expect((await f.tool("delete", { event_id: 1 })).isError).toBeUndefined();
+    expect(f.db.query("SELECT * FROM events_hot").all()).toHaveLength(0);
+    expect(f.vectors.size).toBe(0);
   } finally { f.db.close(); }
 });
 
-test("failed stale-object cleanup retains an intent for the next decay", async () => {
+test("legacy archive cleanup retains a failed intent and retries", async () => {
   const f = fixture();
   try {
-    f.seed(1);
-    f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
-    const put = f.env.ARCHIVE.put;
-    f.env.ARCHIVE.put = async (key: string, value: string) => {
-      expect((await f.tool("delete", { event_id: 1 })).isError).toBe(true);
-      await put(key, value);
-      f.failures.add(key);
-    };
-    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(false);
-    expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(0);
-    expect(f.db.query("SELECT * FROM event_deletions WHERE id < 0").all()).toHaveLength(1);
+    f.db.exec("CREATE TABLE event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)");
+    const key = "archive/1/unfinished.json";
+    f.objects.set(key, JSON.stringify({ content: "old object" }));
+    f.db.run("INSERT INTO event_deletions VALUES (-1, ?)", [JSON.stringify([{ label: "archive attempt", eventId: 1, key, finished: true }])]);
+    f.failures.add(key);
+    expect((await runMechanicalDecay(f.env)).ok).toBe(false);
+    expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(1);
     f.failures.clear();
-    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
-    expect((await f.tool("delete", { event_id: 1 })).isError).toBeUndefined();
+    expect((await runMechanicalDecay(f.env)).ok).toBe(true);
     expect(f.objects.size).toBe(0);
     expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
   } finally { f.db.close(); }
 });
-
-for (const action of ["delete", "edit"]) {
-  test(`delayed archive cannot resurrect an event after ${action}`, async () => {
-    const f = fixture();
-    try {
-      f.seed(1);
-      f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
-      const put = f.env.ARCHIVE.put;
-      f.env.ARCHIVE.put = async (key: string, value: string) => {
-        const result = await f.tool(action, { event_id: 1, patch: { content: "replacement" } });
-        expect(result.isError).toBe(true);
-        await put(key, value);
-      };
-      expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
-      expect((await f.tool(action, { event_id: 1, patch: { content: "replacement" } })).isError).toBeUndefined();
-      expect(f.db.query("SELECT * FROM events_archive WHERE id = 1").get()).toBeNull();
-      expect(f.objects.size).toBe(0);
-      expect((await f.tool("find", { query: "private needle", mode: "keyword", include_archive: true })).content[0].text).not.toContain("private needle");
-    } finally { f.db.close(); }
-  });
-}
 
 test("vector search with the default limit stays within the index's topK limit", async () => {
   const f = fixture();
@@ -379,21 +265,19 @@ test("vector search with the default limit stays within the index's topK limit",
   }
 });
 
-test("the nightly run keeps old untouched observations in working memory while archiving is paused", async () => {
+test("the nightly run keeps protected observations awake without moving content", async () => {
   const f = fixture();
   try {
     f.seed(1);
     f.db.run("UPDATE events_hot SET ts = datetime('now', '-60 days'), weight = 'heavy', tags = '[\"canon:birthday\"]' WHERE id = 1");
     const report = await runMechanicalDecay(f.env);
     expect(report.ok).toBe(true);
-    expect(report.archiving).toBe("paused");
-    expect(report.candidates).toBe(1);
-    expect(report.archived).toBe(0);
+    expect(report.resting).toBe(0);
     expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
     expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(0);
     expect(f.objects.size).toBe(0);
     // The scheduled run and the manual trigger use the same default.
-    const response = await worker.fetch(new Request("https://memory.example/daemon/decay", { method: "POST", headers: { Authorization: `Bearer ${KEY}` } }), f.env);
+    const response = await worker.fetch(new Request("https://memory.example/daemon/decay", { method: "POST", headers: { Authorization: `Bearer ${f.env.EMBERVY_API_KEY}` } }), f.env);
     expect(response.status).toBe(200);
     expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
   } finally { f.db.close(); }

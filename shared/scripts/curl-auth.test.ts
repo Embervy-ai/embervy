@@ -118,7 +118,7 @@ test("installation examples never place bearer headers directly in curl argv", (
 });
 
 test("shell family callers have valid syntax and use the private-header helper", () => {
-  for (const file of ["Claude/scripts/loop-dialog.sh", "Claude/scripts/context_watchdog.sh", "Claude/scripts/start-claude-loop.sh", "Claude/scripts/session-to-rag.sh", "shared/scripts/reply-gateway.sh"]) {
+  for (const file of ["Claude/scripts/inlet.sh", "Claude/scripts/loop-dialog.sh", "Claude/scripts/context_watchdog.sh", "Claude/scripts/start-claude-loop.sh", "Claude/scripts/session-to-rag.sh", "shared/scripts/reply-gateway.sh"]) {
     const path = join(repo, file), source = readFileSync(path, "utf8");
     expect(Bun.spawnSync(["bash", "-n", path]).exitCode).toBe(0);
     expect(source).toContain("/curl-auth.sh");

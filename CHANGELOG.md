@@ -2,6 +2,32 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.10 (2026-12-06)
+
+### Repairs
+
+- **Memory: entries rest instead of being archived, and everything that was archived comes back.** This is the second step announced in 1.0.9. An observation that nobody has touched for three to four weeks now rests: it stays in working memory with its full text and is only left out of `wake` and of the nightly reading. Every search still finds it, the inlet still serves it, and the first qualifying search hit or inlet delivery wakes it again.
+- **Entries tagged `canon` never rest.** Everything else may rest, heavy and unresolved entries included, because resting takes nothing away. (1.0.9 announced that heavy entries and corrections would never rest. That was changed before release: a correction that is never needed again should be allowed to go quiet, and an entry that is needed wakes on its own.)
+- **Resting is not a rank.** Search orders results by how well they match; a resting entry only loses a tie against an awake one.
+- **`canon` does not fade with age in `find`.** The recency weighting of `find` no longer applies to entries tagged `canon`: a fact that holds until it is replaced is as strong on day 44 as on day one. Everything else keeps its recency weighting, and `recency_boost: false` works as before.
+- **What the inlet serves now counts as a touch.** The inlet reports the entries it actually put in front of the agent, after its repeat filter, and only those.
+- **Restore.** Every archived entry returns to working memory with its original id, its original time and its full text from the archive bucket; `canon` entries first. The nightly run restores in bounded batches. To bring a large archive back at once, call `POST /daemon/restore` repeatedly until `remaining` is 0. The archive objects stay in the bucket as a backup.
+- If an archive object is missing, the entry returns with its 200-character summary and is counted as incomplete (`restore_incomplete_count` in `health` and in the doctor); later runs try again. If reading fails for any other reason, the entry stays in the archive untouched and is retried. If the first objects of a run are all missing, restore stops and says so, because that points to a wrong bucket binding rather than to missing data.
+- Counters and touch times of a restored entry start anew; the archive never kept them.
+- Keyword search now reaches tags.
+
+### New
+
+- **One observation can supersede another.** `write` takes `supersedes`, and `edit` takes it inside `patch`. The older entry is kept and rests; wherever memory delivers on its own, the entry at the end of the chain is delivered instead, once, marked with the entries it was found through. `find` with `include_superseded` shows the older entries and what replaced them. Nothing is deleted; deleting the newer entry releases the older one.
+- **A hint when writing.** When a new observation is very close to existing ones, the answer to `write` lists up to three of them and asks whether the new entry supersedes any. Memory never supersedes on its own.
+- **Very similar entries collapse to the newest when delivered.** The older ones stay attached as references (`similar_entries`). The link is noted when an entry is written and by a bounded nightly pass; nothing stored changes when results are delivered, and `collapse_similar: false` shows every entry on its own.
+- Doctor and `health` show awake, resting, superseded and not yet restored entries, and `canon` entries that are resting or still archived (both should be 0). `health` reports unresolved observations as a total and, in brackets, how many of them are awake; `wake` lists the awake ones.
+
+### What you need to do
+
+- **Deploy the memory worker again** after applying the update (`shared/memory/README.md`, "Deploy"). New columns are added by the worker itself on first use; no migration has to be run.
+- Then restore: `POST /daemon/restore` until `remaining` is 0, or leave it to the nightly run.
+
 ## 1.0.9 (2026-12-06)
 
 ### Repairs

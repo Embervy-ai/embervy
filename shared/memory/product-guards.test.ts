@@ -5,6 +5,14 @@ import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../..");
 
+test('archive restoration instructions belong inside the memory installation section', () => {
+  const guide = readFileSync(resolve(root, 'INSTALL.md'), 'utf8');
+  const restore = guide.indexOf('### Restoring an existing memory archive');
+  expect(restore).toBeGreaterThan(guide.indexOf('This guide walks you through'));
+  expect(restore).toBeGreaterThan(guide.indexOf('## 3. Deploy the memory worker'));
+  expect(guide).toContain('POST /daemon/restore?force=1');
+});
+
 test("memory product version matches the root VERSION", async () => {
   const { PRODUCT_VERSION } = await import("./src/index");
   expect(PRODUCT_VERSION).toBe(readFileSync(resolve(root, "VERSION"), "utf8").trim());

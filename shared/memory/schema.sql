@@ -3,7 +3,7 @@
 -- Apply via: wrangler d1 execute embervy-memory --remote --file=schema.sql
 
 -- ===========================================================================
--- events_hot — all active events (observation, relation, journal, todo, surface, image, entity_card)
+-- events_hot — awake and resting events (observation, relation, journal, todo, surface, image, entity_card)
 -- Stream-centric: one row per event, discriminated by `kind`
 -- ===========================================================================
 
@@ -30,13 +30,17 @@ CREATE TABLE IF NOT EXISTS events_hot (
   migrated_at         TEXT,
   meta                TEXT,                        -- JSON
   last_searched_at    TEXT,                        -- Touch via find/scan/collide/recall with score >= 0.5
-  last_engaged_at     TEXT,                        -- Engage via engage tool or resolve with note > 20 chars
+  last_engaged_at     TEXT,                        -- Engagement through engage, edit or resolve
   access_count        REAL    DEFAULT 0,           -- Salience input: +1 per touch (find/recall/engage/see), damped nightly ×0.97
   salience            REAL    DEFAULT 0,           -- Computed nightly: weight × (1+0.3×emotion) × certainty × recency × (1+ln(1+access)) × (1+2·ln(1+used))
   used_count          REAL    DEFAULT 0,           -- +1 per "used" verdict of a context-injection membrane (POST /touch source=membrane-used), damped nightly ×0.99 — NOT the same counter as access
   last_used_at        TEXT,                        -- last "used" verdict
   injected_count      REAL    DEFAULT 0,           -- +1 per injection (POST /touch source=membrane-injected); pure counter, no ranking effect
   last_injected_at    TEXT,                        -- last injection
+  resting_since       TEXT,                        -- NULL while awake
+  superseded_by       INTEGER,                     -- Explicit successor observation
+  similar_to          INTEGER,                     -- Nearest very similar older observation
+  similarity_checked_at TEXT,                      -- A completed check, including no match
   distracting_count   REAL    DEFAULT 0            -- +1 per "distracting" verdict (POST /touch source=membrane-distracting); pure counter
 );
 
@@ -49,8 +53,8 @@ CREATE INDEX IF NOT EXISTS idx_events_hot_kind_unresolved ON events_hot(kind, re
 CREATE INDEX IF NOT EXISTS idx_events_hot_migration ON events_hot(migration_origin);
 
 -- ===========================================================================
--- events_archive — passive full-text archive for decayed observations
--- No Vectorize entry, accessible only via filter
+-- events_archive — legacy observations awaiting restoration
+-- Full text is retained in R2; existing vectors may still be present
 -- ===========================================================================
 
 CREATE TABLE IF NOT EXISTS events_archive (
@@ -78,6 +82,13 @@ CREATE TABLE IF NOT EXISTS events_archive (
 CREATE INDEX IF NOT EXISTS idx_events_archive_entity ON events_archive(entity_name);
 CREATE INDEX IF NOT EXISTS idx_events_archive_kind   ON events_archive(kind);
 CREATE INDEX IF NOT EXISTS idx_events_archive_ts     ON events_archive(ts DESC);
+
+-- Keep object identities after restoration so explicit deletion can remove them.
+CREATE TABLE IF NOT EXISTS restored_archive_objects (
+  event_id INTEGER NOT NULL,
+  r2_path TEXT NOT NULL,
+  PRIMARY KEY (event_id, r2_path)
+);
 
 -- ===========================================================================
 -- relations — directed relationships between entities
