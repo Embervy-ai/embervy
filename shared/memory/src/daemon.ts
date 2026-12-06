@@ -934,8 +934,12 @@ export async function cancelArchiveAttempts(env: Env, eventId?: number) {
   }
 }
 
-export async function runMechanicalDecay(env: Env) {
-  const report = { ok: true, candidates: 0, archived: 0, failed: [] as { id: number | null; error: string }[] };
+// Archiving is paused. The archive rule moved facts out of reach that the house still relies on:
+// an archived observation leaves the working memory, the people block and the nightly reading, and
+// nothing brings it back. Until resting entries can wake again, the nightly run keeps everything.
+// Counters and salience are still updated. Pass { archive: true } only to exercise the old path.
+export async function runMechanicalDecay(env: Env, options: { archive?: boolean } = {}) {
+  const report = { ok: true, archiving: (options.archive ? "on" : "paused") as "on" | "paused", candidates: 0, archived: 0, failed: [] as { id: number | null; error: string }[] };
   // Embeddings remain searchable after archival; only the full content moves to object storage.
   try {
     await cancelArchiveAttempts(env);
@@ -986,6 +990,7 @@ export async function runMechanicalDecay(env: Env) {
   `;
   const candidates = (await env.DB.prepare(archiveQuery).all<any>()).results;
   report.candidates = candidates.length;
+  if (!options.archive) return report;
 
   for (const row of candidates) {
     const attemptId = -Math.floor(Math.random() * (Number.MAX_SAFE_INTEGER - 1) + 1);

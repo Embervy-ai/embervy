@@ -119,7 +119,15 @@ installs.
 
 ## Eviction
 
-Hot memory prunes itself by stagnation, not by inherent class. The
+**Eviction is paused.** The nightly run keeps every observation in working
+memory. The rule described below moved entries out of reach that a house
+still relied on (it made no exception for `canon`, heavy or unresolved
+entries, and being served by the inlet did not count as a touch), and
+nothing brought an evicted entry back. It will be replaced by resting
+entries that stay in working memory and wake when touched. Entries evicted
+before the pause keep their summary in D1 and their full body in R2.
+
+The rule as it ran until then: hot memory pruned itself by stagnation, not by inherent class. The
 nightly daemon evicts to the cold archive when **both** `last_searched_at`
 and `last_engaged_at` are stale (~21–28 days, depending on whether the
 event has ever been touched). Evicted events keep their summary in D1 and

@@ -302,7 +302,7 @@ test("consolidation persists vector retry and stays suppressed after archival", 
     await retryConsolidations(f.env);
     expect(f.vectors.size).toBe(0);
     f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
-    expect((await runMechanicalDecay(f.env)).ok).toBe(true);
+    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
     expect(f.db.query("SELECT * FROM events_archive WHERE id = 1").get()).not.toBeNull();
     expect((await f.tool("find", { query: "private needle", mode: "keyword", include_archive: true })).content[0].text).not.toContain("private needle");
   } finally { f.db.close(); }
@@ -314,13 +314,13 @@ test("decay reports failed R2 archival and retries from hot storage", async () =
     f.seed(1);
     f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
     f.failures.add("put");
-    const first = await runMechanicalDecay(f.env);
+    const first = await runMechanicalDecay(f.env, { archive: true });
     expect(first.ok).toBe(false);
     expect(first.failed.map(row => row.id)).toEqual([1]);
     expect(first.archived).toBe(0);
     expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
     f.failures.clear();
-    const second = await runMechanicalDecay(f.env);
+    const second = await runMechanicalDecay(f.env, { archive: true });
     expect(second.ok).toBe(true);
     expect(second.archived).toBe(1);
     expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).toBeNull();
@@ -338,11 +338,11 @@ test("failed stale-object cleanup retains an intent for the next decay", async (
       await put(key, value);
       f.failures.add(key);
     };
-    expect((await runMechanicalDecay(f.env)).ok).toBe(false);
+    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(false);
     expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(0);
     expect(f.db.query("SELECT * FROM event_deletions WHERE id < 0").all()).toHaveLength(1);
     f.failures.clear();
-    expect((await runMechanicalDecay(f.env)).ok).toBe(true);
+    expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
     expect((await f.tool("delete", { event_id: 1 })).isError).toBeUndefined();
     expect(f.objects.size).toBe(0);
     expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
@@ -361,7 +361,7 @@ for (const action of ["delete", "edit"]) {
         expect(result.isError).toBe(true);
         await put(key, value);
       };
-      expect((await runMechanicalDecay(f.env)).ok).toBe(true);
+      expect((await runMechanicalDecay(f.env, { archive: true })).ok).toBe(true);
       expect((await f.tool(action, { event_id: 1, patch: { content: "replacement" } })).isError).toBeUndefined();
       expect(f.db.query("SELECT * FROM events_archive WHERE id = 1").get()).toBeNull();
       expect(f.objects.size).toBe(0);
@@ -377,4 +377,24 @@ test("vector search with the default limit stays within the index's topK limit",
     const result = await f.tool("find", { query: "a question in other words", mode: "vector", ...(limit ? { limit } : {}) });
     expect(result.content[0].text).toContain("[7]");
   }
+});
+
+test("the nightly run keeps old untouched observations in working memory while archiving is paused", async () => {
+  const f = fixture();
+  try {
+    f.seed(1);
+    f.db.run("UPDATE events_hot SET ts = datetime('now', '-60 days'), weight = 'heavy', tags = '[\"canon:birthday\"]' WHERE id = 1");
+    const report = await runMechanicalDecay(f.env);
+    expect(report.ok).toBe(true);
+    expect(report.archiving).toBe("paused");
+    expect(report.candidates).toBe(1);
+    expect(report.archived).toBe(0);
+    expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
+    expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(0);
+    expect(f.objects.size).toBe(0);
+    // The scheduled run and the manual trigger use the same default.
+    const response = await worker.fetch(new Request("https://memory.example/daemon/decay", { method: "POST", headers: { Authorization: `Bearer ${KEY}` } }), f.env);
+    expect(response.status).toBe(200);
+    expect(f.db.query("SELECT * FROM events_hot WHERE id = 1").get()).not.toBeNull();
+  } finally { f.db.close(); }
 });

@@ -2,6 +2,16 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.9 (2026-12-06)
+
+### Repairs
+
+- **Memory: the nightly run no longer moves observations out of working memory.** Until now, every observation that was older than three weeks and had not been searched or engaged by the agent itself was archived: its full text went to object storage, a 200-character summary stayed, and the entry left working memory. The rule made no exception for entries tagged `canon`, for heavy entries or for unresolved ones, and being served by the inlet every day did not count as a touch. An archived entry is no longer found by a normal search, no longer appears in the people block or in `canon`, and nothing brought it back. In houses that have run for a while, facts the house relies on have silently dropped out of reach this way.
+- Nothing was deleted. The full text of every archived entry is in the house's archive bucket (`archive/…json`), and `find` with `include_archive` still shows its summary.
+- With this version the nightly run keeps everything. Counters and salience are updated as before; `POST /daemon/decay` reports `archiving: "paused"` and the number of entries the old rule would have moved.
+- **This takes effect when the memory worker is deployed again.** Applying the update changes files, not the running worker. `shared/memory/README.md` describes the deploy under "Deploy". No migration has to be run.
+- This is the first of two steps. The next version replaces archiving with resting: an untouched entry stays in working memory with its full text, wakes when something touches it, and `canon`, heavy entries and corrections never rest. It also brings back everything that was archived. Until then, an archived entry you need can be read with `find` and `include_archive`, or from the archive bucket.
+
 ## 1.0.8 (2026-12-04)
 
 ### Repairs
