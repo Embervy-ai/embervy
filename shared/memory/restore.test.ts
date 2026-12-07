@@ -28,6 +28,9 @@ test('scheduled phases share prior subrequests and stop independently at the inv
     expect(result.checked_ids).toEqual([]);
     f.seed(1);
     f.db.exec(`UPDATE events_hot SET content = 'short retry body', ts = datetime('now', '-2 hours'), meta = '{"embedding_failed":true}', embedded = 0`);
+    // A leftover of an earlier deletion, so the cleanup phase has work.
+    f.db.exec(`CREATE TABLE IF NOT EXISTS memory_cleanup (event_id INTEGER PRIMARY KEY, vectors TEXT NOT NULL, keys TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO memory_cleanup (event_id, vectors, keys) VALUES (9, '["event-9"]', '["archive/9.json"]')`);
     console.log = console.error = (...args) => { messages.push(args.join(' ')); };
     await worker.scheduled({} as any, env, {} as any);
     expect(modelCalls).toBe(1);
@@ -36,14 +39,14 @@ test('scheduled phases share prior subrequests and stop independently at the inv
     // Independently count executed calls, including the daemon's model request.
     expect(budget.used).toBe(f.calls.sql.length - closingWrites + serviceCalls + modelCalls);
     expect(messages.some(m => m.includes('Mechanical decay:'))).toBe(true);
-    expect(messages.findIndex(m => m.includes('Embedding retry'))).toBeLessThan(messages.findIndex(m => m.includes('Similarity maintenance')));
+    expect(messages.findIndex(m => m.includes('Embedding retry'))).toBeLessThan(messages.findIndex(m => m.includes('Leftover cleanup')));
     expect(hot(f, 1).embedded).toBe(1);
-    expect(hot(f, 1).similarity_checked_at).not.toBeNull();
+    expect(f.db.query('SELECT COUNT(*) AS n FROM memory_cleanup').get()).toEqual({ n: 0 });
     while (budget.remaining) await env.DB.prepare('SELECT 1').first();
     messages.length = 0;
     await worker.scheduled({} as any, env, {} as any);
     expect(messages.some(m => m.includes('Embedding retry failed:'))).toBe(true);
-    expect(messages.some(m => m.includes('Similarity maintenance stopped:'))).toBe(true);
+    expect(messages.some(m => m.includes('Leftover cleanup failed:'))).toBe(true);
   } finally { console.log = log; console.error = error; globalThis.fetch = fetch; f.db.close(); }
 });
 
@@ -127,48 +130,20 @@ test('legacy incomplete rows without a summary snapshot can be repaired unless e
   } finally { f.db.close(); }
 });
 
-test('hot duplicates can be edited and restored despite a durable replacement plan', async () => {
+test('hot duplicates can be edited and restored despite a plan left by an older version', async () => {
   const f = fixture();
   try {
     archived(f, 1); f.seed(1);
     expect((await f.tool('edit', { event_id: 1, patch: { content: 'new hot body' } })).isError).toBeUndefined();
     expect(hot(f, 1).content).toBe('new hot body');
     expect(f.db.query('SELECT * FROM events_archive').all()).toHaveLength(0);
-    expect(f.db.query('SELECT * FROM event_deletions').all()).toHaveLength(0);
     archived(f, 1);
+    f.db.exec('CREATE TABLE IF NOT EXISTS event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)');
     f.db.run('INSERT INTO event_deletions VALUES (1, ?)', [JSON.stringify([{ label: 'replacement 1', replacement: true, sql: 'UPDATE events_hot SET content = ? WHERE id = ?', binds: ['old requested replacement', 1] }])]);
     expect(await restoreArchive(f.env)).toMatchObject({ skipped: 1, remaining: 0 });
     expect(hot(f, 1).content).toBe('new hot body');
     expect((await f.tool('edit', { event_id: 1, patch: { content: 'replacement after stale plan' } })).isError).toBeUndefined();
     expect(hot(f, 1).content).toBe('replacement after stale plan');
-    expect(f.db.query('SELECT * FROM event_deletions').all()).toHaveLength(0);
-  } finally { f.db.close(); }
-});
-
-test('duplicate cleanup preserves a replacement plan written by an in-flight edit', async () => {
-  const f = fixture();
-  try {
-    archived(f, 1); f.seed(1);
-    const prepare = f.env.DB.prepare;
-    let interleaved = false;
-    f.env.DB.prepare = (sql: string) => {
-      const statement = prepare(sql);
-      if (sql === 'INSERT INTO event_deletions (id, tasks) VALUES (?, ?)') {
-        const run = statement.run;
-        statement.run = async () => {
-          const result = await run();
-          interleaved = true;
-          expect(await restoreArchive(f.env)).toMatchObject({ skipped: 1, remaining: 0 });
-          expect(f.db.query('SELECT id FROM event_deletions WHERE id = 1').get()).not.toBeNull();
-          return result;
-        };
-      }
-      return statement;
-    };
-    expect((await f.tool('edit', { event_id: 1, patch: { content: 'in-flight replacement' } })).isError).toBeUndefined();
-    expect(interleaved).toBe(true);
-    expect(hot(f, 1).content).toBe('in-flight replacement');
-    expect(f.db.query('SELECT * FROM event_deletions').all()).toHaveLength(0);
   } finally { f.db.close(); }
 });
 
@@ -251,7 +226,7 @@ test('a missing object falls back to full D1 text rather than its summary', asyn
   } finally { f.db.close(); }
 });
 
-for (const stage of ['preparation', 'transaction', 'vectors']) {
+for (const stage of ['preparation', 'transaction']) {
   test(`consolidation budget exhaustion during ${stage} retains the daemon failure reason`, async () => {
     const f = fixture(), original = globalThis.fetch;
     try {
@@ -263,14 +238,9 @@ for (const stage of ['preparation', 'transaction', 'vectors']) {
       let exhausted = false;
       const exhaust = () => { exhausted = true; budget.take(budget.remaining); };
       f.env.DB.prepare = (sql: string) => {
-        if (stage === 'preparation' && sql === 'SELECT tasks FROM event_deletions WHERE id = ?') exhaust();
+        if (stage === 'preparation' && sql.includes('SELECT id FROM events_hot WHERE superseded_by = ?')) exhaust();
         if (stage === 'transaction' && sql.startsWith('UPDATE events_hot SET meta = ?, resolved_at')) exhaust();
         return prepare(sql);
-      };
-      const remove = f.env.VECTORS.deleteByIds;
-      f.env.VECTORS.deleteByIds = async (ids: string[]) => {
-        if (stage === 'vectors') { exhaust(); budget.take(); }
-        return remove(ids);
       };
       globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: JSON.stringify({
         consolidations: [{ duplicate_event_ids: [1, 2], keep_id: 2, reason: 'duplicate' }],
@@ -453,7 +423,7 @@ test("legacy D1 bodies survive search and restore on an old schema", async () =>
   } finally { f.db.close(); }
 });
 
-test("restore insertion and cleanup roll back together; edit never leaves a replacement lock", async () => {
+test("restore insertion and cleanup roll back together; a later edit retires the archive copy and keeps its object", async () => {
   const f = fixture();
   try {
     const a = archived(f, 1);
@@ -466,10 +436,9 @@ test("restore insertion and cleanup roll back together; edit never leaves a repl
     expect(await restoreArchive(f.env)).toMatchObject({ failed: 1, remaining: 1 });
     expect(hot(f, 1)).toBeNull();
     f.env.DB.batch = batch;
-    // Reach replacement cleanup with both copies present, not the archived-only early return.
+    // Edit with both copies present, not the archived-only early return.
     f.seed(1);
     expect((await f.tool("edit", { event_id: 1, patch: { content: "new body" } })).isError).toBeUndefined();
-    expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
     expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(0);
     expect(await restoreArchive(f.env)).toMatchObject({ restored: 0, remaining: 0 });
     expect((await f.tool("edit", { event_id: 1, patch: { content: "new body" } })).isError).toBeUndefined();
@@ -510,29 +479,35 @@ test("legacy base vectors work and missing vectors enter the existing retry path
   } finally { f.db.close(); }
 });
 
-test("a pending delete fences insertion even while the archive row still exists", async () => {
+test("a delete while restoration is in flight neither resurrects the entry nor leaves its archive row", async () => {
   const f = fixture();
   try {
-    archived(f, 1);
+    const a = archived(f, 1);
+    f.vectors.add("event-1");
     const get = f.env.ARCHIVE.get;
-    let deleted = false;
+    let selected = false, deletion: any;
+    // The delete runs after restoration selected the archive row and while it reads the object.
+    // Results are kept and asserted afterwards, because restoration treats a throwing read as a failed entry.
     f.env.ARCHIVE.get = async (path: string) => {
       const object = await get(path);
-      if (!deleted) {
-        expect(f.calls.sql.some(sql => sql.includes('AS restore_hot_exists'))).toBe(true);
-        deleted = true;
-        const batch = f.env.DB.batch;
-        f.env.DB.batch = async () => { throw new Error('Deletion transaction unavailable'); };
-        try { expect((await f.tool("delete", { event_id: 1 })).isError).toBe(true); }
-        finally { f.env.DB.batch = batch; }
-        expect(f.db.query('SELECT id FROM events_archive WHERE id = 1').get()).not.toBeNull();
-        expect(f.db.query('SELECT id FROM event_deletions WHERE id = 1').get()).not.toBeNull();
+      if (deletion === undefined) {
+        deletion = null;
+        selected = f.calls.sql.some(sql => sql.includes('AS restore_hot_exists'));
+        deletion = await f.tool("delete", { event_id: 1 });
       }
       return object;
     };
-    expect(await restoreArchive(f.env, undefined, true)).toMatchObject({ restored: 0, remaining: 1 });
-    expect(deleted).toBe(true);
+    const result = await restoreArchive(f.env, undefined, true);
+    expect(selected).toBe(true);
+    expect(deletion?.isError).toBeUndefined();
+    expect(data(deletion).leftovers_pending).toBe(false);
+    expect(result).toMatchObject({ restored: 0, failed: 0, remaining: 0 });
     expect(hot(f, 1)).toBeNull();
+    expect(f.db.query('SELECT id FROM events_archive WHERE id = 1').get()).toBeNull();
+    expect(f.db.query('SELECT event_id FROM restored_archive_objects WHERE event_id = 1').get()).toBeNull();
+    expect(f.db.query('SELECT event_id FROM memory_cleanup WHERE event_id = 1').get()).toBeNull();
+    expect(f.objects.has(a.path)).toBe(false);
+    expect(f.vectors.has("event-1")).toBe(false);
   } finally { f.db.close(); }
 });
 

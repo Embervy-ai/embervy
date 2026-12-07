@@ -22,7 +22,6 @@ function fixture(payload: unknown = {}) {
   const pauses: number[] = [];
   let modelCalls = 0;
   let vectorCalls = 0;
-  let vectorFailure = false;
   let status = 200;
   let statusQueue: number[] = [];
   let retryAfter: string | undefined;
@@ -84,10 +83,7 @@ function fixture(payload: unknown = {}) {
         return results;
       },
     },
-    VECTORS: { async deleteByIds() {
-      vectorCalls++;
-      if (vectorFailure) throw new Error(LOST);
-    } },
+    VECTORS: { async deleteByIds() { vectorCalls++; } },
     ARCHIVE: { async delete() {} },
   };
   const pause = async (milliseconds: number) => { pauses.push(milliseconds); };
@@ -107,7 +103,6 @@ function fixture(payload: unknown = {}) {
     setResponse(value: string, code = 200) { raw = value; status = code; },
     busyFirst(...codes: number[]) { statusQueue = codes; },
     setRetryAfter(value: string) { retryAfter = value; },
-    failVectors() { vectorFailure = true; },
     get modelCalls() { return modelCalls; },
     get vectorCalls() { return vectorCalls; },
     count(sql: string, method: Method = "run") { return calls.filter(call => call.method === method && call.sql.includes(sql)).length; },
@@ -259,7 +254,6 @@ for (const sql of [
   "DELETE FROM resolution_proposals WHERE proposed_at",
   "CREATE TABLE IF NOT EXISTS resolution_proposals",
   "CREATE TABLE IF NOT EXISTS event_edges",
-  "CREATE TABLE IF NOT EXISTS event_deletions",
   "UPDATE events_hot SET last_accessed_at",
   "UPDATE daemon_runs SET finished_at = datetime('now'), mode = ?",
   "UPDATE mood_state SET pending_label = ?",
@@ -320,35 +314,46 @@ for (const gone of ["duplicate", "keep"]) {
     } finally { f.close(); }
   });
 }
-for (const committed of [false, true]) {
-  test(`delegated consolidation intent insert recovery, committed=${committed}`, async () => {
-    const f = fixture({ consolidations: full.consolidations });
-    try {
-      seedConsolidation(f);
-      f.rules.push({ sql: "INSERT INTO event_deletions", nth: [1], message: LOST, committed });
-      expect((await f.run()).ok).toBe(true);
-      expect(f.count("INSERT INTO event_deletions")).toBe(committed ? 1 : 2);
-      expect((f.db.query("SELECT meta FROM events_hot WHERE id = 1").get() as any).meta).toContain('"consolidated_into":2');
-      expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
-    } finally { f.close(); }
-  });
-}
+test("a canon entry is never merged by the night, even when the model proposes it twice", async () => {
+  const f = fixture({ consolidations: full.consolidations });
+  try {
+    seedConsolidation(f);
+    f.db.exec(`UPDATE events_hot SET tags = '["family","canon:birthday"]' WHERE id = 1`);
+    expect((await f.run()).ok).toBe(true);
+    const dup = f.db.query("SELECT meta, resolved_at FROM events_hot WHERE id = 1").get() as any;
+    expect(dup.meta ?? "").not.toContain("consolidated_into");
+    expect(dup.resolved_at).toBeNull();
+    expect(f.db.query("SELECT * FROM consolidation_proposals").all()).toHaveLength(0);
+  } finally { f.close(); }
+});
+test("a plain duplicate is still merged into a canon entry", async () => {
+  const f = fixture({ consolidations: full.consolidations });
+  try {
+    seedConsolidation(f);
+    f.db.exec(`UPDATE events_hot SET tags = '["Canon:birthday"]' WHERE id = 2`);
+    expect((await f.run()).ok).toBe(true);
+    expect((f.db.query("SELECT meta FROM events_hot WHERE id = 1").get() as any).meta).toContain('"consolidated_into":2');
+  } finally { f.close(); }
+});
+const MERGE = "UPDATE events_hot SET meta = ?, resolved_at";
 for (const committed of [false, true]) {
   for (const twice of [false, true]) {
-    test(`atomic merge batch has one retry budget, committed=${committed}, twice=${twice}`, async () => {
+    test(`the merge write has one retry budget, committed=${committed}, twice=${twice}`, async () => {
       const f = fixture({ consolidations: full.consolidations });
       try {
         seedConsolidation(f);
-        f.rules.push({ sql: "batch", method: "batch", nth: twice ? [1, 2] : [1], message: LOST, committed });
+        f.rules.push({ sql: MERGE, nth: twice ? [1, 2] : [1], message: LOST, committed });
         expect((await f.run()).ok).toBe(!twice);
-        expect(f.count("batch", "batch")).toBe(2);
+        expect(f.count(MERGE)).toBe(2);
         expect(f.row().ok).toBe(twice ? 3 : 1);
         expect(f.modelCalls).toBe(1);
+        expect(f.vectorCalls).toBe(0);
+        if (!twice) expect((f.db.query("SELECT meta FROM events_hot WHERE id = 1").get() as any).meta).toContain('"consolidated_into":2');
       } finally { f.close(); }
     });
   }
 }
-for (const sql of ["DELETE FROM consolidation_proposals WHERE id", "DELETE FROM event_deletions WHERE id"]) {
+for (const sql of ["DELETE FROM consolidation_proposals WHERE id"]) {
   test(`confirmed merge cleanup retries: ${sql}`, async () => {
     const f = fixture({ consolidations: full.consolidations });
     try {
@@ -359,19 +364,6 @@ for (const sql of ["DELETE FROM consolidation_proposals WHERE id", "DELETE FROM 
     } finally { f.close(); }
   });
 }
-
-test("consolidation does not retry Vectorize even for a retryable-looking error", async () => {
-  const f = fixture({ consolidations: full.consolidations });
-  try {
-    seedConsolidation(f);
-    f.db.exec("UPDATE events_hot SET embedded = 1 WHERE id = 1");
-    f.failVectors();
-    expect((await f.run()).ok).toBe(false);
-    expect(f.vectorCalls).toBe(1);
-    expect(f.row().ok).toBe(3);
-    expect(f.pauses).toHaveLength(0);
-  } finally { f.close(); }
-});
 
 for (const kind of ["http", "json", "schema", "catch"]) {
   test(`terminal ${kind} daemon_runs update retries without repeating the model`, async () => {

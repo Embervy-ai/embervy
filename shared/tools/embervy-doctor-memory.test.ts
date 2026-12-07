@@ -55,3 +55,11 @@ test("an older worker without resting counters does not produce a red resting ch
   const result = doctor();
   expect(JSON.parse(result.stdout).checks.find((check: any) => check.id === "memory.resting")).toBeUndefined();
 });
+
+test('doctor warns when a canon key is held twice and stays quiet otherwise', () => {
+  const twice = JSON.parse(doctor({ restore_pending_count: 0, canon_resting_count: 0, canon_archive_count: 0, canon_duplicate_keys: 2 }).stdout).checks.find((check: any) => check.id === 'memory.canon-keys');
+  expect(twice.status).toBe('WARN');
+  expect(twice.detail).toContain('2 canon key(s)');
+  const once = JSON.parse(doctor({ restore_pending_count: 0, canon_resting_count: 0, canon_archive_count: 0, canon_duplicate_keys: 0 }).stdout).checks.find((check: any) => check.id === 'memory.canon-keys');
+  expect(once).toBeUndefined();
+});

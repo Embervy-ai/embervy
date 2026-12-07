@@ -6,7 +6,7 @@
 import type { Env } from "./index";
 import { retryD1Write, type RetryPause } from "./d1-retry";
 // Both sides of this import cycle use these functions only at request time.
-import { eventVectorIds, ensureEdgesTable, isTemplateSurface, consolidateEvent, retryConsolidations, bindChunks } from "./index";
+import { eventVectorIds, ensureEdgesTable, isTemplateSurface, consolidateEvent, bindChunks, storedTags, isCanonEntry } from "./index";
 
 const DEFAULT_LLM_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_LLM_MODEL = "mistralai/mistral-medium-3-5";
@@ -398,7 +398,7 @@ function daemonRetryDatabase(db: Env["DB"], pause?: RetryPause): Env["DB"] {
     "UPDATE mood_state SET mood_summary = ?, hot_entities = ?, active_surfaces = ?, pending_label = NULL, pending_summary = NULL, pending_entities = NULL, pending_at = NULL, updated_at = datetime('now'), source = 'daemon' WHERE id = 1",
     "UPDATE mood_state SET pending_label = ?, pending_summary = ?, pending_entities = ?, pending_at = datetime('now'), active_surfaces = ? WHERE id = 1",
     "UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = ? WHERE id = ? AND kind = 'observation' AND resolved_at IS NULL",
-    "UPDATE events_hot SET meta = ?, resolved_at = datetime('now'), resolution_note = ? WHERE id = ?",
+    `UPDATE events_hot SET meta = ?, resolved_at = datetime('now'), resolution_note = ? WHERE id = ? AND NOT COALESCE(${CANON_SQL}, 0)`,
     "UPDATE event_deletions SET tasks = ? WHERE id = ?",
   ]);
   const safe = (sql: string) => fixedUpdates.has(sql)
@@ -496,7 +496,6 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
 
   try {
     await ensureUsedColumns(env);
-    await retryConsolidations(env);
     const recentStreamRaw = await env.DB.prepare(
       `SELECT id, ts, kind, content, entity_name, emotion, weight, source, resolved_at, decay_weight, mood_at_write, meta
        FROM events_hot
@@ -697,12 +696,17 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
 
         // Between proposal and confirmation an event can be archived, merged or deleted; a stale
         // proposal is dropped instead of failing the whole night.
-        const hotObservation = async (id: number) => (await env.DB.prepare(
-          `SELECT kind FROM events_hot WHERE id = ? AND superseded_by IS NULL
+        const hotRow = (id: number) => env.DB.prepare(
+          `SELECT kind, tags FROM events_hot WHERE id = ? AND superseded_by IS NULL
             AND COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.consolidated_into'), 0) = 0`,
-        ).bind(id).first<{ kind: string }>())?.kind === "observation";
+        ).bind(id).first<{ kind: string; tags: string | null }>();
+        const hotObservation = async (id: number) => (await hotRow(id))?.kind === "observation";
+        // A canon fact is never merged away, not even into a plain entry with the same content.
         const liveDupIds: number[] = [];
-        for (const dupId of dupIds) if (await hotObservation(dupId)) liveDupIds.push(dupId);
+        for (const dupId of dupIds) {
+          const row = await hotRow(dupId);
+          if (row?.kind === "observation" && !isCanonEntry(row)) liveDupIds.push(dupId);
+        }
         if (!liveDupIds.length || !(await hotObservation(c.keep_id))) {
           await env.DB.prepare(`DELETE FROM consolidation_proposals WHERE id = ?`)
             .bind(existingProposal.id)
@@ -1128,7 +1132,8 @@ export async function restoreArchive(env: Env, eventIds?: number[], force = fals
           const embedded = found.has(`event-${row.id}`) || expected.every(id => found.has(id)) ? 1 : 0;
           if (!embedded && !["journal", "goal"].includes(restored.kind)) meta.embedding_failed = true;
           restored.meta = Object.keys(meta).length ? JSON.stringify(meta) : null;
-          const neverRest = /"canon(?:"|:)/.test(restored.tags ?? "");
+          restored.tags = storedTags(restored.tags);
+          const neverRest = /"canon(?:"|:)/i.test(restored.tags ?? "");
           statements.push(env.DB.prepare(`INSERT INTO events_hot
             (id, ts, ${fields.join(", ")}, embedded, salience, resting_since)
             SELECT ?, ?, ${fields.map(() => "?").join(", ")}, ?, NULL, ?
@@ -1210,6 +1215,21 @@ export async function runMechanicalDecay(env: Env) {
                            distracting_count = COALESCE(distracting_count, 0) * 0.99`,
   ).run();
   await updateSalience(env);
+
+  // Tags stored in an older form (a bare word, a list encoded twice) become a plain list,
+  // so the canon test in SQL and the one in code read every entry alike.
+  // A small share each night, canon first; a failure here must not stop the resting pass.
+  try {
+    const oddTags = (await env.DB.prepare(`SELECT id, tags FROM events_hot WHERE tags IS NOT NULL AND NOT (json_valid(tags) AND json_type(tags) = 'array') ORDER BY (tags LIKE '%canon%') DESC, id LIMIT 40`).all<{ id: number; tags: string }>()).results;
+    if (oddTags.length) await env.DB.batch(oddTags.map(row => env.DB.prepare(`UPDATE events_hot SET tags = ? WHERE id = ? AND tags IS ?`).bind(storedTags(row.tags), row.id, row.tags)));
+  } catch (error) { console.error("memory tag rewrite deferred:", error instanceof Error ? error.message : error); }
+
+  // A canon fact is never merged. One that an earlier night merged into another entry stands on its own again.
+  try {
+    await env.DB.prepare(`UPDATE events_hot SET meta = json_remove(meta, '$.consolidated_into', '$.consolidation_reason'), resolved_at = NULL, resolution_note = NULL
+      WHERE kind = 'observation' AND json_valid(meta) AND json_extract(meta, '$.consolidated_into') IS NOT NULL
+        AND resolution_note LIKE 'merged into event %' AND ${CANON_SQL}`).run();
+  } catch (error) { console.error("canon unmerge deferred:", error instanceof Error ? error.message : error); }
 
   // Every touch channel protects an observation. Only canon never rests.
   await env.DB.prepare(`UPDATE events_hot SET resting_since = NULL WHERE resting_since IS NOT NULL AND superseded_by IS NULL AND ${CANON_SQL}`).run();

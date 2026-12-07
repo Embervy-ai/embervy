@@ -501,6 +501,11 @@ async function checkMemoryNightly() {
       add({ id: "memory.resting", group: "Core", label: "Memory resting and restoration",
         status: pending > 0 || (health.restore_retry_pending_count ?? health.restore_incomplete_count) > 0 ? "WARN" : canon > 0 ? "FAIL" : "OK",
         detail: `${health.restore_incomplete_count > 0 && health.restore_retry_pending_count === 0 ? 'Info: no outstanding restoration retries; ' : ''}${health.awake_count ?? 'unknown'} awake, ${health.resting_count ?? 'unknown'} resting; ${health.restore_incomplete_count ?? 'unknown'} incomplete; ${pending} events awaiting restoration; canon: ${health.canon_resting_count} resting, ${health.canon_archive_count} archived` });
+      if (typeof health.canon_duplicate_keys === "number" && health.canon_duplicate_keys > 0) {
+        add({ id: "memory.canon-keys", group: "Core", label: "Canon keys held twice", status: "WARN",
+          detail: `${health.canon_duplicate_keys} canon key(s) are held by more than one current entry for the same person`,
+          fix: "Ask the agent to look at its canon entries: if two entries are one fact, write the fact again with its key (the older entry is then superseded); if one key was used for two different facts, give each its own key" });
+      }
     }
     if (!["daemon_last_run", "daemon_last_ok", "dream_last_run"].every(key => key in health)) {
       return report("WARN", "not checked — memory health has no nightly run fields");

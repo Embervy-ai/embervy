@@ -5,12 +5,12 @@
 
 import { contentRange, parseByteRange } from "./byte-range";
 import { boundedBody, invalidIntegerQuery } from "./request-input";
-import { isInvocationBudgetError, remainingInvocationBudget, budgetedEnv, runDaemon, runMechanicalDecay, restoreArchive, archivePayload, CANON_SQL, ensureUsedColumns, cancelArchiveAttempts, daemonSettings, daemonFailureText } from "./daemon";
+import { isInvocationBudgetError, budgetedEnv, runDaemon, runMechanicalDecay, restoreArchive, archivePayload, CANON_SQL, ensureUsedColumns, daemonSettings, daemonFailureText } from "./daemon";
 import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/legacy-names";
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.10";
+export const PRODUCT_VERSION = "1.0.11";
 
 
 export interface Env {
@@ -104,7 +104,7 @@ const TOOLS = [
   {
     name: "write",
     description:
-      "Write a new event into events_hot. Universal insert for observation, relation, entity, journal, todo, goal. The kind parameter discriminates. Journals and goals are NEVER embedded (inner space). Other kinds are embedded into Vectorize. Canon facts: tag 'canon:<key>' (e.g. canon:birthday, canon:employer) + entity — a new stamp with the same (entity, key) REPLACES the old one automatically (upsert); phrase facts invariantly (date of birth, not age).",
+      "Write a new event into events_hot. Universal insert for observation, relation, entity, journal, todo, goal. The kind parameter discriminates. Journals and goals are NEVER embedded (inner space). Other kinds are embedded into Vectorize. Canon facts: tag 'canon:<key>' (e.g. canon:birthday, canon:employer) + entity — a new stamp with the same (entity, key) REPLACES the old one automatically: the old entry is kept and superseded, never deleted. A key names exactly one fact: two facts about the same person (for example a contract and the hours actually worked) need two keys and two entries, or rewriting one replaces the other. Phrase facts invariantly (date of birth, not age).",
     inputSchema: {
       type: "object",
       properties: {
@@ -184,7 +184,7 @@ const TOOLS = [
             status: { type: "string", enum: [...GOAL_STATUSES], description: "kind=goal only: state; every edit stamps 'checked' to now, a content change also stamps 'since'" },
           },
         },
-        re_embed: { type: "boolean", description: "Default true. False skips replacing index vectors; observation similarity metadata is still recomputed best-effort." },
+        re_embed: { type: "boolean", description: "Default true. False stores the new text without embedding it; vectors of the old text are removed and the entry is found by keyword only until it is edited with embedding." },
       },
       required: ["event_id", "patch"],
     },
@@ -689,12 +689,77 @@ export const WRITE_NEIGHBOR_THRESHOLD = 0.85;
 export const VERY_SIMILAR_THRESHOLD = 0.95;
 export const RESTING_SCORE_FACTOR = 0.9;
 export const LOOKUP_CANDIDATE_LIMIT = 20;
-export const MAX_SIMILARITY_DEPTH = 32;
-const canonTags = (row: any): string[] => {
-  const tags = safeJsonParse<unknown>(row.tags, []);
-  return Array.isArray(tags) ? tags.filter(t => typeof t === 'string') : [];
+// One reading of tags for tool input and stored values: a list keeps its strings,
+// a JSON-encoded list is decoded, an object gives its string values, any other non-empty string is a single tag.
+export function tagList(value: unknown): string[] {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text || text === 'null') return [];
+    try { const parsed = JSON.parse(text); return parsed && typeof parsed === 'object' || typeof parsed === 'string' ? tagList(parsed) : []; }
+    catch { return [text]; }
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) value = Object.values(value);
+  return Array.isArray(value) ? value.filter((t): t is string => typeof t === 'string') : [];
+}
+export const storedTags = (value: unknown): string | null => {
+  if (value == null) return null;
+  const tags = tagList(value);
+  return tags.length || Array.isArray(value) ? JSON.stringify(tags) : null;
 };
-const isCanon = (row: any) => canonTags(row).some(t => t === 'canon' || t.startsWith('canon:'));
+const asciiLower = (text: string) => text.replace(/[A-Z]/g, c => c.toLowerCase());
+const canonTags = (row: any): string[] => tagList(row.tags);
+// Matches CANON_SQL, whose LIKE is ASCII case-insensitive.
+const isCanonTag = (tag: string) => /^canon(:|$)/.test(asciiLower(tag));
+const isCanon = (row: any) => canonTags(row).some(isCanonTag);
+// The nightly consolidation reads this at request time (import cycle with daemon.ts).
+export const isCanonEntry = (row: { tags?: unknown } | null | undefined) => !!row && isCanon(row);
+const canonKeys = (tags: string[]) => new Set(tags.map(asciiLower).filter(t => t.startsWith('canon:') && t.length > 6));
+
+// Canon keys that more than one current entry holds for the same person. Nothing is changed:
+// only the agent knows whether two entries are one fact twice or a key used for two facts,
+// and writing the fact again with its key settles it. Wake lists them, health counts them.
+export async function canonDuplicates(env: Env): Promise<{ entity: string; key: string; entries: { id: number; ts: string }[] }[]> {
+  const rows = (await env.DB.prepare(`SELECT id, ts, entity_name, tags FROM events_hot
+    WHERE kind = 'observation' AND superseded_by IS NULL AND entity_name IS NOT NULL AND entity_name != '' AND ${CANON_SQL} ORDER BY ts DESC, id DESC`).all<any>()).results;
+  const groups = new Map<string, { entity: string; key: string; entries: { id: number; ts: string }[] }>();
+  for (const row of rows) for (const key of canonKeys(tagList(row.tags))) {
+    const name = JSON.stringify([row.entity_name, key]);
+    if (!groups.has(name)) groups.set(name, { entity: row.entity_name, key, entries: [] });
+    groups.get(name)!.entries.push({ id: row.id, ts: row.ts });
+  }
+  return [...groups.values()].filter(group => group.entries.length > 1);
+}
+
+// The updates by which the current holders of these canon keys give them up: an entry
+// that still carries another canon fact only loses the key, any other is superseded.
+// `successor` is the new holder's id, or null for the row inserted earlier in the same batch.
+// With `only`, just that entry gives the keys up, to the newest other current holder; if there is none, nothing changes.
+async function releaseCanonKeys(env: Env, entity: string, keys: Set<string>, successor: number | null, only?: number) {
+  let holders = (await env.DB.prepare(`SELECT id, ts, tags FROM events_hot WHERE entity_name = ? AND kind = 'observation' AND superseded_by IS NULL AND tags IS NOT NULL AND id IS NOT ?`)
+    .bind(entity, successor).all<any>()).results.filter(row => tagList(row.tags).some(tag => keys.has(asciiLower(tag))));
+  if (only !== undefined) {
+    const newest = holders.filter(row => row.id !== only).sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id)[0];
+    const self = holders.find(row => row.id === only);
+    // Only toward a holder written after this entry; otherwise this entry stays the holder.
+    holders = self && newest && (newest.ts > self.ts || newest.ts === self.ts && newest.id > self.id) ? [self] : [];
+    successor = newest?.id ?? null;
+  }
+  const statements: D1PreparedStatement[] = [];
+  let superseded = 0, tagsRemoved = 0;
+  for (const row of holders) {
+    const kept = tagList(row.tags).filter(tag => !keys.has(asciiLower(tag)));
+    // The database guard reads canon from the stored text, so an entry whose remaining tags
+    // still look like canon there only loses the key and is never superseded.
+    if (kept.some(isCanonTag) || /"canon(?:"|:)/i.test(JSON.stringify(kept))) {
+      statements.push(env.DB.prepare(`UPDATE events_hot SET tags = ? WHERE id = ?`).bind(JSON.stringify(kept), row.id));
+      tagsRemoved++;
+    } else {
+      statements.push(env.DB.prepare(`UPDATE events_hot SET tags = ?, superseded_by = COALESCE(?, last_insert_rowid()), resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(JSON.stringify(kept), successor, row.id));
+      superseded++;
+    }
+  }
+  return { statements, superseded, tagsRemoved, ids: holders.map(row => row.id) };
+}
 
 async function supersessionTargets(env: Env, value: any, successor: any): Promise<number[]> {
   if (value == null) return [];
@@ -736,13 +801,9 @@ export async function deliveryRows(env: Env, rows: any[], includeSuperseded = fa
     SELECT id FROM events_hot WHERE id IN (SELECT value FROM json_each(?))
     UNION SELECT h.superseded_by FROM events_hot h JOIN delivery_graph g ON h.id = g.id WHERE h.superseded_by IS NOT NULL
     UNION SELECT json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into') FROM events_hot h JOIN delivery_graph g ON h.id = g.id WHERE json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into') IS NOT NULL
-  ), similarity_graph(id, depth) AS (
-    SELECT id, 0 FROM delivery_graph
-    UNION SELECT h.similar_to, g.depth + 1 FROM events_hot h JOIN similarity_graph g ON h.id = g.id
-      WHERE h.similar_to IS NOT NULL AND g.depth < ${MAX_SIMILARITY_DEPTH}
   ) SELECT DISTINCT h.id, h.kind, h.tags, h.superseded_by, h.similar_to,
     json_object('consolidated_into', json_extract(CASE WHEN json_valid(h.meta) THEN h.meta ELSE '{}' END, '$.consolidated_into')) AS meta
-    FROM events_hot h JOIN similarity_graph g ON h.id = g.id`).bind(JSON.stringify(ids)).all<any>()).results;
+    FROM events_hot h JOIN delivery_graph g ON h.id = g.id`).bind(JSON.stringify(ids)).all<any>()).results;
   const all = new Map<number, any>(graph.map(r => [r.id, r]));
   const byId = new Map<number, any>();
   for (const original of rows) {
@@ -772,35 +833,22 @@ export async function deliveryRows(env: Env, rows: any[], includeSuperseded = fa
     .bind(JSON.stringify([...byId.keys()])).all<any>()).results : [];
   const delivered = bodies.filter(accepts).map(row => ({ ...row, _final_score: byId.get(row.id)._final_score, found_via: byId.get(row.id).found_via }));
   if (!collapse) return delivered;
-  const parent = new Map<number, number>();
-  const root = (id: number): number => { const p = parent.get(id); return p === undefined || p === id ? id : root(p); };
-  for (const row of delivered) {
-    let current = row;
-    const seen = new Set<number>();
-    while (current && seen.size < MAX_SIMILARITY_DEPTH && !seen.has(current.id) && current.kind === 'observation' && !isCanon(current)) {
-      seen.add(current.id);
-      // Explicitly requested historical rows remain visible, even inside a similarity group.
-      if (includeSuperseded && current.superseded_by) break;
-      const next = all.get(current.similar_to);
-      if (!next || isCanon(next) || (includeSuperseded && next.superseded_by)) break;
-      const a = root(row.id), b = root(next.id);
-      if (a !== b) parent.set(b, a);
-      current = next;
-    }
+  // Only a direct pair collapses: an entry and the one older entry it was recorded as
+  // very similar to, when both are among the results. The older one is then shown as
+  // a reference under the newer. Nothing is grouped through chains.
+  const present = new Map<number, any>(delivered.map(row => [row.id, row]));
+  const absorbed = new Set<number>();
+  for (const row of [...delivered].sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id)) {
+    if (absorbed.has(row.id) || row.kind !== 'observation' || isCanon(row) || (includeSuperseded && row.superseded_by)) continue;
+    const older = present.get(row.similar_to);
+    if (!older || !(older.ts < row.ts || older.ts === row.ts && older.id < row.id) || absorbed.has(older.id) || older.kind !== 'observation' || isCanon(older) || (includeSuperseded && older.superseded_by)) continue;
+    absorbed.add(older.id);
+    row._final_score = Math.max(row._final_score ?? 0, older._final_score ?? 0);
+    row.similar_entries = [{ id: older.id, ts: older.ts }];
+    row.similar_count = 1;
+    row.found_via = [...new Set([older.id, ...(row.found_via ?? []), ...(older.found_via ?? [])])].filter(id => id !== row.id);
   }
-  const groups = new Map<number, any[]>();
-  for (const row of delivered) { const key = root(row.id); groups.set(key, [...(groups.get(key) ?? []), row]); }
-  return [...groups.values()].map(group => {
-    group.sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id);
-    const winner = group[0];
-    if (group.length > 1) {
-      winner._final_score = Math.max(...group.map(r => r._final_score ?? 0));
-      winner.similar_entries = group.slice(1, 4).map(({ id, ts }) => ({ id, ts }));
-      winner.similar_count = group.length - 1;
-      winner.found_via = [...new Set(group.flatMap(r => [r.id, ...(r.found_via ?? [])]))].filter(id => id !== winner.id);
-    }
-    return winner;
-  });
+  return delivered.filter(row => !absorbed.has(row.id));
 }
 
 export async function recordNeighbors(env: Env, row: any, vector: number[], excluded: number[] = [], checked = false): Promise<any[]> {
@@ -834,36 +882,14 @@ export async function recordNeighbors(env: Env, row: any, vector: number[], excl
   return neighbors;
 }
 
-export async function backfillSimilarity(env: Env) {
-  await ensureUsedColumns(env);
-  const limit = Math.min(150, Math.max(0, Math.floor((remainingInvocationBudget(env) - 20) / 5)));
-  if (!limit) throw new Error('Similarity maintenance deferred: invocation subrequest budget exhausted');
-  const rows = (await env.DB.prepare(`SELECT * FROM events_hot WHERE kind = 'observation' AND embedded = 1
-    AND julianday(ts) <= julianday('now', '-1 hour') AND similarity_checked_at IS NULL AND superseded_by IS NULL
-    AND (meta IS NULL OR json_valid(meta))
-    AND NOT COALESCE(${CANON_SQL}, 0)
-    AND NOT COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.consolidated_into'), 0)
-    AND NOT COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.embedding_failed'), 0)
-    ORDER BY COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.similarity_attempted_at'), ''), id LIMIT ?`).bind(limit).all<any>()).results;
-  for (const row of rows) {
-    if (remainingInvocationBudget(env) < 25) break;
-    try {
-      await env.DB.prepare(`UPDATE events_hot SET meta = json_set(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.similarity_attempted_at', ?) WHERE id = ? AND (meta IS NULL OR json_valid(meta))`).bind(new Date().toISOString(), row.id).run();
-      const vectors = await env.VECTORS.getByIds([`event-${row.id}`, `event-${row.id}-0`]);
-      const vector = vectors.find(v => v.values?.length)?.values;
-      if (vector) await recordNeighbors(env, row, Array.from(vector), [], true);
-      // An absent or not-yet-visible vector must remain eligible for a later pass.
-    } catch (error) {
-      if (String(error).includes('subrequest budget')) throw error;
-      // Retry unavailable indexes on the next night, without embedding.
-    }
-  }
-}
-
 async function toolWrite(env: Env, args: any) {
   const kind = args.kind as EventKind;
   if (!kind) throw new Error("write: kind required");
   if (!args.content || typeof args.content !== "string") throw new Error("write: content required");
+
+  if (kind === "entity" && !args.entity_type) throw new Error("write(kind=entity): entity_type required");
+  if (kind === "entity" && !args.entity) throw new Error("write(kind=entity): entity required");
+  if (kind === "relation" && (!args.from_entity || !args.to_entity || !args.relation_type)) throw new Error("write(kind=relation): from_entity, to_entity, relation_type required");
 
   await ensureUsedColumns(env);
   const supersedes = await supersessionTargets(env, args.supersedes, { kind });
@@ -904,41 +930,36 @@ async function toolWrite(env: Env, args: any) {
       args.weight ?? "medium",
       args.source ?? "conversation",
       args.certainty ?? "believed",
-      args.tags ? JSON.stringify(args.tags) : null,
+      storedTags(args.tags),
       embedded,
       moodAtWrite,
       Object.keys(meta).length ? JSON.stringify(meta) : null,
     );
+  // A keyed canon fact replaces the older fact for the same entity and key by
+  // superseding it in the same batch as the insert. Nothing is deleted, and no
+  // other store is touched, so the new fact is stored whenever the database is.
+  const replaced: D1PreparedStatement[] = [];
+  let superseded = 0, tagsRemoved = 0;
+  const stillArchived: number[] = [];
+  const keys = kind === "observation" && args.entity ? canonKeys(tagList(args.tags)) : new Set<string>();
+  if (keys.size) {
+    const sameKey = (row: any) => tagList(row.tags).some(tag => keys.has(asciiLower(tag)));
+    const archived = (await env.DB.prepare(`SELECT id, tags FROM events_archive WHERE entity_name = ? AND kind = 'observation' AND tags IS NOT NULL`)
+      .bind(args.entity).all<any>()).results.filter(sameKey).map(row => row.id);
+    if (archived.length) {
+      try { await restoreArchive(env, archived); } catch (error) { console.error("Canon predecessor restoration failed", isErr(error)); }
+    }
+    const released = await releaseCanonKeys(env, args.entity, keys, null);
+    replaced.push(...released.statements); superseded = released.superseded; tagsRemoved = released.tagsRemoved;
+    const hot = new Set(released.ids);
+    stillArchived.push(...archived.filter(id => !hot.has(id)));
+  }
   const [result] = await env.DB.batch([insert, ...supersedes.map(id => env.DB.prepare(
-    `UPDATE events_hot SET superseded_by = last_insert_rowid(), resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(id))]);
+    `UPDATE events_hot SET superseded_by = last_insert_rowid(), resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(id)), ...replaced]);
   const eventId = Number(result.meta.last_row_id);
   let neighbors: any[] = [];
 
-  let superseded = 0;
-  if (kind === "observation" && args.entity && Array.isArray(args.tags)) {
-    const canonKey = args.tags.find(
-      (t: unknown): t is string => typeof t === "string" && t.startsWith("canon:") && t.length > "canon:".length,
-    );
-    if (canonKey) {
-      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)`).run();
-      const identity = `canon ${JSON.stringify([args.entity, canonKey])}`;
-      const pending = (await env.DB.prepare(`SELECT id, tasks FROM event_deletions`).all<any>()).results
-        .filter(row => JSON.parse(row.tasks).some((task: any) => task.label === identity));
-      const stale = await env.DB.prepare(
-        `SELECT id FROM (SELECT id, entity_name, kind, tags FROM events_hot UNION ALL SELECT id, entity_name, kind, tags FROM events_archive)
-         WHERE entity_name = ? AND kind = 'observation' AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) AND id != ?`,
-      ).bind(args.entity, canonKey, eventId).all<{ id: number }>();
-      for (const staleId of new Set([...pending, ...stale.results].map(row => row.id))) {
-        const result = await toolDelete(env, { event_id: staleId, identity });
-        if (result.isError) return { ...result, content: [{ type: "text", text: `Canon replacement incomplete; new event ${eventId} exists. Retry the same write. ${result.content[0].text}` }] };
-        superseded++;
-      }
-    }
-  }
-
   if (kind === "entity") {
-    if (!args.entity_type) throw new Error("write(kind=entity): entity_type required");
-    if (!args.entity) throw new Error("write(kind=entity): entity required");
     await env.DB.prepare(
       `INSERT INTO entity_cards (name, entity_type, primary_context, description)
        VALUES (?, ?, ?, ?)
@@ -953,9 +974,6 @@ async function toolWrite(env: Env, args: any) {
   }
 
   if (kind === "relation") {
-    if (!args.from_entity || !args.to_entity || !args.relation_type) {
-      throw new Error("write(kind=relation): from_entity, to_entity, relation_type required");
-    }
     await env.DB.prepare(
       `INSERT OR IGNORE INTO relations (from_entity, to_entity, relation_type, context, certainty, source_event_id)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -992,8 +1010,10 @@ async function toolWrite(env: Env, args: any) {
   return jsonText(
     `Wrote event ${eventId} (kind=${kind}, weight=${args.weight ?? "medium"}, embedded=${embedded})` +
       (superseded ? ` — canon upsert: replaced ${superseded} older entry(ies) with the same key` : "") +
+      (tagsRemoved ? ` — canon upsert: removed the replaced key from ${tagsRemoved} entry(ies) that carry another canon fact` : "") +
+      (stillArchived.length ? `\nOlder canon entries with this key are still archived and were not replaced: ${stillArchived.join(', ')}. Run restoration, then write this fact again.` : "") +
       (neighbors.length ? `\nNearby observations:\n${neighbors.map(r => `[${r.id}] ${r.ts}: ${r.content.replace(/\s+/g, ' ').slice(0, 160)}`).join('\n')}\nDoes this entry supersede any of these? Use edit(event_id=${eventId}, patch={supersedes:[IDs]}) or supersedes on a future write.` : ""),
-    { event_id: eventId, kind, embedded: embedded === 1, ...(superseded ? { canon_superseded: superseded } : {}), ...(neighbors.length ? { nearby_ids: neighbors.map(r => r.id) } : {}) },
+    { event_id: eventId, kind, embedded: embedded === 1, ...(superseded ? { canon_superseded: superseded } : {}), ...(tagsRemoved ? { canon_tags_removed: tagsRemoved } : {}), ...(neighbors.length ? { nearby_ids: neighbors.map(r => r.id) } : {}) },
   );
 }
 
@@ -1079,191 +1099,162 @@ async function toolTodo(env: Env, args: any) {
   throw new Error(`todo: unknown action ${action}`);
 }
 
+// What a deleted event leaves in other stores. The database is the truth; this
+// list only names leftovers and can never block a write, an edit or a deletion.
+const CLEANUP_TABLE = `CREATE TABLE IF NOT EXISTS memory_cleanup (event_id INTEGER PRIMARY KEY, vectors TEXT NOT NULL, keys TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)`;
+
+async function clearLeftovers(env: Env, eventId: number): Promise<boolean> {
+  const row = await env.DB.prepare(`SELECT vectors, keys FROM memory_cleanup WHERE event_id = ?`).bind(eventId).first<{ vectors: string; keys: string }>();
+  if (!row) return true;
+  try {
+    const vectors = safeJsonParse<string[]>(row.vectors, []);
+    for (let i = 0; i < vectors.length; i += 1000) await env.VECTORS.deleteByIds(vectors.slice(i, i + 1000));
+    for (const key of safeJsonParse<string[]>(row.keys, [])) await env.ARCHIVE.delete(key);
+    await env.DB.prepare(`DELETE FROM memory_cleanup WHERE event_id = ?`).bind(eventId).run();
+    return true;
+  } catch (error) {
+    if (isInvocationBudgetError(error)) throw error;
+    console.error("memory cleanup after deletion failed:", eventId, isErr(error));
+    await env.DB.prepare(`UPDATE memory_cleanup SET attempts = attempts + 1 WHERE event_id = ?`).bind(eventId).run();
+    return false;
+  }
+}
+
+// Nightly: finish leftovers, least-tried first, and retire plans written by older versions.
+export async function clearPendingLeftovers(env: Env, limit = 50): Promise<{ scanned: number; cleared: number }> {
+  await env.DB.prepare(CLEANUP_TABLE).run();
+  const tables = new Set((await env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>()).results.map(r => r.name));
+  if (tables.has("event_deletions")) {
+    const plans = (await env.DB.prepare(`SELECT id, tasks FROM event_deletions WHERE id > 0 ORDER BY id LIMIT ?`).bind(limit).all<any>()).results;
+    for (const plan of plans) try {
+      const parsed = safeJsonParse<any>(plan.tasks, null);
+      const retire = env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(plan.id);
+      // A plan that cannot be read names nothing to do; it is only retired.
+      if (!Array.isArray(parsed)) { await retire.run(); continue; }
+      const tasks = parsed.filter(task => task && typeof task === 'object');
+      const vectors = tasks.flatMap(task => Array.isArray(task.vectors) ? task.vectors.filter((v: unknown) => typeof v === 'string') : []);
+      const keys = tasks.flatMap(task => typeof task.key === 'string' ? [task.key] : []);
+      const exists = await env.DB.prepare(`SELECT 1 FROM events_hot WHERE id = ? UNION ALL SELECT 1 FROM events_archive WHERE id = ?`).bind(plan.id, plan.id).first();
+      if (!exists) {
+        // The entry is already gone; what its plan still names in other stores is listed.
+        await env.DB.batch([env.DB.prepare(`INSERT INTO memory_cleanup (event_id, vectors, keys) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET vectors = excluded.vectors, keys = excluded.keys`).bind(plan.id, JSON.stringify(vectors), JSON.stringify(keys)), retire]);
+      } else if (tasks.some(task => task.replacement)) {
+        // An unfinished edit or merge: keep the stored text, refresh its vectors.
+        const known = safeJsonParse<any>((await env.DB.prepare(`SELECT meta FROM events_hot WHERE id = ?`).bind(plan.id).first<{ meta: string | null }>())?.meta, {})?.vector_cleanup_ids;
+        const stale = [...new Set([...(Array.isArray(known) ? known.filter((v: unknown) => typeof v === 'string') : []), ...vectors])];
+        await env.DB.batch([env.DB.prepare(`UPDATE events_hot SET meta = json_set(CASE WHEN json_valid(meta) AND json_type(meta) = 'object' THEN meta ELSE '{}' END, '$.embedding_failed', json('true'), '$.vector_cleanup_ids', json(?)) WHERE id = ? AND kind NOT IN ('journal', 'goal')`).bind(JSON.stringify(stale), plan.id), retire]);
+      } else if (tasks.some(task => typeof task.label === 'string' && task.label.startsWith('canon '))) {
+        // An unfinished canon replacement: the older entry was meant to be replaced by the newer
+        // holder of the same key. It is superseded instead of deleted; nothing else is touched.
+        const label = tasks.find(task => typeof task.label === 'string' && task.label.startsWith('canon ')).label as string;
+        const named = safeJsonParse<unknown>(label.slice(6), null);
+        const [entity, key] = Array.isArray(named) && typeof named[0] === 'string' && typeof named[1] === 'string' && canonKeys([named[1]]).size ? named : [null, null];
+        const released = entity && key ? await releaseCanonKeys(env, entity, new Set([asciiLower(key)]), null, plan.id) : null;
+        await env.DB.batch([...(released?.statements ?? []), retire]);
+      } else if (tasks.some(task => typeof task.sql === 'string' && task.sql.startsWith('DELETE FROM events_'))) {
+        // An unfinished deletion: the request stands. The ordinary deletion retires the plan in the
+        // same batch that removes the entry, so a failure here leaves the plan for the next night.
+        try { await toolDelete(env, { event_id: plan.id }); }
+        catch (error) { if (isInvocationBudgetError(error)) throw error; console.error("Old deletion plan deferred:", plan.id, isErr(error)); }
+      } else await retire.run();
+    } catch (error) {
+      // One plan the database refuses stays for a later night; the others and the leftover list go on.
+      if (isInvocationBudgetError(error)) throw error;
+      console.error("Old plan deferred:", plan.id, isErr(error));
+    }
+  }
+  const pending = (await env.DB.prepare(`SELECT event_id FROM memory_cleanup ORDER BY attempts, event_id LIMIT ?`).bind(limit).all<{ event_id: number }>()).results;
+  let cleared = 0;
+  for (const row of pending) if (await clearLeftovers(env, row.event_id)) cleared++;
+  return { scanned: pending.length, cleared };
+}
+
+// Deletion is the only change that spans stores: the database part is one batch,
+// the leftovers in the index and the bucket are cleared afterwards and retried nightly.
 async function toolDelete(env: Env, args: any) {
   await ensureUsedColumns(env);
   const id = Number(args.event_id);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error("delete: positive integer event_id required");
-  type Task = { label: string; sql?: string; binds?: any[]; vectors?: string[]; key?: string; embed?: boolean; preserveSimilar?: boolean; replacement?: boolean; replacement_version?: number };
-  let replacing = false;
-  const completed: string[] = [];
-  const failed: string[] = [];
-  let derived: number[] = [];
-  try {
-    // Durable tasks retain exact cleanup identities and unfinished replacement values until completion.
-    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)`).run();
-    let pending = await env.DB.prepare(`SELECT tasks FROM event_deletions WHERE id = ?`).bind(id).first<{ tasks: string }>();
-    let inherited: Task[] = [];
-    if (pending && !args.replacement && JSON.parse(pending.tasks).some((task: Task) => task.replacement)) {
-      inherited = JSON.parse(pending.tasks).filter((task: Task) => task.vectors || task.key);
-      pending = null;
-    }
-    let tasks: Task[];
-    if (pending) {
-      tasks = JSON.parse(pending.tasks);
-      if (args.expectedKind && !tasks.some(task => task.label === `kind:${args.expectedKind}`)) return { ...jsonText(`Pending event ${id} is not verified as a ${args.expectedKind}; use delete to resume its cleanup.`), isError: true };
-      if (args.replacement && !tasks.some(task => task.replacement)) return { ...jsonText(`Deletion is pending for event ${id}; retry delete first.`), isError: true };
-      const replacement = tasks.find(task => task.replacement);
-      if (args.replacement?.fields?.[0] === "content = ?" && replacement?.binds?.[0] !== args.replacement.values[0]) return { ...jsonText(`A different replacement is pending for event ${id}; retry edit with its original content.`), isError: true };
-    } else if (args.replacement) {
-      const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
-      if (!row) return { ...jsonText(`Event ${id} not found in hot storage; archived edits are unsupported.`), isError: true };
-      const { fields, values, reembed } = args.replacement;
-      tasks = [{ label: `replacement ${id}`, replacement: true, replacement_version: 1, sql: `UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`, binds: [...values, id] }];
-      if (args.replacement.clearSimilar) tasks.push({ label: `clear similarity ${id}`, sql: 'UPDATE events_hot SET similar_to = NULL, similarity_checked_at = NULL WHERE similar_to = ?', binds: [id] });
-      for (const target of args.replacement.supersedes ?? []) tasks.push({ label: `supersession ${target}`, sql: `UPDATE events_hot SET superseded_by = ?, resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`, binds: [id, target] });
-      if (row.kind === "entity" && row.entity_name) {
-        tasks.push({ label: `entity card ${id}`, sql: `UPDATE entity_cards SET description = (SELECT content FROM events_hot WHERE id = ?), updated_at = datetime('now') WHERE name = ? AND description = ?`, binds: [id, row.entity_name, row.content] });
-      }
-      if ((reembed || args.replacement.removeVectors) && (row.embedded || safeJsonParse<any>(row.meta, {})?.restore_incomplete)) {
-        tasks.push({ label: `vectors ${id}`, vectors: await cleanupVectorIds(env, id, row) });
-      }
-      if (reembed && !['journal', 'goal'].includes(row.kind)) tasks.push({ label: `embedding ${id}`, embed: true, preserveSimilar: args.replacement.preserveSimilar });
-      if (args.replacement.removeVectors) tasks.push({ label: "consolidation" });
-      await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?)`).bind(id, JSON.stringify(tasks)).run();
-    } else {
-      tasks = [...inherited, ...(args.identity ? [{ label: args.identity }] : [])];
-      const tables = new Set((await env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>()).results.map(r => r.name));
-      const hot = (await env.DB.prepare(`SELECT id, meta FROM events_hot WHERE id = ? OR meta IS NOT NULL`).bind(id).all<any>()).results;
-      const archive = (await env.DB.prepare(`SELECT id, meta FROM events_archive WHERE id = ? OR meta IS NOT NULL`).bind(id).all<any>()).results;
-      const rows = [...hot, ...archive];
-      if (args.expectedKind) {
-        const target = await env.DB.prepare(`SELECT kind FROM events_hot WHERE id = ? UNION ALL SELECT kind FROM events_archive WHERE id = ?`).bind(id, id).first<any>();
-        if (!target || target.kind !== args.expectedKind) return { ...jsonText(`Event ${id} not found or not a ${args.expectedKind}.`), isError: true };
-      }
-      const ids = new Set<number>([id]);
-      // Derived and merged events are named, not deleted, because they also carry other memories only the resident can weigh.
-      derived = [...new Set(rows.filter(row => {
-        const meta = safeJsonParse<any>(row.meta, {}) ?? {};
-        const sources = Array.isArray(meta.source_event_ids) ? meta.source_event_ids : [];
-        return row.id !== id && (sources.some((n: any) => Number(n) === id) || Number(meta.consolidated_into) === id);
-      }).map(row => Number(row.id)))].sort((a, b) => a - b);
-      let found = rows.some(r => ids.has(r.id));
-      const sqlTask = (label: string, sql: string, binds: any[]) => tasks.push({ label, sql, binds });
-      for (const eventId of ids) {
-        const eventRows = [
-          await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(eventId).first<any>(),
-          await env.DB.prepare(`SELECT * FROM events_archive WHERE id = ?`).bind(eventId).first<any>(),
-        ].filter(Boolean);
-        if (eventRows[0]) tasks.push({ label: `kind:${eventRows[0].kind}` });
-        const retained = tables.has("restored_archive_objects")
-          ? (await env.DB.prepare(`SELECT r2_path FROM restored_archive_objects WHERE event_id = ?`).bind(eventId).all<any>()).results : [];
-        const keys = new Set([`archive/${eventId}.json`, ...eventRows.map(r => r.r2_path).filter(Boolean), ...retained.map(r => r.r2_path)]);
-        const vectors = new Set<string>();
-        for (const row of eventRows) {
-          for (const v of await cleanupVectorIds(env, eventId, row)) vectors.add(v);
-        }
-        for (const key of keys) {
-          const obj = await env.ARCHIVE.get(key);
-          if (obj) {
-            found = true;
-            try {
-              const full = await obj.json<any>();
-              for (const v of eventVectorIds(eventId, full.content, full.entity_name)) vectors.add(v);
-            } catch {
-              for (const v of eventVectorIds(eventId)) vectors.add(v);
-            }
-          }
-          tasks.push({ label: `R2 ${key}`, key });
-        }
-        if (!vectors.size) for (const v of eventVectorIds(eventId)) vectors.add(v);
-        if (!found) for (let start = 0; start < vectors.size; start += 20) {
-          if ((await env.VECTORS.getByIds([...vectors].slice(start, start + 20))).length) found = true;
-        }
-        tasks.push({ label: `vectors ${eventId}`, vectors: [...vectors] });
-        const video = `videos/${eventId}.mp4`;
-        if (await env.ARCHIVE.head(video)) found = true;
-        tasks.push({ label: `R2 ${video}`, key: video });
-        const linked: [string, string, any[]][] = [
-          ["restored_archive_objects", "event_id = ?", [eventId]],
-          ["images_data", "event_id = ?", [eventId]],
-          ["event_edges", "from_event = ? OR to_event = ?", [eventId, eventId]],
-          ["relations", "source_event_id = ?", [eventId]],
-          ["resolution_proposals", "event_id = ?", [eventId]],
-          ["consolidation_proposals", "keep_id = ? OR EXISTS (SELECT 1 FROM json_each(duplicate_ids) WHERE value = ?)", [eventId, eventId]],
-        ];
-        for (const [table, where, binds] of linked) {
-          if (!tables.has(table)) continue;
-          if (await env.DB.prepare(`SELECT 1 FROM ${table} WHERE ${where} LIMIT 1`).bind(...binds).first()) found = true;
-          sqlTask(`${table} ${eventId}`, `DELETE FROM ${table} WHERE ${where}`, binds);
-        }
-        if (eventRows.some(row => row.kind === "surface") && tables.has("mood_state")) {
-          sqlTask(`mood_state surfaces ${eventId}`, `UPDATE mood_state SET active_surfaces = (SELECT COALESCE(json_group_array(json(value)), '[]') FROM json_each(CASE WHEN json_valid(active_surfaces) THEN active_surfaces ELSE '[]' END) WHERE json_extract(value, '$.pattern') NOT IN (SELECT content FROM events_hot WHERE id = ? AND content IS NOT NULL UNION ALL SELECT content FROM events_archive WHERE id = ? AND content IS NOT NULL))`, [eventId, eventId]);
-        }
-        sqlTask(`events_hot ${eventId}`, `DELETE FROM events_hot WHERE id = ?`, [eventId]);
-        sqlTask(`events_archive ${eventId}`, `DELETE FROM events_archive WHERE id = ?`, [eventId]);
-      }
-      if (!found && !inherited.length) return jsonText(`Event ${id} not found.`);
-      await env.DB.prepare(`INSERT INTO event_deletions (id, tasks) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET tasks = excluded.tasks`).bind(id, JSON.stringify(tasks)).run();
-    }
-    await cancelArchiveAttempts(env, id);
-    replacing = tasks.some(task => task.replacement);
-    const archived = await env.DB.prepare(`SELECT r2_path FROM events_archive WHERE id = ?`).bind(id).first<any>();
-    if (replacing && archived) {
-      const hot = await env.DB.prepare(`SELECT id FROM events_hot WHERE id = ?`).bind(id).first();
-      if (!hot) {
-        await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(id).run();
-        throw new Error('Replacement requires a hot event; restore it and retry edit');
-      }
-      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS restored_archive_objects (event_id INTEGER NOT NULL, r2_path TEXT NOT NULL, PRIMARY KEY (event_id, r2_path))`).run();
-      await env.DB.batch([
-        env.DB.prepare(`INSERT OR IGNORE INTO restored_archive_objects SELECT id, r2_path FROM events_archive WHERE id = ? AND r2_path IS NOT NULL`).bind(id),
-        env.DB.prepare(`DELETE FROM events_archive WHERE id = ?`).bind(id),
-      ]);
-    }
-    if (!replacing && archived?.r2_path && !tasks.some(task => task.key === archived.r2_path)) {
-      tasks.push({ label: `R2 ${archived.r2_path}`, key: archived.r2_path });
-      await env.DB.prepare(`UPDATE event_deletions SET tasks = ? WHERE id = ?`).bind(JSON.stringify(tasks), id).run();
-    }
-    // Linked-row cleanup is atomic so a failed cache cleanup retains its source for the retry.
-    const sqlTasks = tasks.filter(task => task.sql);
+  const hot = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
+  const archived = await env.DB.prepare(`SELECT * FROM events_archive WHERE id = ?`).bind(id).first<any>();
+  const rows = [hot, archived].filter(Boolean);
+  if (args.expectedKind && rows[0]?.kind !== args.expectedKind) return { ...jsonText(`Event ${id} not found or not a ${args.expectedKind}.`), isError: true };
+  const tables = new Set((await env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>()).results.map(r => r.name));
+  // Derived and merged events are named, not deleted, because they also carry other memories only the resident can weigh.
+  const related = (await env.DB.prepare(`SELECT id, meta FROM events_hot WHERE id != ? AND (meta LIKE '%source_event_ids%' OR meta LIKE '%consolidated_into%')
+    UNION ALL SELECT id, meta FROM events_archive WHERE id != ? AND (meta LIKE '%source_event_ids%' OR meta LIKE '%consolidated_into%')`).bind(id, id).all<any>()).results;
+  const derived = [...new Set(related.filter(row => {
+    const meta = safeJsonParse<any>(row.meta, {}) ?? {};
+    const sources = Array.isArray(meta.source_event_ids) ? meta.source_event_ids : [];
+    return sources.some((n: any) => Number(n) === id) || Number(meta.consolidated_into) === id;
+  }).map(row => Number(row.id)))].sort((a, b) => a - b);
+
+  // Exact chunk IDs come from the stored text; reading them is best-effort and never blocks the deletion.
+  const vectors = new Set<string>(eventVectorIds(id));
+  for (const row of rows) {
+    for (const v of safeJsonParse<any>(row.meta, {})?.vector_cleanup_ids ?? []) if (typeof v === 'string') vectors.add(v);
     try {
-      await env.DB.batch(sqlTasks.map(task => env.DB.prepare(task.sql!).bind(...(task.binds ?? []))));
-      completed.push(...sqlTasks.map(task => task.label));
-    } catch (err) {
-      if (isInvocationBudgetError(err)) throw err;
-      console.error("memory deletion transaction failed:", err);
-      failed.push(...sqlTasks.map(task => `${task.label}: D1 cleanup unavailable`));
-    }
-    for (const task of tasks.filter(task => !task.sql)) {
-      try {
-        if (task.vectors) {
-          for (let i = 0; i < task.vectors.length; i += 1000) await env.VECTORS.deleteByIds(task.vectors.slice(i, i + 1000));
-        } else if (task.key) await env.ARCHIVE.delete(task.key);
-        else if (task.embed) {
-          if (failed.length) continue;
-          const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
-          if (!row) throw new Error("Replacement target disappeared");
-          const vector = await upsertEventVectors(env, id, row.content, row.entity_name, row.kind, row.weight);
-          await env.DB.prepare(`UPDATE events_hot SET embedded = 1 WHERE id = ?`).bind(id).run();
-          if (!task.preserveSimilar) {
-            try { await recordNeighbors(env, row, vector); } catch { /* Optional metadata. */ }
-          }
-        }
-        completed.push(task.label);
-      } catch (err) {
-        if (isInvocationBudgetError(err)) throw err;
-        console.error("memory deletion task failed:", task.label, err);
-        failed.push(`${task.label}: cleanup unavailable`);
+      for (const v of await cleanupVectorIds(env, id, row)) vectors.add(v);
+      if (row.r2_path && typeof row.content !== 'string') {
+        const full = await (await env.ARCHIVE.get(row.r2_path))?.json<any>();
+        if (typeof full?.content === 'string') for (const v of eventVectorIds(id, full.content, full.entity_name ?? row.entity_name)) vectors.add(v);
       }
-    }
-    const archiveAttempts = (await env.DB.prepare(`SELECT tasks FROM event_deletions WHERE id < 0`).all<any>()).results;
-    if (archiveAttempts.some(row => JSON.parse(row.tasks).some((task: any) => task.label === "archive attempt" && task.eventId === id && !task.finished))) {
-      failed.push("An archive writer has not acknowledged cancellation; retry after it finishes");
-    }
-    if (!failed.length) await env.DB.prepare(`DELETE FROM event_deletions WHERE id = ?`).bind(id).run();
-  } catch (err) {
-    if (isInvocationBudgetError(err)) throw err;
-    console.error("memory deletion preparation or finalization failed:", err);
-    failed.push("cleanup preparation or finalization unavailable");
+    } catch (error) { if (isInvocationBudgetError(error)) throw error; }
   }
-  const details = { completed, failed };
-  if (failed.length) return { ...jsonText(`Deletion incomplete for event ${id}. Completed (deleted or already absent): ${completed.join(", ") || "none"}. Failed: ${failed.join("; ")}. Retry ${replacing ? 'edit with the original patch' : 'delete with the same event_id'}.`, details), isError: true };
-  if (replacing) {
-    if (!args.replacement) return toolDelete(env, args);
-    return jsonText(`Edited event ${id}`, details);
+  // A repeated delete must not shrink the list an earlier attempt left behind.
+  const earlier = tables.has("memory_cleanup") ? await env.DB.prepare(`SELECT vectors, keys FROM memory_cleanup WHERE event_id = ?`).bind(id).first<{ vectors: string; keys: string }>() : null;
+  for (const v of safeJsonParse<string[]>(earlier?.vectors, [])) vectors.add(v);
+  // A plan an older version left for this id may name vectors and files nothing else knows about.
+  const oldPlan = tables.has("event_deletions") ? safeJsonParse<any>((await env.DB.prepare(`SELECT tasks FROM event_deletions WHERE id = ?`).bind(id).first<{ tasks: string }>())?.tasks, null) : null;
+  const planned = (Array.isArray(oldPlan) ? oldPlan : []).filter(task => task && typeof task === 'object');
+  for (const task of planned) for (const v of Array.isArray(task.vectors) ? task.vectors : []) if (typeof v === 'string') vectors.add(v);
+  const retained = tables.has("restored_archive_objects")
+    ? (await env.DB.prepare(`SELECT r2_path FROM restored_archive_objects WHERE event_id = ?`).bind(id).all<any>()).results : [];
+  const keys = [...new Set([`archive/${id}.json`, `videos/${id}.mp4`, ...rows.map(r => r.r2_path).filter(Boolean), ...retained.map(r => r.r2_path), ...safeJsonParse<string[]>(earlier?.keys, []), ...planned.flatMap(task => typeof task.key === 'string' ? [task.key] : [])])];
+
+  if (!rows.length) {
+    // Ids are never reused, so leftovers of an id that was once assigned may be cleared.
+    // An id that has not been assigned yet must not be listed: its future entry would lose its vectors.
+    let highest = 0;
+    try {
+      highest = (await env.DB.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'events_hot'`).first<{ seq: number }>())?.seq ?? 0;
+    } catch (error) { if (isInvocationBudgetError(error)) throw error; }
+    if (id > highest) return jsonText(`Event ${id} not found.`, { derived, leftovers_pending: false });
   }
+
+  const linked: [string, string, any[]][] = [
+    ["restored_archive_objects", "event_id = ?", [id]],
+    ["images_data", "event_id = ?", [id]],
+    ["event_edges", "from_event = ? OR to_event = ?", [id, id]],
+    ["relations", "source_event_id = ?", [id]],
+    ["resolution_proposals", "event_id = ?", [id]],
+    ["consolidation_proposals", "keep_id = ? OR EXISTS (SELECT 1 FROM json_each(duplicate_ids) WHERE value = ?)", [id, id]],
+    ["event_deletions", "id = ?", [id]],
+  ];
+  const statements = (inherit: boolean) => [
+    env.DB.prepare(CLEANUP_TABLE),
+    env.DB.prepare(`INSERT INTO memory_cleanup (event_id, vectors, keys) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET vectors = excluded.vectors, keys = excluded.keys`).bind(id, JSON.stringify([...vectors]), JSON.stringify(keys)),
+    ...linked.filter(([table]) => tables.has(table)).map(([table, where, binds]) => env.DB.prepare(`DELETE FROM ${table} WHERE ${where}`).bind(...binds)),
+    ...(rows.some(row => row.kind === "surface") && tables.has("mood_state") ? [env.DB.prepare(`UPDATE mood_state SET active_surfaces = (SELECT COALESCE(json_group_array(json(value)), '[]') FROM json_each(CASE WHEN json_valid(active_surfaces) THEN active_surfaces ELSE '[]' END) WHERE json_extract(value, '$.pattern') NOT IN (SELECT content FROM events_hot WHERE id = ? AND content IS NOT NULL UNION ALL SELECT content FROM events_archive WHERE id = ? AND content IS NOT NULL))`).bind(id, id)] : []),
+    // Entries this one had replaced now point to its own successor, so an old text never becomes current again.
+    ...(inherit && hot?.superseded_by ? [env.DB.prepare(`UPDATE events_hot SET superseded_by = ? WHERE superseded_by = ? AND id != ?`).bind(hot.superseded_by, id, hot.superseded_by)] : []),
+    // A duplicate that was merged into this entry stands on its own again.
+    env.DB.prepare(`UPDATE events_hot SET meta = json_remove(meta, '$.consolidated_into', '$.consolidation_reason'), resolved_at = NULL, resolution_note = NULL
+      WHERE json_valid(meta) AND json_extract(meta, '$.consolidated_into') = ?`).bind(id),
+    env.DB.prepare(`DELETE FROM events_hot WHERE id = ?`).bind(id),
+    env.DB.prepare(`DELETE FROM events_archive WHERE id = ?`).bind(id),
+  ];
+  try { await env.DB.batch(statements(true)); }
+  catch (error) {
+    // Only a chain the guard rejects is deleted without the hand-over; any other failure deletes nothing.
+    if (isInvocationBudgetError(error) || !hot?.superseded_by || !String(error).includes("supersedes:")) throw error;
+    // An invalid chain in older data must not prevent a deletion; the delete trigger then clears the links.
+    await env.DB.batch(statements(false));
+  }
+  const clean = await clearLeftovers(env, id);
+  if (!rows.length) return jsonText(`Event ${id} not found.${clean ? "" : " Leftovers under this id are cleared by the nightly run."}`, { derived, leftovers_pending: !clean });
   const note = derived.length ? ` Events derived from it or merged with it still exist: ${derived.join(", ")}. Delete them separately if they quote it.` : "";
-  return jsonText(`Deleted event ${id}.${note}`, { ...details, derived });
+  return jsonText(`Deleted event ${id}.${note}${clean ? "" : " Its index and archive leftovers are cleared by the nightly run."}`, { derived, leftovers_pending: !clean });
 }
 
 export async function consolidateEvent(env: Env, id: number, keepId: number, reason: string) {
@@ -1274,23 +1265,15 @@ export async function consolidateEvent(env: Env, id: number, keepId: number, rea
     UNION SELECT h.id FROM events_hot h JOIN chain c ON h.superseded_by = c.id
   ) SELECT id FROM chain`).bind(id).all<any>()).results;
   if (predecessors.some(r => r.id === keepId)) throw new Error('Cannot consolidate into a predecessor');
-  const row = await env.DB.prepare(`SELECT kind, meta FROM events_hot WHERE id = ?`).bind(id).first<any>();
+  const row = await env.DB.prepare(`SELECT kind, meta, tags FROM events_hot WHERE id = ?`).bind(id).first<any>();
   if (!row || row.kind !== "observation") throw new Error(`Consolidation target ${id} not found in hot storage`);
+  // A canon fact is never merged into another entry; it is replaced only through its key.
+  if (isCanon(row)) throw new Error(`Event ${id} is canon and is not merged`);
   const meta = { ...safeJsonParse<any>(row.meta, {}), consolidated_into: keepId, consolidation_reason: reason };
-  const result = await toolDelete(env, { event_id: id, replacement: {
-    fields: ["meta = ?", "resolved_at = datetime('now')", "resolution_note = ?"],
-    values: [JSON.stringify(meta), `merged into event ${keepId}: ${reason}`], removeVectors: true,
-  } });
-  if (result.isError) throw new Error(result.content[0].text);
-}
-
-export async function retryConsolidations(env: Env) {
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)`).run();
-  const pending = (await env.DB.prepare(`SELECT id, tasks FROM event_deletions`).all<any>()).results;
-  for (const row of pending.filter(row => JSON.parse(row.tasks).some((task: any) => task.label === "consolidation"))) {
-    const result = await toolDelete(env, { event_id: row.id, replacement: {} });
-    if (result.isError) throw new Error(result.content[0].text);
-  }
+  // A merged duplicate keeps its text and vectors; delivery follows the pointer to the kept entry.
+  // The SQL guard also covers a canon key added between the read above and this write.
+  await env.DB.prepare(`UPDATE events_hot SET meta = ?, resolved_at = datetime('now'), resolution_note = ? WHERE id = ? AND NOT COALESCE(${CANON_SQL}, 0)`)
+    .bind(JSON.stringify(meta), `merged into event ${keepId}: ${reason}`, id).run();
 }
 
 async function eventExists(env: Env, id: number): Promise<boolean> {
@@ -1322,55 +1305,113 @@ async function toolEdit(env: Env, args: any) {
   }
   if (patch.tags !== undefined) {
     fields.push("tags = ?");
-    values.push(JSON.stringify(patch.tags));
+    values.push(storedTags(patch.tags));
   }
   if (patch.supersedes !== undefined && !await env.DB.prepare(`SELECT id FROM events_hot WHERE id = ?`).bind(args.event_id).first()) await restoreArchive(env, [Number(args.event_id)]);
-  const metaRow = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`)
+  const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`)
     .bind(args.event_id)
     .first<any>();
-  if (!metaRow) return { ...jsonText(`Event ${args.event_id} not found in hot storage; archived edits are unsupported.`), isError: true };
-  if (metaRow.kind === "goal") {
-    const m = safeJsonParse<Record<string, unknown>>(metaRow.meta, {});
+  if (!row) return { ...jsonText(`Event ${args.event_id} not found in hot storage; archived edits are unsupported.`), isError: true };
+  const parsedMeta = safeJsonParse<any>(row.meta, {});
+  const meta: Record<string, any> = parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta) ? parsedMeta : {};
+  let metaChanged = false;
+  if (row.kind === "goal") {
     const nowIso = new Date().toISOString();
-    if (patch.status !== undefined) m.status = patch.status;
-    if (patch.content !== undefined) m.since = nowIso;
-    m.checked = nowIso;
-    fields.push("meta = ?");
-    values.push(JSON.stringify(m));
+    if (patch.status !== undefined) meta.status = patch.status;
+    if (patch.content !== undefined) meta.since = nowIso;
+    meta.checked = nowIso;
+    metaChanged = true;
   }
-  const contentChanged = patch.content !== undefined && patch.content !== metaRow.content;
-  if (contentChanged && safeJsonParse<any>(metaRow.meta, {}).restore_incomplete) {
-    fields.push("meta = json_set(COALESCE(meta, '{}'), '$.restore_edited', 1)");
+  const contentChanged = patch.content !== undefined && patch.content !== row.content;
+  if (contentChanged && meta.restore_incomplete) { meta.restore_edited = 1; metaChanged = true; }
+  const targets = await supersessionTargets(env, patch.supersedes, row);
+  if (!fields.length && !metaChanged && !targets.length) return jsonText("Nothing to edit.");
+  const becomesCanon = patch.tags !== undefined && isCanon({ tags: patch.tags });
+  if (becomesCanon && row.superseded_by) throw new Error("edit: a superseded observation cannot become canon");
+  // A merged duplicate that becomes canon stands on its own again, or delivery would hide it behind its merge target.
+  if (becomesCanon && meta.consolidated_into !== undefined) {
+    delete meta.consolidated_into; delete meta.consolidation_reason; metaChanged = true;
+    fields.push("resolved_at = CASE WHEN resolution_note LIKE 'merged into event %' THEN NULL ELSE resolved_at END",
+      "resolution_note = CASE WHEN resolution_note LIKE 'merged into event %' THEN NULL ELSE resolution_note END");
   }
-  const targets = await supersessionTargets(env, patch.supersedes, metaRow);
-  if (!fields.length && !targets.length) return jsonText("Nothing to edit.");
-  if (patch.tags !== undefined && isCanon({ tags: JSON.stringify(patch.tags) }) && metaRow.superseded_by) throw new Error("edit: a superseded observation cannot become canon");
   fields.push("resting_since = CASE WHEN superseded_by IS NULL THEN NULL ELSE resting_since END", "last_engaged_at = CASE WHEN superseded_by IS NULL THEN datetime('now') ELSE last_engaged_at END");
-  if (contentChanged) fields.push("similar_to = NULL", "similarity_checked_at = NULL");
-  if (contentChanged && args.re_embed === false) fields.push("embedded = 0");
-  const clearSimilar = contentChanged || patch.tags !== undefined && isCanon({ tags: JSON.stringify(patch.tags) });
-  if (!contentChanged && clearSimilar) fields.push('similar_to = NULL', 'similarity_checked_at = NULL');
-
-  if (patch.content !== undefined) {
-    const result = await toolDelete(env, { event_id: args.event_id, replacement: { fields, values, reembed: args.re_embed !== false, preserveSimilar: !contentChanged, supersedes: targets, clearSimilar } });
-    if (contentChanged && !result.isError && args.re_embed === false && metaRow.kind === 'observation') {
-      try {
-        const current = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(args.event_id).first<any>();
-        if (!isCanon(current)) {
-          const text = `${current.entity_name ? `[${current.entity_name}] ` : ''}${current.content}`;
-          await recordNeighbors(env, current, await getEmbedding(env, chunkForEmbedding(text)[0]));
-        }
-      } catch { /* Optional metadata stays empty if fresh similarity cannot be determined. */ }
+  // An edit that gives this entry a canon key makes it the holder, as a write would.
+  const taken = row.kind === 'observation' && row.entity_name && patch.tags !== undefined
+    ? new Set([...canonKeys(tagList(patch.tags))].filter(key => !canonKeys(tagList(row.tags)).has(key))) : new Set<string>();
+  const released = taken.size ? await releaseCanonKeys(env, row.entity_name, taken, Number(args.event_id)) : null;
+  const clearSimilar = contentChanged || becomesCanon;
+  if (clearSimilar) fields.push("similar_to = NULL", "similarity_checked_at = NULL");
+  // A text change is one database write that also marks the entry for fresh
+  // vectors. Embedding happens afterwards; if it fails, the mark stays and the
+  // nightly run tries again. The stored text never waits for another store.
+  const embeddable = !["journal", "goal"].includes(row.kind);
+  const refresh = patch.content !== undefined && (contentChanged || args.re_embed !== false);
+  if (refresh) {
+    if (contentChanged) {
+      let old = eventVectorIds(row.id, row.content, row.entity_name);
+      try { old = await cleanupVectorIds(env, row.id, row); } catch { /* The reconstructed chunk IDs still cover an ordinary entry. */ }
+      meta.vector_cleanup_ids = [...new Set([...(Array.isArray(meta.vector_cleanup_ids) ? meta.vector_cleanup_ids : []), ...old])];
     }
-    return result;
+    if (embeddable && args.re_embed !== false) meta.embedding_failed = true;
+    else if (contentChanged) { delete meta.embedding_failed; delete meta.embedding_error; fields.push("embedded = 0"); }
+    metaChanged = true;
   }
+  if (metaChanged) { fields.push("meta = ?"); values.push(Object.keys(meta).length ? JSON.stringify(meta) : null); }
   values.push(args.event_id);
+  // An older archive copy of this entry would keep showing the text from before the edit.
+  const duplicate = contentChanged && await env.DB.prepare(`SELECT id FROM events_archive WHERE id = ?`).bind(args.event_id).first();
   const [result] = await env.DB.batch([env.DB.prepare(`UPDATE events_hot SET ${fields.join(", ")} WHERE id = ?`).bind(...values),
+    ...(duplicate ? [env.DB.prepare(`CREATE TABLE IF NOT EXISTS restored_archive_objects (event_id INTEGER NOT NULL, r2_path TEXT NOT NULL, PRIMARY KEY (event_id, r2_path))`),
+      env.DB.prepare(`INSERT OR IGNORE INTO restored_archive_objects SELECT id, r2_path FROM events_archive WHERE id = ? AND r2_path IS NOT NULL`).bind(args.event_id),
+      env.DB.prepare(`DELETE FROM events_archive WHERE id = ?`).bind(args.event_id)] : []),
     ...(clearSimilar ? [env.DB.prepare('UPDATE events_hot SET similar_to = NULL, similarity_checked_at = NULL WHERE similar_to = ?').bind(args.event_id)] : []),
-    ...targets.map(id => env.DB.prepare(`UPDATE events_hot SET superseded_by = ?, resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(args.event_id, id))]);
+    ...(contentChanged && row.kind === "entity" && row.entity_name ? [env.DB.prepare(`UPDATE entity_cards SET description = ?, updated_at = datetime('now') WHERE name = ? AND description = ?`).bind(patch.content, row.entity_name, row.content)] : []),
+    ...targets.map(id => env.DB.prepare(`UPDATE events_hot SET superseded_by = ?, resting_since = COALESCE(resting_since, datetime('now')) WHERE id = ?`).bind(args.event_id, id)),
+    ...(released?.statements ?? [])]);
   if (!result.meta.changes) return { ...jsonText(`Event ${args.event_id} not found.`), isError: true };
+  if (!refresh) return jsonText(`Edited event ${args.event_id}`);
+  try {
+    const vector = await refreshVectors(env, Number(args.event_id));
+    if (vector && contentChanged && row.kind === 'observation') {
+      try { await recordNeighbors(env, await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(args.event_id).first<any>(), vector); } catch { /* Optional metadata. */ }
+    }
+    return jsonText(`Edited event ${args.event_id}`);
+  } catch (error) {
+    if (isInvocationBudgetError(error)) throw error;
+    console.error("Vector refresh after edit failed", isErr(error));
+    return jsonText(`Edited event ${args.event_id}. The new text is stored; its search vectors are refreshed by the nightly run.`, { vectors_pending: true });
+  }
+}
 
-  return jsonText(`Edited event ${args.event_id}`);
+// Brings an entry's vectors in line with its stored text: embeds when marked,
+// then removes vectors left over from an older text. Marks are cleared only
+// after both succeeded and only if the text did not change meanwhile.
+async function refreshVectors(env: Env, id: number): Promise<number[] | null> {
+  const row = await env.DB.prepare(`SELECT * FROM events_hot WHERE id = ?`).bind(id).first<any>();
+  if (!row) return null;
+  const parsed = safeJsonParse<any>(row.meta, {});
+  const meta: Record<string, any> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  const embed = meta.embedding_failed === true && !["journal", "goal"].includes(row.kind);
+  let vector: number[] | null = null;
+  const current = new Set<string>();
+  if (embed) {
+    vector = await upsertEventVectors(env, id, row.content, row.entity_name, row.kind, row.weight ?? "medium");
+    const chunks = chunkForEmbedding((row.entity_name ? `[${row.entity_name}] ` : "") + row.content).length;
+    if (chunks === 1) current.add(`event-${id}`); else for (let i = 0; i < chunks; i++) current.add(`event-${id}-${i}`);
+  }
+  const stale = (Array.isArray(meta.vector_cleanup_ids) ? meta.vector_cleanup_ids : []).filter((v: unknown) => typeof v === 'string' && !current.has(v));
+  for (let i = 0; i < stale.length; i += 1000) await env.VECTORS.deleteByIds(stale.slice(i, i + 1000));
+  for (const key of ["embedding_failed", "embedding_error", "embedding_attempts", "vector_cleanup_ids"]) delete meta[key];
+  const done = await env.DB.prepare(`UPDATE events_hot SET embedded = CASE WHEN ? THEN 1 ELSE embedded END, meta = ? WHERE id = ? AND content = ? AND meta IS ?`)
+    .bind(embed ? 1 : 0, Object.keys(meta).length ? JSON.stringify(meta) : null, id, row.content, row.meta).run();
+  if (!done.meta.changes) {
+    // The entry changed while its vectors were being refreshed, so the index may hold
+    // vectors of the older text or none. Mark it again; the next refresh embeds what is stored.
+    await env.DB.prepare(`UPDATE events_hot SET meta = json_set(CASE WHEN json_valid(meta) AND json_type(meta) = 'object' THEN meta ELSE '{}' END, '$.embedding_failed', json('true'), '$.vector_cleanup_ids', json(?)) WHERE id = ? AND kind NOT IN ('journal', 'goal')`)
+      .bind(JSON.stringify([...current]), id).run();
+    return null;
+  }
+  return vector;
 }
 
 // Rejected edges stay on record to prevent the same proposal returning every night.
@@ -1599,32 +1640,25 @@ async function toolTrace(env: Env, args: any) {
 }
 
 async function retryFailedEmbeddings(env: Env, limit = 25): Promise<{ scanned: number; ok: number }> {
+  // Entries that failed least often come first, so a few that never succeed cannot hold up the rest.
   const rows = (
     await env.DB.prepare(
-      `SELECT id, content, entity_name, kind, weight, meta FROM events_hot
-       WHERE meta LIKE '%"embedding_failed":true%' AND kind NOT IN ('journal', 'goal')
-       ORDER BY id LIMIT ?`,
+      `SELECT id, meta FROM events_hot
+       WHERE (meta LIKE '%"embedding_failed":true%' AND kind NOT IN ('journal', 'goal')) OR meta LIKE '%"vector_cleanup_ids"%'
+       ORDER BY COALESCE(json_extract(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END, '$.embedding_attempts'), 0), id LIMIT ?`,
     )
       .bind(limit)
-      .all<{ id: number; content: string; entity_name: string | null; kind: string; weight: string; meta: string | null }>()
+      .all<{ id: number; meta: string | null }>()
   ).results;
   let ok = 0;
   for (const row of rows) {
     try {
-      await upsertEventVectors(env, row.id, row.content, row.entity_name, row.kind, row.weight ?? "medium");
-      let meta: any = {};
-      try {
-        meta = row.meta ? JSON.parse(row.meta) : {};
-      } catch {}
-      delete meta.embedding_failed;
-      delete meta.embedding_error;
-      await env.DB.prepare(`UPDATE events_hot SET embedded = 1, meta = ? WHERE id = ?`)
-        .bind(Object.keys(meta).length ? JSON.stringify(meta) : null, row.id)
-        .run();
+      await refreshVectors(env, row.id);
       ok++;
     } catch (e) {
       if (String(e).includes('subrequest budget')) throw e;
       console.error(`Embedding retry failed for event ${row.id}`, isErr(e));
+      await env.DB.prepare(`UPDATE events_hot SET meta = json_set(meta, '$.embedding_attempts', COALESCE(json_extract(meta, '$.embedding_attempts'), 0) + 1) WHERE id = ? AND json_valid(meta)`).bind(row.id).run();
     }
   }
   return { scanned: rows.length, ok };
@@ -1747,10 +1781,8 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     }
   }
 
-  if (kindFilter) hits = hits.filter((h) => kindFilter.includes(h.kind));
-  if (args.entity) hits = hits.filter((h) => h.entity_name === args.entity);
-  if (args.resolved === true) hits = hits.filter((h) => h.resolved_at);
-  if (args.resolved === false) hits = hits.filter((h) => !h.resolved_at);
+  // Filters apply to the delivered entries (accepts, inside deliveryRows), not to the hits:
+  // a resolved or merged hit may lead to an open entry that the filter wants.
 
   hits = hits
     .map((h) => {
@@ -1776,9 +1808,8 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
       .bind(...ids)
       .run();
 
-    const qualifiedIds = hits
-      .filter((h) => !h.superseded_by && Math.max(vectorScores.get(h.id) ?? 0, ...(h.found_via ?? []).map(id => vectorScores.get(id) ?? 0)) >= VECTOR_SCORE_THRESHOLD)
-      .map((h) => h.id);
+    // Being delivered by a search the agent asked for is a touch, whichever way the hit matched.
+    const qualifiedIds = hits.filter((h) => !h.superseded_by).map((h) => h.id);
     if (qualifiedIds.length) {
       const qph = qualifiedIds.map(() => "?").join(",");
       await env.DB.prepare(
@@ -2172,6 +2203,13 @@ async function toolWake(env: Env) {
     }
     lines.push("");
   }
+  let twice: Awaited<ReturnType<typeof canonDuplicates>> = [];
+  try { twice = await canonDuplicates(env); } catch { /* Optional; wake must not fail on it. */ }
+  if (twice.length) {
+    lines.push(`## Canon keys held twice — ${twice.length} (decide: one fact twice → write it again with its key; two facts → give each its own key)`);
+    for (const group of twice.slice(0, 10)) lines.push(`- ${group.entity} · ${group.key}: ${group.entries.map(e => `[${e.id}] ${e.ts.slice(0, 10)}`).join(", ")}`);
+    lines.push("");
+  }
   lines.push(`## Unresolved Observations — ${unresolvedTotal} total, ${unresolvedObs.results.length} shown (engage what resonates)`);
   for (const o of unresolvedObs.results) {
     lines.push(`- [${o.id}] (${o.weight}) ${o.content.slice(0, 120)}${o.content.length > 120 ? "..." : ""}`);
@@ -2189,7 +2227,7 @@ async function toolWake(env: Env) {
 }
 
 async function toolHealth(env: Env) {
-  let resting: any = null, canonArchive: any = null, incomplete: any = null;
+  let resting: any = null, canonArchive: any = null, incomplete: any = null, vectorsPending: any = null, leftovers: any = null, canonTwice: number | null = null;
   try {
     await ensureUsedColumns(env);
     resting = await env.DB.prepare(`SELECT
@@ -2207,6 +2245,10 @@ async function toolHealth(env: Env) {
         AND NOT COALESCE(json_extract(meta, '$.restore_retry_invalid'), 0)
         AND (CASE WHEN json_type(meta, '$.restore_summary') IS NULL THEN last_engaged_at IS NULL ELSE content = json_extract(meta, '$.restore_summary') END)) AS pending
       FROM events_hot WHERE json_valid(meta) AND json_extract(meta, '$.restore_incomplete') = 1`).first<any>();
+    vectorsPending = await env.DB.prepare(`SELECT COUNT(*) AS n FROM events_hot WHERE meta LIKE '%"embedding_failed":true%' OR meta LIKE '%"vector_cleanup_ids"%'`).first<{ n: number }>();
+    leftovers = await env.DB.prepare(`SELECT (SELECT COUNT(*) FROM sqlite_master WHERE name = 'memory_cleanup') AS present`).first<{ present: number }>();
+    if (leftovers?.present) leftovers = await env.DB.prepare(`SELECT COUNT(*) AS n FROM memory_cleanup`).first<{ n: number }>();
+    canonTwice = (await canonDuplicates(env)).length;
   } catch { /* Optional state queries must not disable health. */ }
   // Older houses may not have applied the additive dream-runs migration yet.
   // Keep all pre-existing health fields available even if this optional read fails.
@@ -2220,7 +2262,7 @@ async function toolHealth(env: Env) {
     env.DB.prepare(`SELECT COUNT(*) AS n FROM events_hot`).first<{ n: number }>(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM events_archive`).first<{ n: number }>(),
     env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM events_hot WHERE kind = 'observation' AND resolved_at IS NULL AND weight IN ('medium','heavy')`,
+      `SELECT COUNT(*) AS n FROM events_hot WHERE kind = 'observation' AND resolved_at IS NULL AND superseded_by IS NULL AND weight IN ('medium','heavy')`,
     ).first<{ n: number }>(),
     env.DB.prepare(
       `SELECT started_at, ok, error_message FROM daemon_runs ORDER BY started_at DESC LIMIT 1`,
@@ -2259,6 +2301,11 @@ async function toolHealth(env: Env) {
     restore_retry_pending_count: incomplete ? incomplete.pending ?? 0 : null,
     canon_resting_count: resting ? resting.canon_resting_count ?? 0 : null,
     canon_archive_count: canonArchive?.n ?? null,
+    // Canon keys that more than one current entry holds for the same person; normally 0.
+    canon_duplicate_keys: canonTwice,
+    // What the nightly run still has to finish; persistently above zero means a store keeps failing.
+    vectors_pending_count: vectorsPending?.n ?? null,
+    cleanup_pending_count: leftovers ? leftovers.n ?? 0 : null,
     unresolved_observations: openCount?.n ?? 0,
     unresolved_awake: resting ? resting.unresolved_awake ?? 0 : null,
     daemon_last_run: daemonRow?.started_at ?? null,
@@ -2278,13 +2325,14 @@ async function toolHealth(env: Env) {
     `Daemon settings: model=${out.daemon_llm_model}, max_tokens=${out.daemon_max_tokens}, timeout_ms=${out.daemon_timeout_ms}`,
     `Hot events: ${out.hot_count}`,
     `Archived events: ${out.archive_count}`,
-    `Memory state: ${out.awake_count} awake, ${out.resting_count} resting, ${out.superseded_count} superseded, ${out.restore_pending_count} awaiting restoration; canon: ${out.canon_resting_count} resting, ${out.canon_archive_count} archived`,
+    `Memory state: ${out.awake_count} awake, ${out.resting_count} resting, ${out.superseded_count} superseded, ${out.restore_pending_count} awaiting restoration; canon: ${out.canon_resting_count} resting, ${out.canon_archive_count} archived, ${out.canon_duplicate_keys ?? "unknown"} keys held twice`,
     `Unresolved observations: ${out.unresolved_observations} (${out.unresolved_awake ?? "unknown"} awake)`,
     `Daemon last run: ${out.daemon_last_run ?? "never"} (${out.daemon_last_ok ? "ok" : "failed"})`,
     `Daemon mode: ${out.daemon_mode} (backlog cursor=${out.backlog_cursor})`,
     `Dream last run: ${out.dream_last_run ?? "never"}`,
     `Dream last attempt: ${out.dream_last_attempt ?? "never"} (${out.dream_last_result ?? "unknown"})${out.dream_last_error ? ` — ${out.dream_last_error.class}${out.dream_last_error.status === null ? "" : ` (HTTP ${out.dream_last_error.status})`}` : ""}`,
     warnings.length ? `Warnings:\n${warnings.map((w) => "- " + w).join("\n")}` : "No warnings",
+    `Pending for the nightly run: ${out.vectors_pending_count ?? "unknown"} entries awaiting vectors, ${out.cleanup_pending_count ?? "unknown"} deleted entries with leftovers`,
   ];
 
   return jsonText(lines.join("\n"), out);
@@ -2351,10 +2399,14 @@ async function toolEngage(env: Env, args: any) {
   )
     .bind(
       `Pattern engaged: ${surface.content} → ${args.meaning}`,
-      JSON.stringify({ from_surface: args.surface_id, source_event_ids: sourceIds }),
+      JSON.stringify({ from_surface: args.surface_id, source_event_ids: sourceIds, embedding_failed: true }),
       (await getMoodLabel(env)).label,
     )
     .run();
+
+  // Embedded right away like any write; if that fails, the mark stays for the nightly retry.
+  try { await refreshVectors(env, Number(result.meta.last_row_id)); }
+  catch (error) { if (isInvocationBudgetError(error)) throw error; console.error("Embedding the engage observation failed", isErr(error)); }
 
   return jsonText(
     `Engaged surface ${args.surface_id}. Meta-obs ${result.meta.last_row_id} written, ${sourceIds.length} source events boosted.`,
@@ -3322,11 +3374,13 @@ export default {
       )
         .bind(name, LOOKUP_CANDIDATE_LIMIT)
         .all();
-      const canon = await env.DB.prepare(
-        `SELECT id, ts, content FROM events_hot WHERE entity_name = ? AND kind = 'observation' AND (tags LIKE ? OR tags LIKE ?) ORDER BY ts DESC LIMIT 12`,
+      // The SQL pattern only narrows the rows; what counts as canon is decided by the same reading of tags as everywhere else.
+      const canonRows = await env.DB.prepare(
+        `SELECT id, ts, content, tags FROM events_hot WHERE entity_name = ? AND kind = 'observation' AND superseded_by IS NULL AND (tags LIKE ? OR tags LIKE ?) ORDER BY ts DESC LIMIT 40`,
       )
         .bind(name, '%"canon"%', '%"canon:%')
-        .all();
+        .all<any>();
+      const canon = { results: canonRows.results.filter(isCanon).slice(0, 12).map(({ id, ts, content }) => ({ id, ts, content })) };
       return Response.json({ card, relations: rels.results, recent: (await deliveryRows(env, recent.results, false, true, row => row.entity_name === name && row.kind === 'observation')).sort((a, b) => b.ts.localeCompare(a.ts) || b.id - a.id).slice(0, 3), canon: canon.results });
     }
 
@@ -3403,7 +3457,7 @@ export default {
               ev.weight ?? "medium",
               ev.source ?? "conversation",
               ev.certainty ?? "believed",
-              ev.tags ? JSON.stringify(ev.tags) : null,
+              storedTags(ev.tags),
               ev.kind === "journal" || ev.kind === "goal" ? 0 : 1,
               ev.decay_weight ?? 1.0,
               ev.access_boost_until ?? null,
@@ -3624,10 +3678,10 @@ export default {
       console.error("Embedding retry failed:", e instanceof Error ? e.message : e);
     }
     try {
-      await backfillSimilarity(env);
-      console.log('Similarity maintenance complete');
+      const cleanup = await clearPendingLeftovers(env);
+      if (cleanup.scanned > 0) console.log("Leftover cleanup:", JSON.stringify(cleanup));
     } catch (e) {
-      console.error('Similarity maintenance stopped:', e instanceof Error ? e.message : e);
+      console.error("Leftover cleanup failed:", e instanceof Error ? e.message : e);
     }
   },
 };

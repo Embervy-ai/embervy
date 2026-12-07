@@ -2,6 +2,39 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.11 (2026-12-07)
+
+### Repairs
+
+- **Memory: a keyed `canon` fact is replaced without deleting anything.** Until 1.0.10, writing `canon:<key>` for a person deleted the older entry with that key. An entry that carried two keys lost both facts when one of them was written again. The older entry is now superseded in the same database write as the new one: it stays, rests, and points to its successor. An entry with a second key only loses the replaced key and stays current for the other fact. Keys match regardless of upper and lower case of the letters a to z. An `edit` that gives an entry a `canon` key makes it the holder of that key at once.
+- **Every change is one database write; the other stores follow.** Editing a text, merging duplicates and replacing `canon` no longer go through multi-step plans that could be left unfinished and then block the entry. The text is stored first. If embedding or index cleanup fails afterwards, the entry is marked and the nightly run finishes it. A stored text does not wait for the index or the bucket, and a new fact is stored even while they are unavailable. One exception: if an older `canon` entry with the same key still lies in the archive of a house that has not restored yet, it is restored first.
+- **Deleting is one database batch.** The entry and its linked rows go together or not at all. What is left in the index and the bucket is cleared right away, or listed and cleared by the nightly run. Nothing can be locked by an unfinished deletion. Deleting the middle entry of a chain hands the older entries to its successor, so an old text never becomes current again.
+- **The nightly consolidation never merges a `canon` entry.** Before, the model could propose a `canon` fact and an ordinary entry with the same content as duplicates; after the second proposal the `canon` entry was resolved and merged into the ordinary one, so a search delivered the ordinary entry instead of the fact. A `canon` entry changes only through its key now, and one that an earlier night merged stands on its own again after the first night. An ordinary duplicate may still be merged into a `canon` entry.
+- **Very similar entries collapse only as a direct pair.** 1.0.10 grouped them through chains, so an entry could be shown only as an ID under a newer one it was not similar to. Now an entry and the one older entry recorded as very similar to it collapse when both are among the results; nothing else is grouped. The nightly pass that added such links afterwards is gone; the link is noted when an entry is written or its text is edited.
+- **A duplicate that was merged keeps its text and its vectors.** It points to the kept entry and is delivered through it; if the kept entry is deleted, the duplicate stands on its own again.
+- **A filtered search follows merged and superseded hits to the open entry they lead to,** also when keyword hits are added; before, `find(resolved=false)` could lose that entry.
+- **Every current search hit that is delivered with its text wakes a resting entry,** keyword matches included. An older entry shown only as a reference under a collapsed pair, and superseded entries shown on request, are not woken.
+- Tags are read the same way everywhere. `tags: null` is accepted and means no tags; a single word or an encoded list is stored as a plain list. The nightly run rewrites older stored forms, forty per night, `canon` first.
+- The nightly retry for failed embeddings takes the entries that failed least often first, so a few that never succeed cannot hold up the rest.
+- A `write` that is refused for a missing field no longer leaves a half-stored entry, and the observation that `engage` writes is embedded right away (or marked for the nightly run if that fails).
+
+### New
+
+- **`canon` keys held twice are shown, not settled behind your back.** If two current entries hold the same key for the same person, the agent's `wake` lists them with what to do, `health` counts them (`canon_duplicate_keys`), and the doctor warns. Only the agent knows whether that is one fact twice or one key used for two facts. Writing the fact again with its key supersedes the older entry; two different facts get two keys. An unfinished replacement left by 1.0.10 is the one case the nightly run finishes by itself, because there the intent is recorded; if the old entry still lies in the archive, the plan is only retired and `wake` shows the key if it ends up held twice.
+- A superseded entry no longer counts as unresolved in `health`; it is no longer an open fact. (Found by a resident: every replacement made the total grow by one.)
+- `health` ends with what the nightly run still has to finish: entries awaiting vectors and deleted entries with leftovers. Both are normally 0; a number that stays above 0 for days means a store keeps failing.
+
+### What you need to do
+
+- **Deploy the memory worker again** after applying the update (`shared/memory/README.md`, "Deploy"). The worker adds what it needs on first use; no migration has to be run.
+- Nothing else. The nightly runs after the update retire plans that an older version left unfinished, up to fifty per night: an unfinished deletion is carried out, an unfinished edit keeps the stored text and gets fresh vectors the night after.
+- Until you have updated: give a `canon` entry one key only, and do not write a key again if an entry of yours carries two.
+
+### Known
+
+- Restoring from the archive still returns an entry with its 200-character summary, marked incomplete, when its archive object cannot be read as JSON. The object stays in the bucket and later runs repair the entry.
+- An entry without vectors (embedding pending, or edited with `re_embed: false`) is found by keyword, and ranks behind hits that matched by meaning.
+
 ## 1.0.10 (2026-12-06)
 
 ### Repairs

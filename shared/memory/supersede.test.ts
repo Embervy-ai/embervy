@@ -71,17 +71,16 @@ test('invalid edit text rejects before supersession or durable planning', async 
   } finally { f.db.close(); }
 });
 
-test('a rejected replacement cannot apply supersession', async () => {
+test('a rejected edit cannot apply supersession', async () => {
   const f = fixture();
   try {
     f.seed(1); f.seed(2);
-    f.db.exec("CREATE TABLE event_deletions (id INTEGER PRIMARY KEY, tasks TEXT NOT NULL)");
-    f.db.run('INSERT INTO event_deletions VALUES (2, ?)', [JSON.stringify([{ label: 'replacement 2', replacement: true, binds: ['pending body'] }])]);
-    const result = await f.tool('edit', { event_id: 2, patch: { content: 'different body', supersedes: 1 } });
-    expect(result.isError).toBe(true);
+    const batch = f.env.DB.batch;
+    f.env.DB.batch = async () => { throw new Error('D1 unavailable'); };
+    await expect(f.tool('edit', { event_id: 2, patch: { content: 'different body', supersedes: 1 } })).rejects.toThrow();
+    f.env.DB.batch = batch;
     expect(row(f, 1).superseded_by).toBeNull();
     expect(row(f, 2).content).not.toBe('different body');
-    expect(result.content[0].text).not.toContain('delete');
   } finally { f.db.close(); }
 });
 

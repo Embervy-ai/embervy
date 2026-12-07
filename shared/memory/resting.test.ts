@@ -82,9 +82,9 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
       expect(row(f, 1).last_searched_at).toBeNull();
       expect(row(f, 1).last_accessed_at).toBeNull();
       await f.tool("find", { ...args, limit: 2, touch: true });
-      // Keyword-only hits do not cross the existing vector-score touch threshold.
-      expect(row(f, 1).resting_since === null).toBe(mode !== "keyword");
-      expect(row(f, 1).last_searched_at !== null).toBe(mode !== "keyword");
+      // A delivered hit wakes, whichever way it matched.
+      expect(row(f, 1).resting_since).toBeNull();
+      expect(row(f, 1).last_searched_at).not.toBeNull();
     } finally { f.db.close(); }
   });
 }
@@ -243,7 +243,6 @@ test('todo update repairs an old schema before editing', async () => {
     f.db.exec('ALTER TABLE events_hot DROP COLUMN resting_since');
     expect((await f.tool('todo', { action: 'update', todo_id: 1, new_content: 'updated task' })).isError).toBeUndefined();
     expect(row(f, 1).content).toBe('updated task');
-    expect(f.db.query('SELECT * FROM event_deletions').all()).toHaveLength(0);
   } finally { f.db.close(); }
 });
 
@@ -295,8 +294,9 @@ test('health retains the unresolved total and separately reports awake unresolve
       INSERT INTO events_hot (id, kind, content, weight) VALUES (106, 'observation', 'light fact', 'light'), (107, 'surface', 'surface', 'medium');
       INSERT INTO events_hot (id, kind, content, weight, resolved_at) VALUES (108, 'observation', 'settled', 'heavy', datetime('now'));`);
     const result = await f.tool('health', {});
-    expect(data(result)).toMatchObject({ unresolved_observations: 105, unresolved_awake: 14 });
-    expect(result.content[0].text).toContain('Unresolved observations: 105 (14 awake)');
+    // The superseded entry 15 is no longer an open fact and counts nowhere.
+    expect(data(result)).toMatchObject({ unresolved_observations: 104, unresolved_awake: 14 });
+    expect(result.content[0].text).toContain('Unresolved observations: 104 (14 awake)');
     f.db.exec('DELETE FROM events_hot');
     expect(data(await f.tool('health', {}))).toMatchObject({ unresolved_observations: 0, unresolved_awake: 0 });
   } finally { f.db.close(); }
@@ -324,5 +324,46 @@ test("wake counts the same unresolved observations it lists, and health names th
     expect(wake.content[0].text).toContain("Unresolved Observations — 2 total, 2 shown");
     const health = await f.tool("health", {});
     expect(health.content[0].text).toContain("Unresolved observations: 3 (2 awake)");
+  } finally { f.db.close(); }
+});
+
+for (const stored of ['canon', '"canon"', '"[\\"canon\\"]"', '["CANON"]', '["Canon:Key"]', 'canon:key']) test(`canon stored as ${stored} never rests, and the night rewrites it as a plain list`, async () => {
+  const f = fixture(); try {
+    await ensureUsedColumns(f.env);
+    f.db.run("INSERT INTO events_hot (id, ts, kind, content, tags) VALUES (1, datetime('now', '-90 days'), 'observation', 'old fact', ?)", [stored]);
+    f.db.run("INSERT INTO events_hot (id, ts, kind, content, tags) VALUES (2, datetime('now', '-90 days'), 'observation', 'old note', 'harbour')");
+    await runMechanicalDecay(f.env);
+    const fact = f.db.query("SELECT tags, resting_since FROM events_hot WHERE id = 1").get() as any;
+    expect(fact.resting_since).toBeNull();
+    expect(Array.isArray(JSON.parse(fact.tags))).toBe(true);
+    const note = f.db.query("SELECT tags, resting_since FROM events_hot WHERE id = 2").get() as any;
+    expect(note.resting_since).not.toBeNull();
+    expect(JSON.parse(note.tags)).toEqual(["harbour"]);
+  } finally { f.db.close(); }
+});
+
+test("tags stored as an object keep their values through the nightly rewrite, and canon among them never rests", async () => {
+  const f = fixture(); try {
+    await ensureUsedColumns(f.env);
+    f.db.run("INSERT INTO events_hot (id, ts, kind, content, tags) VALUES (1, datetime('now', '-90 days'), 'observation', 'old fact', '{\"k\":\"canon:pet\"}')");
+    await runMechanicalDecay(f.env);
+    const fact = f.db.query("SELECT tags, resting_since FROM events_hot WHERE id = 1").get() as any;
+    expect(JSON.parse(fact.tags)).toEqual(["canon:pet"]);
+    expect(fact.resting_since).toBeNull();
+  } finally { f.db.close(); }
+});
+
+test("a canon entry that an earlier night merged stands on its own again; plain merges stay", async () => {
+  const f = fixture();
+  try {
+    for (const id of [1, 2, 3]) f.seed(id);
+    f.db.exec(`UPDATE events_hot SET tags = '["family","canon:birthday"]', resolved_at = datetime('now'), resolution_note = 'merged into event 3: same fact', meta = '{"consolidated_into":3,"consolidation_reason":"same fact"}' WHERE id = 1;
+      UPDATE events_hot SET resolved_at = datetime('now'), resolution_note = 'merged into event 3: same fact', meta = '{"consolidated_into":3}' WHERE id = 2;`);
+    await runMechanicalDecay(f.env);
+    expect(row(f, 1).resolved_at).toBeNull();
+    expect(row(f, 1).meta ?? "").not.toContain("consolidated_into");
+    expect(row(f, 1).tags).toContain("canon:birthday");
+    expect(row(f, 2).resolved_at).not.toBeNull();
+    expect(row(f, 2).meta).toContain('"consolidated_into":3');
   } finally { f.db.close(); }
 });

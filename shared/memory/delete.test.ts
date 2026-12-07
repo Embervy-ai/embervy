@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import worker, { eventVectorIds, consolidateEvent, retryConsolidations } from "./src/index";
+import worker, { eventVectorIds, consolidateEvent, clearPendingLeftovers } from "./src/index";
 import { runMechanicalDecay } from "./src/daemon";
 import { fixture } from "./testing/fixture";
+import { data } from "./test-helpers";
 
 for (const kind of ["hot", "archive", "image", "video"]) {
   test(`delete removes ${kind}, vectors and all media access`, async () => {
@@ -14,7 +15,7 @@ for (const kind of ["hot", "archive", "image", "video"]) {
       const result = await f.tool("delete", { event_id: 1 });
       expect(result.isError).toBeUndefined();
       expect(result.content[0].text).toContain("Deleted event 1.");
-      for (const table of ["events_hot", "events_archive", "images_data", "event_deletions"]) expect(f.db.query(`SELECT * FROM ${table}`).all()).toHaveLength(0);
+      for (const table of ["events_hot", "events_archive", "images_data", "memory_cleanup"]) expect(f.db.query(`SELECT * FROM ${table}`).all()).toHaveLength(0);
       expect(f.objects.size).toBe(0);
       expect(f.vectors.size).toBe(0);
       for (const route of ["images", "videos"]) expect((await f.request(`/${route}/1`)).status).toBe(404);
@@ -37,10 +38,13 @@ test("stored archive paths survive a failed deletion and archived media stays re
     f.objects.set("videos/1.mp4", "video bytes");
     for (const route of ["images", "videos"]) expect((await f.request(`/${route}/1`)).status).toBe(200);
     f.failures.add(key);
-    expect((await f.tool("delete", { event_id: 1 })).isError).toBe(true);
+    const first = await f.tool("delete", { event_id: 1 });
+    expect(first.isError).toBeUndefined();
+    expect(data(first).leftovers_pending).toBe(true);
     expect(f.objects.has(key)).toBe(true);
+    expect(JSON.parse((f.db.query("SELECT keys FROM memory_cleanup WHERE event_id = 1").get() as any).keys)).toContain(key);
     f.failures.clear();
-    expect((await f.tool("delete", { event_id: 1 })).isError).toBeUndefined();
+    expect(await clearPendingLeftovers(f.env)).toEqual({ scanned: 1, cleared: 1 });
     expect(f.objects.size).toBe(0);
     expect(f.vectors.size).toBe(0);
   } finally { f.db.close(); }
@@ -50,10 +54,13 @@ test("unknown event is not found and orphan media is inaccessible", async () => 
   const f = fixture();
   try {
     expect((await f.tool("delete", { event_id: 999 })).content[0].text).toContain("not found");
+    // Leftovers are cleared only for an id that was once assigned; ids are never reused.
+    f.db.run("INSERT INTO events_hot (id, kind, content) VALUES (999, 'observation', 'gone')");
+    f.db.run("DELETE FROM events_hot WHERE id = 999");
     f.objects.set("videos/999.mp4", "video bytes");
     f.db.run("INSERT INTO images_data (path, data, mime_type, event_id) VALUES ('orphan', 'aGk=', 'image/png', 999)");
     for (const route of ["images", "videos"]) expect((await f.request(`/${route}/999`)).status).toBe(404);
-    expect((await f.tool("delete", { event_id: 999 })).content[0].text).toContain("Deleted event 999");
+    expect((await f.tool("delete", { event_id: 999 })).content[0].text).toContain("not found");
     expect(f.objects.size).toBe(0);
     expect(f.db.query("SELECT * FROM images_data").all()).toHaveLength(0);
   } finally { f.db.close(); }
@@ -67,23 +74,31 @@ for (const failure of ["archive/1.json", "videos/1.mp4", "vectors", "DELETE FROM
       f.objects.set("videos/1.mp4", "video bytes");
       f.db.run("INSERT INTO images_data (path, data, mime_type, event_id) VALUES ('image', 'aGk=', 'image/png', 1)");
       f.failures.add(failure);
-      const first = await f.tool("delete", { event_id: 1 });
-      expect(first.isError).toBe(true);
-      expect(first.content[0].text).toContain("Deletion incomplete");
-      expect(first.content[0].text).toContain("unavailable");
-      expect(first.content[0].text).toContain("events_archive 1");
       const d1Failed = failure.startsWith("DELETE");
+      if (d1Failed) {
+        // The database part is one batch: a failure there is reported and changes nothing anywhere.
+        await expect(f.tool("delete", { event_id: 1 })).rejects.toThrow("unavailable");
+        expect(f.db.query("SELECT * FROM images_data").all()).toHaveLength(1);
+        expect(f.objects.has("videos/1.mp4")).toBe(true);
+      } else {
+        // Leftovers in the index or the bucket are reported and listed; the deletion itself stands.
+        const first = await f.tool("delete", { event_id: 1 });
+        expect(first.isError).toBeUndefined();
+        expect(data(first).leftovers_pending).toBe(true);
+        for (const route of ["images", "videos"]) expect((await f.request(`/${route}/1`)).status).toBe(404);
+        expect(f.db.query("SELECT * FROM memory_cleanup WHERE event_id = 1").get()).not.toBeNull();
+      }
       expect(f.db.query("SELECT * FROM events_archive").all()).toHaveLength(d1Failed ? 1 : 0);
-      if (!d1Failed) for (const route of ["images", "videos"]) expect((await f.request(`/${route}/1`)).status).toBe(404);
-      expect(f.db.query("SELECT tasks FROM event_deletions").get()).not.toBeNull();
       f.failures.clear();
-      const second = await f.tool("delete", { event_id: 1 });
-      expect(second.isError).toBeUndefined();
-      expect(second.content[0].text).toContain("Deleted event 1");
+      if (d1Failed) {
+        const second = await f.tool("delete", { event_id: 1 });
+        expect(second.isError).toBeUndefined();
+        expect(second.content[0].text).toContain("Deleted event 1");
+      } else expect(await clearPendingLeftovers(f.env)).toEqual({ scanned: 1, cleared: 1 });
       expect(f.objects.size).toBe(0);
       expect(f.vectors.size).toBe(0);
       expect(f.db.query("SELECT * FROM images_data").all()).toHaveLength(0);
-      expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
+      expect(f.db.query("SELECT * FROM memory_cleanup").all()).toHaveLength(0);
     } finally { f.db.close(); }
   });
 }
@@ -156,9 +171,11 @@ test("todo resolve preserves exact cleanup on failure and rejects missing target
     f.seed(1, "todo");
     f.db.run("INSERT INTO event_edges (from_event, to_event, relation, proposed_by, reason) VALUES (1, 2, 'led_to', 'test', 'private needle')");
     f.failures.add("vectors");
-    expect((await f.tool("todo", { action: "resolve", todo_id: 1 })).isError).toBe(true);
+    const first = await f.tool("todo", { action: "resolve", todo_id: 1 });
+    expect(first.isError).toBeUndefined();
+    expect(data(first).leftovers_pending).toBe(true);
     f.failures.clear();
-    expect((await f.tool("todo", { action: "resolve", todo_id: 1 })).isError).toBeUndefined();
+    expect(await clearPendingLeftovers(f.env)).toEqual({ scanned: 1, cleared: 1 });
     expect(f.vectors.size).toBe(0);
     expect(f.db.query("SELECT * FROM event_edges").all()).toHaveLength(0);
     expect((await f.tool("todo", { action: "resolve", todo_id: 999 })).isError).toBe(true);
@@ -167,16 +184,16 @@ test("todo resolve preserves exact cleanup on failure and rejects missing target
 });
 
 for (const failure of ["vectors", "embedding"]) {
-  test(`replacement retries ${failure} without losing old chunk identities`, async () => {
+  test(`a todo text change retries ${failure} without losing old chunk identities`, async () => {
     const f = fixture();
     try {
       f.seed(1, "todo");
       const args = { action: "update", todo_id: 1, new_content: "replacement" };
       f.failures.add(failure);
-      expect((await f.tool("todo", args)).isError).toBe(true);
-      expect(f.db.query("SELECT * FROM event_deletions WHERE id = 1").get()).not.toBeNull();
-      f.failures.clear();
       expect((await f.tool("todo", args)).isError).toBeUndefined();
+      expect(JSON.parse((f.db.query("SELECT meta FROM events_hot WHERE id = 1").get() as any).meta).embedding_failed).toBe(true);
+      f.failures.clear();
+      await worker.fetch(new Request("https://memory.example/daemon/retry-embeddings", { method: "POST", headers: { Authorization: `Bearer ${f.env.EMBERVY_API_KEY}` } }), f.env);
       expect([...f.vectors]).toEqual(["event-1"]);
       expect((await f.tool("find", { query: "private needle", mode: "keyword", include_archive: true })).content[0].text).not.toContain("private needle");
       expect((await f.tool("edit", { event_id: 999, patch: { content: "missing" } })).isError).toBe(true);
@@ -187,34 +204,47 @@ for (const failure of ["vectors", "embedding"]) {
   });
 }
 
-test("canon supersession includes archive and resumes failed plans", async () => {
+test("canon replacement restores an archived predecessor and supersedes it without deleting", async () => {
   const f = fixture();
   try {
     f.seed(1, "observation", true);
     f.db.run("UPDATE events_archive SET entity_name = 'subject', tags = '[\"canon:fact\"]' WHERE id = 1");
-    f.db.run("INSERT INTO events_hot (id, kind, content) VALUES (2, 'journal', 'unrelated')");
+    f.objects.set("archive/1.json", JSON.stringify({ content: "old fact", entity_name: "subject", tags: ["canon:fact"] }));
     const args = { kind: "observation", entity: "subject", tags: ["canon:fact"], content: "corrected fact" };
     f.failures.add("vectors");
-    expect((await f.tool("write", args)).isError).toBe(true);
-    f.failures.clear();
-    expect((await f.tool("write", args)).isError).toBeUndefined();
-    expect([...f.vectors].some(id => id === "event-1" || id.startsWith("event-1-"))).toBe(false);
-    expect(f.objects.size).toBe(0);
-    expect(f.db.query("SELECT * FROM event_deletions").all()).toHaveLength(0);
-    expect((await f.tool("find", { query: "private needle", mode: "keyword", include_archive: true })).content[0].text).not.toContain("private needle");
+    const written = await f.tool("write", args);
+    expect(written.isError).toBeUndefined();
+    const old = f.db.query("SELECT * FROM events_hot WHERE id = 1").get() as any;
+    expect(old.content).toBe("old fact");
+    expect(old.superseded_by).toBeGreaterThan(1);
+    expect(JSON.parse(old.tags)).toEqual([]);
+    expect(f.db.query("SELECT COUNT(*) AS n FROM events_archive").get()).toEqual({ n: 0 });
+    expect(f.objects.has("archive/1.json")).toBe(true);
   } finally { f.db.close(); }
 });
 
-test("consolidation persists vector retry and stays suppressed while resting", async () => {
+test("a canon write is stored and names an archived predecessor that cannot be restored yet", async () => {
+  const f = fixture();
+  try {
+    f.seed(1, "observation", true);
+    f.db.run("UPDATE events_archive SET entity_name = 'subject', tags = '[\"canon:fact\"]' WHERE id = 1");
+    f.failures.add("get");
+    const written = await f.tool("write", { kind: "observation", entity: "subject", tags: ["canon:fact"], content: "corrected fact" });
+    expect(written.isError).toBeUndefined();
+    expect(written.content[0].text).toContain("still archived and were not replaced: 1");
+    expect(f.db.query("SELECT COUNT(*) AS n FROM events_hot WHERE content = 'corrected fact'").get()).toEqual({ n: 1 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM events_archive").get()).toEqual({ n: 1 });
+  } finally { f.db.close(); }
+});
+
+test("a merged duplicate stays behind its kept entry while resting", async () => {
   const f = fixture();
   try {
     f.seed(1);
     f.db.exec("INSERT INTO events_hot (id, kind, content) VALUES (2, 'observation', 'retained conclusion')");
     f.failures.add("vectors");
-    await expect(consolidateEvent(f.env, 1, 2, "duplicate")).rejects.toThrow("incomplete");
+    await consolidateEvent(f.env, 1, 2, "duplicate");
     f.failures.clear();
-    await retryConsolidations(f.env);
-    expect(f.vectors.size).toBe(0);
     f.db.run("UPDATE events_hot SET ts = datetime('now', '-30 days') WHERE id = 1");
     expect((await runMechanicalDecay(f.env)).ok).toBe(true);
     expect((f.db.query("SELECT resting_since FROM events_hot WHERE id = 1").get() as any).resting_since).not.toBeNull();

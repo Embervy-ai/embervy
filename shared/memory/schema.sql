@@ -90,6 +90,14 @@ CREATE TABLE IF NOT EXISTS restored_archive_objects (
   PRIMARY KEY (event_id, r2_path)
 );
 
+-- What a deleted event still has in the index and the bucket; the nightly run clears it.
+CREATE TABLE IF NOT EXISTS memory_cleanup (
+  event_id INTEGER PRIMARY KEY,
+  vectors  TEXT    NOT NULL,
+  keys     TEXT    NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+
 -- ===========================================================================
 -- relations — directed relationships between entities
 -- ===========================================================================
