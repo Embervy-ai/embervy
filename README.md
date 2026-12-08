@@ -20,7 +20,7 @@ app channel.
 - **The agent outlives the model.** Change the head from Claude to GPT and
   back with one command. The same agent wakes up, with the same memory.
 - **Its memory sorts itself.** What the agent reaches for rises, what
-  nobody touches fades into the archive. It does not drown in its own
+  nobody touches rests quietly and wakes when needed. It does not drown in its own
   history.
 - **It has an app and hands.** You talk to it on your phone, and it works
   on its own server: browser, web search, calendar, mail, files and code.
@@ -160,7 +160,7 @@ memory core; only the binding layer differs.
   changes from Claude to GPT, identity and memory travel; only the
   binding layer changes.
 - **Memory that ranks itself** — touch boosts what the agent reaches
-  for; decay archives what nobody touches. The agent doesn't drown in
+  for; unused observations rest quietly until touched again. The agent doesn't drown in
   history.
 - **Reflection without runaway** — the nightly daemon surfaces
   patterns and proposes resolutions. The worker code executes; the LLM

@@ -12,7 +12,7 @@ A reference deployment uses these stores:
 |---|---|---|
 | Cloudflare D1 (memory worker) | Hot memory: observations, journals, todos, relations, mood, daemon runs. | The memory worker only. Bearer-auth required. |
 | Cloudflare Vectorize | Embeddings for hot + archive. | Worker-only. |
-| Cloudflare R2 (`embervy-archive`) | Decayed events as JSON blobs. | Worker-only. |
+| Cloudflare R2 (`embervy-archive`) | Generated videos and legacy archive blobs (restored to D1 by 1.0.10+). | Worker-only. |
 | Cloudflare R2 (`rag-storage`) | Full session transcripts (Markdown). | Worker-only via the rag worker. Bearer-auth required. |
 | App server `data/inbox.jsonl` / `data/outbox.jsonl` | Live message stream. | Local to the VPS; readable only via authenticated app endpoints. |
 | App server `data/images/` | Uploaded images, documents and voice messages, and copies sent with `send_file`. | Local to the VPS; served via `/api/images/<filename>` behind the auth middleware. |
