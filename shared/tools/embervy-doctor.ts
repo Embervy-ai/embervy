@@ -206,7 +206,7 @@ async function checkGptAdapter() {
   if (offline) return add({ id: "gpt-adapter", group: "GPT", label,
     status: "SKIP", detail: "not checked — offline" });
   try {
-    const r = await httpJson(`http://127.0.0.1:${port}/health`);
+    const r = await httpJson(`http://127.0.0.1:${port}/health`, { headers: readEnv("GPT_ADAPTER_TOKEN") ? { Authorization: `Bearer ${readEnv("GPT_ADAPTER_TOKEN")}` } : {} });
     const body = (r.body || {}) as any;
     if (r.status === 200 && body.ok) {
       return add({ id: "gpt-adapter", group: "GPT", label,

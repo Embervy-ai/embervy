@@ -23,11 +23,14 @@ function harness(serverVersion = "new-version") {
   const reloads: string[] = [];
   const session = new Map<string, string>();
   const body = `"use strict";
-    let pendingImages = [], isRecording = false, isStarting = false, isTranscribing = false;
+    let pendingImages = [], isRecording = false, isStarting = false, isTranscribing = false, messageSending = false;
+    const keyFieldInput = { value: '' };
     ${slice(APP, "  let uploadsInFlight = 0;", "  document.addEventListener(\"visibilitychange\", () => {")}
     return {
       check: checkStringsVersion,
       set(name, value) {
+        if (name === "keyField") keyFieldInput.value = value;
+        if (name === "messageSending") messageSending = value;
         if (name === "pendingImages") pendingImages = value;
         if (name === "uploadsInFlight") uploadsInFlight = value;
         if (name === "isTranscribing") isTranscribing = value;
@@ -74,6 +77,23 @@ describe("reload after an update", () => {
       expect(h.reloads).toHaveLength(1);
     });
   }
+
+  for (const [name, value, empty] of [["keyField", "CANARY-unsaved", ""], ["messageSending", true, false]] as const) test(`reload waits for ${name}`, async () => {
+    const h = harness(); h.app.set(name, value);
+    await h.app.check(); h.tick(); expect(h.reloads).toEqual([]);
+    h.app.set(name, empty); h.tick(); expect(h.reloads).toEqual(["reload"]);
+  });
+
+  test("service worker reload uses the same work guard", () => {
+    const handlers: Record<string, Function> = {};
+    const versions: string[] = [];
+    const code = slice(APP, '        navigator.serviceWorker.addEventListener("message"', '\n      } catch (err)');
+    new Function("navigator", "reloadForVersion", "I18N", code)(
+      { serviceWorker: { addEventListener(name: string, fn: Function) { handlers[name] = fn; } } },
+      (version: string) => versions.push(version), { version: "worker-version" });
+    handlers.message({ data: { type: "reload" } });
+    expect(versions).toEqual(["worker-version"]);
+  });
 
   test("the same version as the page: no reload", async () => {
     const h = harness("old-version");

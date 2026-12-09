@@ -26,6 +26,12 @@ See [appearance storage and settings](../../docs/app-appearance.md) for route co
 
 Use the bookmark in a message's long-press or right-click menu (or its actions button, a keyboard path that appears on keyboard focus) to keep a copy for later; the app briefly confirms when it is kept. Use the **bookmark button in the header** to open Kept and read or remove copies, even after the original leaves the chat window. The private list lives on your own server in `data/kept.json`, not in the agent's context. It holds up to 200 messages of 20,000 characters each; local voice recordings remain playable while their files exist. The agent's `add_to_kept` tool can only add a passage you ask it to keep, never read or remove entries.
 
+## Key field
+
+Open the `+` menu in the composer and choose the lock icon to open the **Key field** (enabled by default; can be turned off per device in Settings → Features). Sending places only a mark such as `[Key field · a1b2c3d4e5f6]` in chat, while the value itself is stored on your server in `data/key-field/` (or `EMBERVY_APP_DATA_DIR/key-field`, mode `0700`/`0600`) for 7 days, up to 16 KiB, with one trailing line ending stripped. Commands cannot carry a key field; when attachments are queued, sending uploads the attachments first and leaves an open key field untouched for the next send.
+
+The agent handles stored values through `bun shared/scripts/key-field.ts`: `set-env <id> <file> <NAME>` and `run <id> <NAME> -- <command> [args...]` use a value without printing it; `read <id>` prints it to stdout (which enters the model context, raw local transcripts, the bridge's fresh zone if enabled and the app's terminal view); `offer <file>` stores an existing or programmatically written regular file (never create it by typing a real secret in a shell command) and prints `[Key field · <id>]` to paste verbatim with plain ASCII brackets so the app turns it into a View/Copy chip; `drop <id>` deletes a value right after use so it does not linger in plain text or weekly server backups for 7 days. Extra buttons added to the composer go inside `#plus-menu`, where setting `data-active="true"` marks the `+` button active.
+
 ## Language
 
 The app is English by default. The chat, settings, login and file viewer

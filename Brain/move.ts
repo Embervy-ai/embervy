@@ -202,6 +202,7 @@ export function gptAdapterStartPlan(head: HeadSpec, env: Env, paths: AdapterPath
     script: resolve(cwd, expand(script)), cwd, logFile: resolve(paths.logDir, "chatgpt-oauth-adapter.log"),
     env: {
       ...knobs,
+      ...(env.GPT_ADAPTER_TOKEN ? { GPT_ADAPTER_ENV_FILE: join(cwd, "brain.env") } : {}),
       ADAPTER_PORT: String(expected.port), ADAPTER_MODEL: expected.model,
       ADAPTER_CACHE_KEY: adapterCacheKey(env, cwd),
       CHATGPT_AUTH_FILE: expand(env.CHATGPT_AUTH_FILE?.trim() || join(paths.home, ".codex", "auth.json")),

@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { callBackend, chatToResponsesInput, isImageTurn, requestDiagnosticJson } from "./chatgpt-oauth-adapter.ts";
 
+const LOCAL_PASSWORD = "image-test-local-password";
+const localHeaders = { Authorization: `Bearer ${LOCAL_PASSWORD}` };
 const url = "data:image/png;base64,PRIVATE_IMAGE_BYTES";
 const image = { type: "image_url", image_url: { url } };
 const text = (value: string) => ({ type: "text", text: value });
@@ -146,17 +148,17 @@ test("local HTTP: Codex fixture health, invalid-image 400, image-safe counts and
   const auth = join(dir, "auth.json");
   writeFileSync(auth, JSON.stringify({ tokens: { access_token: "mock", account_id: "mock" } }));
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "chatgpt-oauth-adapter.ts")], {
-    cwd: dir, env: { PATH: process.env.PATH, HOME: dir, ADAPTER_PORT: String(port), CHATGPT_AUTH_FILE: auth },
+    cwd: dir, env: { PATH: process.env.PATH, HOME: dir, ADAPTER_PORT: String(port), CHATGPT_AUTH_FILE: auth, GPT_ADAPTER_TOKEN: LOCAL_PASSWORD },
     stdout: "pipe", stderr: "pipe",
   });
   const stdout = new Response(child.stdout).text();
   const stderr = new Response(child.stderr).text();
   const base = `http://127.0.0.1:${port}`;
-  const post = (path: string, body: string) => fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+  const post = (path: string, body: string) => fetch(base + path, { method: "POST", headers: { ...localHeaders, "Content-Type": "application/json" }, body });
   try {
     let health: any;
     for (let i = 0; i < 100; i++) {
-      try { health = await (await fetch(base + "/health")).json(); break; } catch { await Bun.sleep(30); }
+      try { health = await (await fetch(base + "/health", { headers: localHeaders })).json(); break; } catch { await Bun.sleep(30); }
     }
     expect(health?.route).toBe("codex"); // Fake legacy credentials only, not a running house.
     const cases = [
@@ -250,7 +252,7 @@ async function mockAdapter(official = false) {
   `);
   const child = Bun.spawn([process.execPath, "--preload", preload, join(import.meta.dir, "chatgpt-oauth-adapter.ts")], {
     cwd: dir, env: { PATH: process.env.PATH, HOME: dir, ADAPTER_PORT: String(port), CHATGPT_AUTH_FILE: auth,
-      ADAPTER_REASONING_REPLAY: "1", ADAPTER_WEB_SEARCH: "0", ADAPTER_NATIVE_WEB_SEARCH: "0" },
+      GPT_ADAPTER_TOKEN: LOCAL_PASSWORD, ADAPTER_REASONING_REPLAY: "1", ADAPTER_WEB_SEARCH: "0", ADAPTER_NATIVE_WEB_SEARCH: "0" },
     stdout: "pipe", stderr: "pipe",
   });
   const stdout = new Response(child.stdout).text();
@@ -266,15 +268,15 @@ async function mockAdapter(official = false) {
   try {
     let up = false;
     for (let i = 0; i < 100; i++) {
-      try { up = (await fetch(base + "/health")).ok; if (up) break; } catch {}
+      try { up = (await fetch(base + "/health", { headers: localHeaders })).ok; if (up) break; } catch {}
       await Bun.sleep(30);
     }
     if (!up) throw new Error("mock adapter did not start");
   } catch (err) { await stop(); throw err; }
   return {
-    request: (path: string, body: any) => fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json" },
+    request: (path: string, body: any) => fetch(base + path, { method: "POST", headers: { ...localHeaders, "Content-Type": "application/json" },
       body: JSON.stringify(body) }),
-    post: (path: string, content: any[]) => fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json" },
+    post: (path: string, content: any[]) => fetch(base + path, { method: "POST", headers: { ...localHeaders, "Content-Type": "application/json" },
       body: JSON.stringify({ messages: [{ role: "user", content }] }) }),
     calls: () => readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)),
     stop,

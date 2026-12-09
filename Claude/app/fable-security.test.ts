@@ -29,6 +29,7 @@ test("mail is a labelled foreign bubble and remote reply images are links", () =
   const document = { createElement: () => ({ className: "", innerHTML: "", setAttribute() {}, addEventListener() {} }) };
   const render = new Function("document", "nodes", `
     const t = key => key;
+    const keyFieldChips = () => {}; // This markup-only fixture has no text-node DOM.
     const location = { origin: "https://app.example" };
     const window = {};
     const messageIds = new Set();

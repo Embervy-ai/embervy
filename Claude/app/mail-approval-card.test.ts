@@ -162,6 +162,7 @@ test("email-approval history messages take the card path rather than the fallbac
   const add = SOURCE.slice(SOURCE.indexOf("  function createMessageBubble("), SOURCE.indexOf("  function addVoiceMessage(role,"));
   const run = new Function("t", "meta", `
     const messageIds = new Set(); let lastSeenTs = ""; const window = {};
+    const keyFieldChips = () => {}; // Markup-only fixture; chip traversal is covered by key-field-ui.
     const safeMediaUrl = () => "", showTyping = () => {}, workingEl = null;
     const renderMarkdown = () => "fallback prose", safeMsgId = id => id, withMedia = content => content;
     const atBottom = () => true, scrollToBottom = () => {}, addKeptActions = () => {};

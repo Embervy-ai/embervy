@@ -625,6 +625,8 @@
     if (gamesButton) gamesButton.style.display = featureEnabled("games") ? "" : "none";
     if (!featureEnabled("games")) window.AgentGames?.close();
     if (!featureEnabled("notes")) hide("notes-btn");
+    const kfBtn = document.getElementById("key-field-btn");
+    if (kfBtn) { const on = featureEnabled("key_field"); kfBtn.hidden = !on; if (!on) { const kfRow = document.getElementById("key-field-row"); if (kfRow && !kfRow.hidden) { kfRow.hidden = true; kfBtn.dataset.active = "false"; kfBtn.setAttribute("aria-expanded", "false"); } } }
 
   }
   applyFeatureToggles();
@@ -707,6 +709,7 @@
 
   const messagesEl = document.getElementById("messages");
   messagesEl.addEventListener("click", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest("[data-key-field]")) return;
     const quote = ev.target instanceof Element ? ev.target.closest(".msg-quote[data-jump]") : null;
     if (quote && quote.dataset.jump) window.jumpToMessage(quote.dataset.jump);
   });
@@ -1049,7 +1052,7 @@
       html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
       html = html.replace(/__(.+?)__/g, "<strong>$1</strong>");
 
-      html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) =>
+      html = html.replace(/\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^)]+)\)/g, (_m, label, url) =>
         `${park(`<a href="${attr(safeUrl(sourceOf(url)))}" target="_blank" rel="noopener noreferrer">`, "")}${label}</a>`);
 
       // Bare addresses become links too: a phone app gives no way to open an address
@@ -1497,6 +1500,7 @@
     if (role === "email") content = `<strong>${escapeHtml(t("chat.reply.mail"))}${approvalMeta?.from ? ` · ${escapeHtml(approvalMeta.from)}` : ""}</strong><br>${content}`;
 
     const div = createMessageBubble(role, `${replyMeta ? quoteHtml(replyMeta) : ""}${content}`, ts);
+    if (role === "user" || role === "assistant") keyFieldChips(div);
     const msgId = safeMsgId(id);
     div.setAttribute("data-msg-id", msgId);
     div.innerHTML += `<div class="reaction-display" id="reactions-${escapeAttr(msgId)}"></div>`;
@@ -2212,6 +2216,101 @@
   function showTyping() {
   }
 
+  // Key field values stay in the composer or the temporary card, never in message markup.
+  const plusBtn = document.getElementById("plus-btn");
+  const plusMenu = document.getElementById("plus-menu");
+  const keyFieldBtn = document.getElementById("key-field-btn");
+  const keyFieldRow = document.getElementById("key-field-row");
+  const keyFieldInput = document.getElementById("key-field-input");
+  function markPlus() {
+    plusBtn.classList.toggle("marked", !!plusMenu.querySelector('[data-active="true"]'));
+    plusBtn.classList.toggle("open", !plusMenu.hidden || !keyFieldRow.hidden);
+  }
+  function setPlusOpen(open) {
+    plusMenu.hidden = !open;
+    plusBtn.setAttribute("aria-expanded", String(open));
+    markPlus();
+  }
+  function setKeyFieldOpen(open) {
+    keyFieldRow.hidden = !open;
+    keyFieldBtn.dataset.active = String(open);
+    keyFieldBtn.setAttribute("aria-expanded", String(open));
+    if (!open) { keyFieldInput.value = ""; keyFieldInput.style.height = "auto"; }
+    markPlus();
+  }
+  keyFieldBtn.hidden = !featureEnabled("key_field");
+  plusBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!keyFieldRow.hidden) { setKeyFieldOpen(false); setPlusOpen(false); return; }
+    setPlusOpen(plusMenu.hidden);
+  });
+  keyFieldBtn.addEventListener("click", () => {
+    setKeyFieldOpen(keyFieldRow.hidden);
+    if (!keyFieldRow.hidden) keyFieldInput.focus();
+  });
+  plusMenu.addEventListener("click", (event) => {
+    if (event.target.closest("button")) setPlusOpen(false);
+  });
+  document.addEventListener("click", (event) => {
+    if (!plusMenu.hidden && !plusMenu.contains(event.target)) setPlusOpen(false);
+    const chip = typeof event.target?.closest === "function" ? event.target.closest("[data-key-field]") : null;
+    if (chip) void showKeyField(chip.dataset.keyField);
+  });
+  new MutationObserver(markPlus).observe(plusMenu, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-active", "hidden"] });
+  keyFieldInput.addEventListener("input", () => {
+    keyFieldInput.style.height = "auto";
+    keyFieldInput.style.height = Math.min(keyFieldInput.scrollHeight, 96) + "px";
+    forgetEditedMessage();
+  });
+  function keyFieldChips(bubble) {
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      if (node.parentElement?.closest("pre, code, a, .approval-card")) continue;
+      const matches = [...node.textContent.matchAll(/\[Key field · ([a-f0-9]{12})\]/g)];
+      if (!matches.length) continue;
+      const fragment = document.createDocumentFragment();
+      let offset = 0;
+      for (const match of matches) {
+        fragment.append(document.createTextNode(node.textContent.slice(offset, match.index)));
+        const chip = document.createElement("button");
+        chip.type = "button"; chip.className = "key-field-chip";
+        chip.dataset.keyField = match[1];
+        chip.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+        chip.append(document.createTextNode(t("keyField.title")));
+        fragment.append(chip); offset = match.index + match[0].length;
+      }
+      fragment.append(document.createTextNode(node.textContent.slice(offset)));
+      node.replaceWith(fragment);
+    }
+  }
+  async function showKeyField(id) {
+    document.getElementById("key-field-view")?.remove();
+    const view = document.createElement("dialog");
+    view.id = "key-field-view";
+    const title = document.createElement("strong"); title.textContent = t("keyField.title");
+    const pre = document.createElement("pre");
+    const close = document.createElement("button"); close.type = "button"; close.textContent = t("keyField.close");
+    const dismiss = () => { view.replaceChildren(); view.remove(); };
+    close.addEventListener("click", dismiss);
+    view.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
+    view.addEventListener("click", (event) => { if (event.target === view) dismiss(); });
+    view.append(title, pre, close); document.body.append(view); view.showModal();
+    try {
+      const res = await fetch(`/api/key-field/${encodeURIComponent(id)}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!view.isConnected) return;
+      if (!res.ok || data.ok !== true || typeof data.value !== "string") {
+        pre.textContent = res.status === 404 ? t("keyField.unavailable") : t("keyField.failed"); return;
+      }
+      pre.textContent = data.value;
+      const copy = document.createElement("button"); copy.type = "button"; copy.className = "key-field-copy"; copy.textContent = t("keyField.copy");
+      copy.addEventListener("click", async () => { copy.textContent = await copyPlainText(pre.textContent, view) ? t("keyField.copied") : t("keyField.notCopied"); });
+      view.append(copy);
+    } catch { if (view.isConnected) pre.textContent = t("keyField.failed"); }
+  }
+
   let lastSentText = "";
   let lastSentTime = 0;
   let messageSending = false;
@@ -2219,7 +2318,7 @@
   let pendingTextSend = null;
 
   function forgetEditedMessage() {
-    if (pendingTextSend && (pendingTextSend.draft !== inputEl.value || pendingTextSend.replyId !== (replyTo?.id || ""))) {
+    if (pendingTextSend && (pendingTextSend.draft !== inputEl.value || pendingTextSend.keyField !== keyFieldInput.value || pendingTextSend.replyId !== (replyTo?.id || ""))) {
       pendingTextSend = null;
     }
   }
@@ -2320,26 +2419,32 @@
       return;
     }
 
-    if (!text) return;
+    const keyField = keyFieldRow.hidden ? "" : keyFieldInput.value;
+    if (!text && !keyField) return;
+    if (new TextEncoder().encode(keyField).length > 16384) {
+      window.alert(t("keyField.tooLarge")); return;
+    }
 
     const now = Date.now();
-    if (text === lastSentText && now - lastSentTime < 3000) return;
+    if (!keyField && text === lastSentText && now - lastSentTime < 3000) return;
     const sentReplyTo = replyTo;
-    forgetEditedMessage();
+    if (pendingTextSend && (pendingTextSend.text !== text || pendingTextSend.keyField !== keyField || pendingTextSend.replyId !== (sentReplyTo?.id || ""))) pendingTextSend = null;
     if (!pendingTextSend) {
       const random = typeof crypto === "undefined" ? null : crypto;
       const clientId = random?.randomUUID?.() || (random?.getRandomValues
         ? Array.from(random.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
         : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`);
-      pendingTextSend = { clientId, draft, replyId: sentReplyTo?.id || "" };
+      pendingTextSend = { clientId, draft, text, keyField, replyId: sentReplyTo?.id || "" };
     }
     const sentAttempt = pendingTextSend;
+    setKeyFieldOpen(false);
+    setPlusOpen(false);
     messageSending = true;
     sendBtn.disabled = true;
     try { localStorage.setItem(DRAFT_KEY, draft); } catch {}
 
     try {
-      const body = JSON.stringify({ text, client_id: sentAttempt.clientId, ...(sentReplyTo ? { reply_to: sentReplyTo } : {}) });
+      const body = JSON.stringify({ text, client_id: sentAttempt.clientId, ...(keyField ? { key_field: keyField } : {}), ...(sentReplyTo ? { reply_to: sentReplyTo } : {}) });
       let res;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt) await new Promise(resolve => setTimeout(resolve, 500 * attempt));
@@ -2357,7 +2462,9 @@
       }
       const data = await res.json();
       if (!res.ok || data?.ok !== true || typeof data.id !== "string" || !data.id || data.blocked) {
-        throw new Error("Send not confirmed");
+        const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid"].includes(data?.code) ? data.code : "chat.sendFailed";
+        if (code !== "chat.sendFailed" && pendingTextSend === sentAttempt) pendingTextSend = null;
+        throw new Error(code);
       }
       if (pendingTextSend === sentAttempt) pendingTextSend = null;
       lastSentText = text;
@@ -2371,10 +2478,13 @@
         replyTo = null;
         hideReplyBar();
       }
-      addMessage("user", text, new Date().toISOString(), data.id, undefined, undefined, undefined, sentReplyTo);
-    } catch {
-      // The composer stays intact until confirmation, including its reply target.
-      window.alert(t("chat.sendFailed"));
+      addMessage("user", typeof data.text === "string" ? data.text : text, new Date().toISOString(), data.id, undefined, undefined, undefined, sentReplyTo);
+    } catch (error) {
+      // Never replace a new value entered while this request was in flight.
+      if (keyField && !keyFieldInput.value) { setKeyFieldOpen(true); keyFieldInput.value = keyField; keyFieldInput.style.height = "auto"; keyFieldInput.style.height = Math.min(keyFieldInput.scrollHeight, 96) + "px"; }
+      restoreCaption();
+      const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid"].includes(error?.message) ? error.message : "chat.sendFailed";
+      window.alert(code === "chat.sendFailed" ? t("chat.sendFailed") : t(code));
     } finally {
       messageSending = false;
       sendBtn.disabled = false;
@@ -3551,7 +3661,7 @@
   let uploadsInFlight = 0;
   let reloadWaitTimer = null;
   function reloadWouldLoseWork() {
-    return pendingImages.length > 0 || uploadsInFlight > 0 || isRecording || isStarting || isTranscribing;
+    return !!keyFieldInput.value || messageSending || pendingImages.length > 0 || uploadsInFlight > 0 || isRecording || isStarting || isTranscribing;
   }
   function reloadForVersion(version) {
     if (reloadWouldLoseWork()) {
@@ -4341,7 +4451,7 @@
         await navigator.serviceWorker.register("/sw.js");
         navigator.serviceWorker.addEventListener("message", (e) => {
           if (e.data && e.data.type === "reload") {
-            window.location.reload();
+            reloadForVersion(I18N.version);
           }
         });
       } catch (err) {

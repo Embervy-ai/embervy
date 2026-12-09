@@ -1,4 +1,31 @@
 import { afterAll, expect, test } from "bun:test";
+import { ROOT_OWNER } from "../scripts/house-scope";
+
+test("fact collection binds the owner and queries only that user's services", () => {
+  const home = fixture();
+  writeFileSync(join(home, "bin/systemctl"), `#!/bin/bash
+printf '%s\\n' "$*" >> "${home}/unit-queries"
+printf '%s|%s|%s\\n' "$HOME" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "${home}/unit-environment"
+printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n'
+`, { mode: 0o755 });
+  const path = process.env.PATH, mode = process.env.EMBERVY_SYSTEMD_SCOPE;
+  const owner = { user: "embervy-sample", home: "/home/embervy-sample", uid: 1001, scope: "user" as const };
+  try {
+    process.env.PATH = `${home}/bin:${path}`;
+    process.env.EMBERVY_SYSTEMD_SCOPE = "system";
+    const sandbox = collectFacts(home, { owner }).facts;
+    expect(sandbox.owner).toEqual(owner);
+    expect(readFileSync(join(home, "unit-queries"), "utf8").trim().split("\n").every(line => line.startsWith("--user show "))).toBe(true);
+    expect(readFileSync(join(home, "unit-environment"), "utf8")).toContain("/home/embervy-sample|/run/user/1001|unix:path=/run/user/1001/bus");
+    process.env.EMBERVY_SYSTEMD_SCOPE = "user";
+    const resident = collectFacts(home, { owner: ROOT_OWNER, queryUnits: false }).facts;
+    expect(resident.owner).toEqual(ROOT_OWNER);
+    expect(renderHandbook(handbookVars(resident), resident.harness)).not.toContain("## You run in a sandbox");
+  } finally {
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
+    if (mode === undefined) delete process.env.EMBERVY_SYSTEMD_SCOPE; else process.env.EMBERVY_SYSTEMD_SCOPE = mode;
+  }
+});
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

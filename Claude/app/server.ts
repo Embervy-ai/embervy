@@ -2,6 +2,7 @@
 // Serves the web app and exchanges messages with the agent over HTTP, WebSocket and inbox files.
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, watchFile, unlinkSync, renameSync, statSync, openSync, closeSync } from "node:fs";
 import { deliverUnlessFirstStart } from "./first-start-guard";
+import { SafeSharedFiles, validSharedFilename } from "./safe-shared-file";
 import { paneHasClaude } from "./pane-claude";
 import { ApprovalSettingsStore, approvalChange, proposedSettings, loosens, type ApprovalSettings } from "./approval-settings";
 import { houseFeatureDefaults } from "./feature-defaults";
@@ -22,6 +23,8 @@ import { Hono } from "hono";
 import { boundedRequest, REQUEST_BODY_MAX } from "./request-body";
 import { JsonlHistory } from "./jsonl-history";
 import { KeptStore, KeptError, keptAudioUrl } from "./kept";
+import { putKeyField, getKeyField, dropKeyField, textWithMark, pruneKeyFields, KEY_FIELD_MAX_BYTES } from "../../shared/scripts/key-field-store";
+import { appDataDirectory, keyFieldDirectory } from "../../shared/scripts/key-field-dir";
 import { applyDoctorMutes, parseDoctorMutes, pruneDoctorMutes, rawDoctorStatus, validDoctorId, doctorRegressed, DOCTOR_MUTE_MS, type DoctorMutes } from "./doctor-mute";
 import { serveStatic } from "hono/bun";
 import { checkEmailBlacklist } from "./config/email-blacklist";
@@ -142,7 +145,9 @@ async function markSentOrFailed(id: string, result: MailSendResult): Promise<voi
 const APP_DIR = import.meta.dir;
 const PUBLIC_DIR = join(APP_DIR, "public");
 const S = (key: string, vars?: Record<string, string | number>) => translate(loadStrings().strings, key, vars);
-const DATA_DIR = envValue("EMBERVY_APP_DATA_DIR") || join(APP_DIR, "data");
+const DATA_DIR = appDataDirectory();
+const KEY_FIELD_DIR = keyFieldDirectory();
+pruneKeyFields(KEY_FIELD_DIR);
 const IMAGES_DIR = join(DATA_DIR, "images");
 const INBOX = join(DATA_DIR, "inbox.jsonl");
 const OUTBOX = join(DATA_DIR, "outbox.jsonl");
@@ -237,6 +242,7 @@ const ACTIVITY_FLIGHT_MAX_EVENTS = 200;
 const ENV_FILE = join(APP_DIR, ".env");
 
 mkdirSync(DATA_DIR, { recursive: true });
+const sharedFiles = new SafeSharedFiles(DATA_DIR);
 mkdirSync(IMAGES_DIR, { recursive: true });
 
 const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || "";
@@ -996,6 +1002,12 @@ app.use("*", async (c, publicNext) => {
     return next();
   }
 
+  if (path === "/api/key-field" || path.startsWith("/api/key-field/")) {
+    c.header("Cache-Control", "private, no-store");
+    if (!await isHumanSession(c)) return c.json({ error: "unauthorized" }, 401);
+    return next();
+  }
+
   // Kept belongs to the person, even in local/dev mode; the agent has only an append door.
   if (path === "/api/kept" || path.startsWith("/api/kept/")) {
     if (!await isHumanSession(c)) return c.json({ error: S("kept.unauthorized") }, 401);
@@ -1304,19 +1316,27 @@ async function deliverChatMessage(msg: { id: string; text: string; ts: string; t
 const TEXT_CLIENT_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const TEXT_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const TEXT_REPLAY_MAX = 2048;
-type TextAnswer = { id: string; blocked?: string };
+type TextAnswer = { id: string; blocked?: string; text?: string };
 const textReplays = new Map<string, { expires: number; result: Promise<TextAnswer> }>();
 
-async function acceptTextMessage(text: string, replyTo: ReturnType<typeof cleanReplyTo>, rawClientId: unknown): Promise<TextAnswer> {
+async function acceptTextMessage(text: string, replyTo: ReturnType<typeof cleanReplyTo>, rawClientId: unknown, keyField?: string): Promise<TextAnswer> {
   const clientId = !text.startsWith("/") && typeof rawClientId === "string"
     && rawClientId.length <= 64 && TEXT_CLIENT_ID_RE.test(rawClientId) ? rawClientId : "";
   const store = async (): Promise<TextAnswer> => {
+    const keyId = keyField ? putKeyField(KEY_FIELD_DIR, keyField) : null;
+    const sentText = keyId ? textWithMark(text, keyId) : text;
     const msg = {
-      id: generateId(), text, ts: new Date().toISOString(), type: "text",
+      id: generateId(), text: sentText, ts: new Date().toISOString(), type: "text",
       ...(replyTo ? { reply_to: replyTo } : {}),
     };
-    const delivered = await deliverChatMessage(msg);
-    return { id: msg.id, ...(delivered ? {} : { blocked: "first-start" }) };
+    try {
+      const delivered = await deliverChatMessage(msg);
+      if (!delivered && keyId) dropKeyField(KEY_FIELD_DIR, keyId);
+      return { id: msg.id, ...(keyId ? { text: sentText } : {}), ...(delivered ? {} : { blocked: "first-start" }) };
+    } catch (error) {
+      if (keyId) dropKeyField(KEY_FIELD_DIR, keyId);
+      throw error;
+    }
   };
   if (!clientId) return store();
 
@@ -1345,8 +1365,12 @@ async function acceptTextMessage(text: string, replyTo: ReturnType<typeof cleanR
 
 app.post("/api/message", async (c) => {
   const body = await c.req.json();
-  const text = body.text?.trim().replace(/^\/cut(?=\s|$)/, "/respawn");
-  if (!text) return c.json({ error: "text required" }, 400);
+  const text = typeof body?.text === "string" ? body.text.trim().replace(/^\/cut(?=\s|$)/, "/respawn") : "";
+  const keyField = body?.key_field;
+  if (keyField !== undefined && (typeof keyField !== "string" || !keyField.replace(/(?:\r\n|\n|\r)$/, "").length)) return c.json({ error: S("keyField.invalid"), code: "keyField.invalid" }, 400);
+  if (keyField !== undefined && text.startsWith("/")) return c.json({ error: S("keyField.command"), code: "keyField.command" }, 400);
+  if (keyField !== undefined && Buffer.byteLength(keyField, "utf8") > KEY_FIELD_MAX_BYTES) return c.json({ error: S("keyField.tooLarge"), code: "keyField.tooLarge" }, 413);
+  if (!text && !keyField) return c.json({ error: "text required" }, 400);
 
   // Slash commands are answered here and never reach the agent.
   if (text.startsWith("/")) {
@@ -1381,7 +1405,7 @@ app.post("/api/message", async (c) => {
   // The quoted id lands in an attribute on the page: only a safe one is kept.
   const replyTo = cleanReplyTo(body.reply_to);
 
-  const answer = await acceptTextMessage(text, replyTo, body.client_id);
+  const answer = await acceptTextMessage(text, replyTo, body.client_id, keyField);
   return c.json({ ok: true, ...answer });
 });
 
@@ -1421,7 +1445,7 @@ async function handleGptModelSwitch(args: string): Promise<string> {
   const port = process.env.GPT_ADAPTER_PORT || "3041";
   const substrate = envValue("EMBERVY_BACKEND") || envValue("EMBERVY_SUBSTRATE") || "";
   if (substrate !== "gpt") return S("model.onlyGpt");
-  const current = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json()).then((d: any) => d.model).catch(() => "unreachable");
+  const current = await fetch(`http://127.0.0.1:${port}/health`, { headers: process.env.GPT_ADAPTER_TOKEN ? { Authorization: `Bearer ${process.env.GPT_ADAPTER_TOKEN}` } : {} }).then((r) => r.json()).then((d: any) => d.model).catch(() => "unreachable");
   const want = args.trim().toLowerCase();
   if (!want) return S("model.current", { model: current });
   const target = GPT_MODELS[want];
@@ -1445,7 +1469,7 @@ async function handleGptModelSwitch(args: string): Promise<string> {
     });
     for (let i = 0; i < 12; i++) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json()).then((d: any) => d.ok && d.model === target).catch(() => false);
+      const ok = await fetch(`http://127.0.0.1:${port}/health`, { headers: process.env.GPT_ADAPTER_TOKEN ? { Authorization: `Bearer ${process.env.GPT_ADAPTER_TOKEN}` } : {} }).then((r) => r.json()).then((d: any) => d.ok && d.model === target).catch(() => false);
       if (ok) return S("model.switched", { model: target });
     }
     return S("model.unconfirmed", { model: target });
@@ -1853,7 +1877,7 @@ app.get("/api/gpt-model", async (c) => {
   const substrate = envValue("EMBERVY_BACKEND") || envValue("EMBERVY_SUBSTRATE") || "claude";
   if (substrate !== "gpt") return c.json({ substrate });
   const port = process.env.GPT_ADAPTER_PORT || "3041";
-  const model = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json()).then((d: any) => d.model).catch(() => null);
+  const model = await fetch(`http://127.0.0.1:${port}/health`, { headers: process.env.GPT_ADAPTER_TOKEN ? { Authorization: `Bearer ${process.env.GPT_ADAPTER_TOKEN}` } : {} }).then((r) => r.json()).then((d: any) => d.model).catch(() => null);
   return c.json({ substrate, model });
 });
 
@@ -2272,14 +2296,14 @@ app.get("/share/:filename", async (c) => {
   // these characters is legal in our file names.
   filename = filename.replace(/[*_)>\]"'.,]+$/, "");
   // Reject traversal and control characters before file access to avoid exposing filesystem errors.
-  if (filename.includes("/") || filename.includes("..") || filename.startsWith(".") || /[\u0000-\u001f\u007f-\u009f]/.test(filename)) {
+  if (!validSharedFilename(filename)) {
     return c.json({ error: "bad filename" }, 400);
   }
-  const filepath = join(DATA_DIR, "shared", filename);
-  const file = Bun.file(filepath);
-  // Bun.file is lazy — check existence here so a missing file returns a clean
-  // 404 instead of an ENOENT crash page that leaks the absolute server path.
-  if (!(await file.exists())) {
+  // Validate through an opened handle in the current no-follow shared directory.
+  // Serve a lazy file anchored to that directory for streaming and byte ranges;
+  // a replaced real shared directory is rebound, while symlinks remain rejected.
+  const file = await sharedFiles.read(filename);
+  if (!file) {
     return c.json({ error: "not found" }, 404);
   }
   const raw = c.req.query("raw");
@@ -3388,6 +3412,12 @@ app.get("/api/terminal/history", async (c) => {
 });
 
 // Kept messages: the person's own list of copies. Routes sit apart from the chat history routes.
+app.get("/api/key-field/:id", (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const value = getKeyField(KEY_FIELD_DIR, c.req.param("id"));
+  return value === null ? c.json({ error: S("keyField.unavailable") }, 404) : c.json({ ok: true, value });
+});
+
 const keptStore = new KeptStore(join(DATA_DIR, "kept.json"));
 function keptFailure(c: any, error: unknown) {
   const code = error instanceof KeptError ? error.code : "storage";
@@ -3612,6 +3642,10 @@ const server = Bun.serve({
           } catch (error) {
             sendToClient(ws, JSON.stringify({ type: "terminal-input-error", ...(Number.isInteger(data.request_id) ? { request_id: data.request_id } : {}), error: error instanceof Error ? error.message : "invalid terminal input" }));
           }
+          return;
+        }
+        if (data.type === "message" && Object.hasOwn(data, "key_field")) {
+          sendToClient(ws, JSON.stringify({ type: "error", error: "key_field requires POST /api/message" }));
           return;
         }
         if (data.type === "message" && data.text?.trim()) {

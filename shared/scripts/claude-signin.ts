@@ -2,6 +2,7 @@
 // The CLI handles credentials so the browser never receives tokens.
 
 import { tmuxCommand } from "./house-runtime";
+import { accessSync, constants, statSync } from "node:fs";
 import { parseEnv } from "./env-file";
 
 export type ClaudeAuthState = { state: "expired" | "ok"; config_dir: string | null };
@@ -23,11 +24,23 @@ export function claudeProfile(brain: boolean, state: ClaudeAuthState | null, env
 }
 
 export interface Runner {
+  userServices?: boolean;
   run(cmd: string[], opts?: { timeoutMs?: number; stdin?: string }): Promise<{ code: number; out: string }>;
 }
 type Target = Runner;
 
+export function hasUserManager(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.EMBERVY_SYSTEMD_SCOPE) return env.EMBERVY_SYSTEMD_SCOPE === "user";
+  if (!env.XDG_RUNTIME_DIR) return false;
+  try {
+    const socket = `${env.XDG_RUNTIME_DIR}/systemd/private`;
+    accessSync(socket, constants.R_OK | constants.W_OK);
+    return statSync(socket).isSocket();
+  } catch { return false; }
+}
+
 export const localRunner: Runner = {
+  userServices: typeof process.getuid === "function" && process.getuid() !== 0 && hasUserManager(),
   async run(cmd, opts) {
     const p = Bun.spawn(cmd, { stdin: opts?.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin), stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => p.kill(), opts?.timeoutMs ?? 60_000);
@@ -103,11 +116,17 @@ export async function startClaudeSignIn(t: Target, wait: Wait = {}): Promise<{ o
   const pollMs = wait.pollMs ?? 500;
   const timeoutMs = wait.timeoutMs ?? 30_000;
   await t.run([...TMUX, "kill-session", "-t", CLAUDE_LOGIN_SESSION], { timeoutMs: 15_000 });
+  // Type=forking keeps tmux's daemon in a user-manager service after its client exits.
+  // new-session -D is NOT foreground-server mode (it detaches other clients).
   // Width prevents URL wrapping; the trailing sleep keeps the result available for polling.
-  const started = await t.run([
+  const login = [
     ...TMUX, "new-session", "-d", "-s", CLAUDE_LOGIN_SESSION, "-x", "400", "-y", "50",
     "bash", "-c", `${profileCommand("claude auth login --claudeai", wait.configDir)}; sleep 900`,
-  ], { timeoutMs: 20_000 });
+  ];
+  // The inner user-manager start is a second systemd argument-expansion boundary.
+  const started = await t.run(t.userServices
+    ? ["systemd-run", "--user", "--collect", "--service-type=forking", "--setenv=PATH", "--setenv=TMUX_TMPDIR", "--", ...login.map(arg => arg.replaceAll("$", "$$$$"))]
+    : login, { timeoutMs: 20_000 });
   if (started.code !== 0) return { ok: false, error: "startFailed" };
   let last = "";
   for (let waited = 0; waited <= timeoutMs; waited += pollMs) {

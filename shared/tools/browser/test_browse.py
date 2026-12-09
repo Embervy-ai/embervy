@@ -557,7 +557,9 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
                 pass
         await self.proxy.stop()
 
-    async def request(self, request):
+    async def request(self, request, authenticated=True):
+        if authenticated:
+            request = request.replace("\r\n\r\n", "\r\nProxy-Authorization: " + self.proxy.authorization + "\r\n\r\n", 1)
         import asyncio
         reader, writer = await asyncio.open_connection("127.0.0.1", self.proxy.port)
         self.writers.append(writer)
@@ -569,6 +571,18 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         import asyncio
         reader, _ = await self.request(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
         return await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+
+    async def test_proxy_requires_private_credentials(self):
+        import asyncio
+        for header in ("", "Proxy-Authorization: Basic wrong\r\n"):
+            reader, _ = await self.request("CONNECT example.test:443 HTTP/1.1\r\n" + header + "\r\n", authenticated=False)
+            response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+            self.assertIn(b"407", response)
+            self.assertNotIn(self.proxy.token.encode(), response)
+        self.assertEqual(self.connections, [])
+        self.addresses = ["8.8.8.8"]
+        self.assertIn(b"200", await self.status("example.test:443"))
+        self.assertFalse(any(self.proxy.token in message for message in self.logs))
 
     async def test_private_dns_and_mixed_answers_are_refused(self):
         for answers in (["127.0.0.1"], ["8.8.8.8", "::1"], []):

@@ -123,7 +123,7 @@ const DEFAULTS = {
   speechLang: "",            
   speechSend: true,          
   // The installer's choices are the defaults; a saved device choice wins.
-  features: { doctor: true, voice: true, whisper: true, games: true, notes: true, terminal_panel: true, terminal_input: false, photos: true, files: true, push: true, ...(window.embervyHouseFeatures || {}) },
+  features: { key_field: true, doctor: true, voice: true, whisper: true, games: true, notes: true, terminal_panel: true, terminal_input: false, photos: true, files: true, push: true, ...(window.embervyHouseFeatures || {}) },
 };
 
 function load() {
@@ -219,6 +219,7 @@ $("agent-alpha-val").textContent = s.agentAlpha + "%";
 $("title-text").value = s.titleText;
 $("title-font").value = s.titleFont;
 $("title-color").value = s.titleColor;
+$("feature-key-field").checked = s.features.key_field !== false;
 $("feature-doctor").checked = s.features.doctor;
 $("feature-voice").checked = s.features.voice;
 $("feature-whisper").checked = s.features.whisper;
@@ -474,6 +475,7 @@ $("save-btn").addEventListener("click", async () => {
     speechLang: $("speech-lang").value,
     speechSend: $("speech-send").checked,
     features: {
+      key_field: $("feature-key-field").checked,
       doctor: $("feature-doctor").checked,
       voice: $("feature-voice").checked,
       whisper: $("feature-whisper").checked,

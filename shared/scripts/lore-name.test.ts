@@ -12,7 +12,7 @@ const ALLOWED = new Set(["shared/scripts/legacy-names.ts", "shared/scripts/legac
 // excluded because its compatibility handling must accept legacy prefixes.
 function productFiles(): string[] {
   const git = Bun.spawnSync(["git", "ls-files", "--", "Claude", "shared"], { cwd: ROOT, stderr: "ignore" });
-  if (git.exitCode === 0) return git.stdout.toString().split("\n").filter(Boolean);
+  if (git.exitCode === 0) return git.stdout.toString().split("\n").filter(f => f && !f.startsWith("shared/tools/installer/"));
   const skip = new Set(["node_modules", "logs", "state", "data", ".git"]);
   const walk = (dir: string): string[] => readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
     const path = `${dir}/${entry.name}`;

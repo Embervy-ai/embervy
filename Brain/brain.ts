@@ -952,7 +952,7 @@ function syncResidentLiveView(): void {
 
 const taskRegistry = new TaskRegistry(join(STATE_DIR, "resident-tasks.json"), (task, opts) => {
   syncResidentLiveView();
-  queue.push({ kind: "internal", source: "internal", text: `[task] ${buildCompletionMessage(task, opts)}` });
+  queue.push({ kind: "internal", source: "internal", text: `[task] ${buildCompletionMessage(task, opts)}`, skipInlet: true });
   logEvent({ type: "task_done_announced", id: task.id, label: task.label, exit: task.exit });
   setTimeout(() => { if (shutdownState) void processQueue(shutdownState); }, 0);
   return true;
@@ -3487,7 +3487,7 @@ function adapterListener(port: number): number {
 }
 async function probeGptAdapter(origin: string, timeoutMs: number): Promise<AdapterProbe> {
   try {
-    const response = await fetch(`${origin}/health`, { redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetch(`${origin}/health`, { headers: process.env.GPT_ADAPTER_TOKEN ? { Authorization: `Bearer ${process.env.GPT_ADAPTER_TOKEN}` } : {}, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     return { kind: "health", httpOk: response.ok, data: await response.json().catch(() => null) };
   } catch {
     // Timeout, TLS/HTTP errors etc. do not prove a free port. Socket-table
@@ -3521,7 +3521,8 @@ export async function verifyGptAdapter(state: Pick<RuntimeState, "gptAdapterVeri
 
 function systemdCall(command: "systemctl" | "systemd-run", args: string[], env: Record<string, string | undefined> = process.env) {
   try {
-    return Bun.spawnSync([command, ...args], { env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10000 });
+    const scoped = env.BRAIN_SYSTEMD_SCOPE === "user" ? ["--user", ...args.filter(arg => arg !== "--system")] : args;
+    return Bun.spawnSync([command, ...scoped], { env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10000 });
   } catch { throw new Error(tr("systemd unavailable (systemctl/systemd-run or system bus missing) — no intervention")); }
 }
 async function requireAdapterSystemd(env: Record<string, string | undefined> = process.env): Promise<void> {

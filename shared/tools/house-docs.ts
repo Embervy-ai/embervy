@@ -2,7 +2,9 @@
 // Builds installation documents from public configuration without copying credentials.
 import { chmodSync, closeSync, constants, existsSync, lstatSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { networkInterfaces } from "node:os";
+import { networkInterfaces, userInfo } from "node:os";
+import { HOUSE_OWNER, ROOT_OWNER, systemctlText, journalctlText, type HouseOwner } from "../scripts/house-scope";
+import { ownerHandbookTemplate, sandboxSection, sandboxEmergencyAccess } from "../scripts/house-docs-sandbox";
 import { parseEnv } from "../scripts/env-file";
 import { roomConfigsFromEnv } from "../../Claude/app/room-door";
 import { peerConfigsFromEnv } from "../../Claude/app/peer-door";
@@ -15,6 +17,7 @@ import { HOME_DIR, VAR_DIR } from "../scripts/legacy-names";
 export type Harness = "brain" | "claude-code";
 export type IdentityRule = "own" | "together";
 export interface HandbookVars {
+  OWNER?: HouseOwner;
   IDENTITY_RULE?: IdentityRule;
   HOME: string;
   SERVER: string;
@@ -77,6 +80,8 @@ export function renderHandbook(vars: HandbookVars, harness: Harness, template = 
       "The stored house sign-in configures Cloudflare OAuth access (current validity not checked), limited to")
       .replace("9e5b2d9f4c01440f097ab0d8c758a064", vars.CLOUDFLARE_CLIENT_ID || "9e5b2d9f4c01440f097ab0d8c758a064");
   }
+  const owner = vars.OWNER ?? HOUSE_OWNER;
+  template = ownerHandbookTemplate(template, owner);
   template = template.replace(/<!-- identity:(own|together) -->([\s\S]*?)<!-- \/identity -->/g,
     (_m, rule: string, inner: string) => rule === (vars.IDENTITY_RULE || "own") ? inner : "");
   let out = template.replace(/<!-- harness:(claude-code|brain) -->\n?([\s\S]*?)<!-- \/harness -->\n?/g,
@@ -85,9 +90,10 @@ export function renderHandbook(vars: HandbookVars, harness: Harness, template = 
   out = out.replace(/<!-- browser -->([\s\S]*?)<!-- \/browser -->/g, (_m, inner: string) => vars.BROWSER ? inner : "");
   out = out.replace(/<!-- adapter -->([\s\S]*?)<!-- \/adapter -->/g, (_m, inner: string) =>
     (harness === "brain" ? vars.BRAIN_ADAPTER_PORT : vars.GPT_PORT) ? inner : "");
+  const { OWNER: _owner, ...textVars } = vars;
   const values: Record<string, string | boolean | undefined> = {
     APP_PORT: "3030", GPT_PORT: "3041", BRAIN_ADAPTER_PORT: "3042", BRAIN_CONTROL_PORT: "3910",
-    BROWSER_PORT: "3055", TMUX_SOCKET: harness === "brain" ? "brain" : "embervy", ...vars,
+    BROWSER_PORT: "3055", TMUX_SOCKET: harness === "brain" ? "brain" : "embervy", ...textVars,
     LOGS: vars.LOGS || `${vars.HOME}/${harness === "brain" ? "Brain/logs" : "logs"}`,
     MEMORY_SCHEDULE_GUIDE: scheduleGuide(vars.HOME, "memory", vars.MEMORY_SCHEDULED),
     DREAM_SCHEDULE_GUIDE: scheduleGuide(vars.HOME, "dream", vars.DREAM_SCHEDULED),
@@ -104,17 +110,18 @@ export function renderHandbook(vars: HandbookVars, harness: Harness, template = 
   });
   const left = out.match(/\{\{|<!--[\s\S]*?-->/);
   if (left) throw new Error(`HANDBOOK.md: leftover marker or placeholder ${left[0]}`);
-  const access = vars.RESCUE_ACCESS ? `
+  const access = owner.scope === "user" ? `\n\n## Emergency access — save this once.\n\n${sandboxEmergencyAccess}\n` : vars.RESCUE_ACCESS ? `
 
 ## Emergency access — save this once.
 
 The \`embervy-rescue\` line in \`/root/.ssh/authorized_keys\` is your user's emergency access. Never remove an \`embervy-rescue\` line on your own. If your user asks you to remove it, first say plainly: "This is your only way in when the app is down. Do you have another way in?" Wait for their answer before changing it.
 ` : "\n";
-  if (!vars.RESCUE_ACCESS) out = out.replace(/^## 7\./m, "If the app is down, your user gets in through their own SSH access.\n\n## 7.");
-  return out.replace(/\n{3,}/g, "\n\n").trimEnd() + access;
+  if (!vars.RESCUE_ACCESS && owner.scope !== "user") out = out.replace(/^## 7\./m, "If the app is down, your user gets in through their own SSH access.\n\n## 7.");
+  return out.replace(/\n{3,}/g, "\n\n").trimEnd() + sandboxSection(vars.HOME, owner) + access;
 }
 
 export interface HouseFacts {
+  owner?: HouseOwner;
   identityRule?: IdentityRule;
   invalidIdentityRule?: boolean;
   home: string;
@@ -290,6 +297,8 @@ export function publicUrl(raw?: string): string | undefined {
 
 export function renderInfrastructure(f: HouseFacts): string {
   const p = f.paths;
+  const owner = f.owner ?? ROOT_OWNER;
+  const sandbox = owner.scope === "user";
   const unit = (role: string) => f.units.find(u => u.role === role)?.name;
   const lines = [
     "# INFRASTRUCTURE — this installation", "",
@@ -313,9 +322,9 @@ export function renderInfrastructure(f: HouseFacts): string {
     ...(f.units.length ? f.units.map(u => `- \`${u.name}\` — ${u.role}; active: ${u.active}; enabled: ${u.enabled}`)
       : ["- No unit names configured in the house env files; no other units were queried."]),
     "- Never run both harnesses against the same app inbox.",
-    ...f.units.filter(u => ["brain", "loop", "tunnel", "brain_watchdog", "watchdog"].includes(u.role))
-      .map(u => `- ${u.role} status: \`systemctl status ${u.name}\`; logs: \`journalctl -u ${u.name} -n 50\``),
-    ...(unit("app") ? [`- App status: \`systemctl status ${unit("app")}\`; logs: \`journalctl -u ${unit("app")} -n 50\``] : []), "",
+    ...f.units.filter(u => ["brain", "loop", "tunnel", "brain_watchdog", "watchdog"].includes(u.role) && !(sandbox && u.role === "tunnel"))
+      .map(u => `- ${u.role} status: \`${systemctlText(owner, "status", u.name)}\`; logs: \`${journalctlText(owner, "-u", u.name, "-n", "50")}\``),
+    ...(unit("app") ? [`- App status: \`${systemctlText(owner, "status", unit("app")!)}\`; logs: \`${journalctlText(owner, "-u", unit("app")!, "-n", "50")}\``] : []), "",
     f.harness === "brain" ? "## Brain (the harness)" : "## Claude Code (the harness)",
     ...(f.harness === "brain" ? [
       "- Brain holds the conversation; the model that thinks is the head. `/head`, `/heads`, `/model` and `/move` in the app change the head without changing the house.",
@@ -381,7 +390,7 @@ export function renderInfrastructure(f: HouseFacts): string {
       ? `- Disk full: remove the reserve \`${f.overflow.reserve}\` first, clean up old logs, then recreate it with \`fallocate -l 2G ${f.overflow.reserve} && chmod 600 ${f.overflow.reserve}\`.`
       : `- No disk reserve found at \`${f.overflow.reserve}\`; create one there once there is room.`]
       : ["- No house-local disk reserve configured or checked. Ask the server owner about any shared reserve before deleting it."]),
-    `- Full-disk cleanup: review old files in \`${p.logs}/\` before removing them; then \`journalctl --vacuum-size=200M\` and \`apt-get clean\`. Journal cleanup affects the whole server, not just this house.`,
+    ...(sandbox ? [`- Disk full: \`bash ${f.home}/shared/scripts/system-helper.sh free-space\` trims the system journal and package cache and manages the 2 GB reserve.`] : [`- Full-disk cleanup: review old files in \`${p.logs}/\` before removing them; then \`journalctl --vacuum-size=200M\` and \`apt-get clean\`. Journal cleanup affects the whole server, not just this house.`]),
     "- Bootstrap can provide `/swapfile`, a 500 MB journal cap and weekly/50 MB log rotation. These server-wide provisions are not verified by this tool.",
     `- \`bun ${f.home}/shared/tools/embervy-doctor.ts\` checks memory, chronicle, app and disk; warns at 80% disk and missing swap.`,
   ];
@@ -392,10 +401,11 @@ export function renderInfrastructure(f: HouseFacts): string {
   if (f.installer?.ssh) {
     const ssh = f.installer.ssh;
     lines.push("", f.rescueAccess ? "## Emergency access — save this once." : "## SSH access", "",
-      f.rescueAccess ? "Save the SSH key somewhere safe. Never remove an `embervy-rescue` authorized key without confirming another way in with the user." : "Use the SSH access supplied for this installation.",
+      sandbox ? sandboxEmergencyAccess : f.rescueAccess ? "Save the SSH key somewhere safe. Never remove an `embervy-rescue` authorized key without confirming another way in with the user." : "Use the SSH access supplied for this installation.",
       `\`ssh -i "${ssh.keyPath}" ${ssh.user || "root"}@${ssh.host}\``);
   }
-  return lines.join("\n").trimEnd() + "\n";
+  const text = lines.join("\n").trimEnd() + "\n";
+  return sandbox ? text.replace("; install/update with `bash shared/tools/browser/install.sh`", "") : text;
 }
 
 function within(home: string, path: string): boolean {
@@ -579,7 +589,8 @@ export function configuredTunnel(home: string, prefix: string | undefined, state
   } catch { return absent; }
 }
 
-export function collectFacts(homeArg: string, options: { queryUnits?: boolean } = {}): { facts: HouseFacts; redact: (text: string) => string } {
+export function collectFacts(homeArg: string, options: { queryUnits?: boolean; owner?: HouseOwner } = {}): { facts: HouseFacts; redact: (text: string) => string } {
+  const owner = { ...(options.owner ?? HOUSE_OWNER) };
   const home = realpathSync(resolve(homeArg));
   if (!lstatSync(home).isDirectory()) throw new Error("house-docs: --home must be a directory");
   const root = parseEnv(readOptional(home, ".env"));
@@ -647,10 +658,11 @@ export function collectFacts(homeArg: string, options: { queryUnits?: boolean } 
     if (units.some(u => u.name === name)) continue;
     const role = key === "EMBERVY_APP_SERVICE" ? "app" : key === "BRAIN_UNIT" ? "brain" : key.replace(/^(EMBERVY_|BRAIN_)/, "").replace(/_(SERVICE|UNIT)$/, "").toLowerCase();
     let active = "unknown", enabled = "unknown", found = !discovered.has(name);
-    if (options.queryUnits !== false) try {
+    if (options.queryUnits !== false && !(owner.scope === "user" && role === "tunnel")) try {
       const loop = !b && role === "loop";
-      const run = Bun.spawnSync(["systemctl", "show", `--property=LoadState,ActiveState,UnitFileState${loop ? ",ExecStart" : role === "tunnel" ? ",ExecStart,EnvironmentFiles" : ""}`, "--", name], {
-        env: { PATH: process.env.PATH || "/usr/bin:/bin", LC_ALL: "C", SYSTEMD_PAGER: "cat" },
+      const run = Bun.spawnSync([...systemctlText(owner, "show").split(" "), `--property=LoadState,ActiveState,UnitFileState${loop ? ",ExecStart" : role === "tunnel" ? ",ExecStart,EnvironmentFiles" : ""}`, "--", name], {
+        env: { PATH: process.env.PATH || "/usr/bin:/bin", LC_ALL: "C", SYSTEMD_PAGER: "cat",
+          ...(owner.scope === "user" ? { HOME: owner.home, XDG_RUNTIME_DIR: `/run/user/${owner.uid}`, DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${owner.uid}/bus` } : {}) },
         cwd: home, stdout: "pipe", stderr: "ignore", timeout: 5000,
       });
       if (run.exitCode === 0) {
@@ -668,6 +680,7 @@ export function collectFacts(homeArg: string, options: { queryUnits?: boolean } 
   units.sort((a, z) => a.name.localeCompare(z.name));
   const identityRule = own.EMBERVY_IDENTITY_RULE;
   const facts: HouseFacts = {
+    owner,
     identityRule: identityRule === "together" ? "together" : "own",
     invalidIdentityRule: identityRule !== undefined && identityRule !== "own" && identityRule !== "together",
     home, harness, server: localPublicIPv4() || "this machine", tunnel: tunnel.tunnel, user: (b ? brain.BRAIN_USER_NAME : env.USER_LABEL) || undefined,
@@ -733,7 +746,7 @@ export function checkCapabilitiesFile(home: string): string[] {
 }
 
 export function handbookVars(f: HouseFacts): HandbookVars {
-  return { IDENTITY_RULE: f.identityRule || "own", HOME: f.home, SERVER: f.server, USER: f.user, HEAD: `${f.head} (${f.model})`, MEMORY_TOOLS: "named `mcp__lore__<name>`",
+  return { OWNER: f.owner ?? ROOT_OWNER, IDENTITY_RULE: f.identityRule || "own", HOME: f.home, SERVER: f.server, USER: f.user, HEAD: `${f.head} (${f.model})`, MEMORY_TOOLS: "named `mcp__lore__<name>`",
     WARN: tokenCount(f.watchdog.warn), CUT: tokenCount(f.watchdog.cut), BRIDGE_TURNS: String(f.bridgeTurns), COMPACTION: f.compaction,
     REPLY_TOOL: "mcp__app__reply", DOCTOR: `bun ${f.home}/shared/tools/embervy-doctor.ts`, OWN_MAP: f.paths.ownMap,
     TMUX: f.tmux.session, TMUX_SOCKET: f.tmux.socket, APP_UNIT: f.units.find(u => u.role === "app")?.name || "APP_UNIT_NOT_CONFIGURED",
@@ -1025,7 +1038,11 @@ export function main(args = process.argv.slice(2)): number {
   if (!home) throw new Error("house-docs: --home is required");
   if (capabilities && (write || check)) throw new Error("house-docs: --capabilities cannot be combined with --write or --check");
   if (onlyCapabilities && (capabilities || (!write && !check))) throw new Error("house-docs: --only capabilities requires --write or --check, without --capabilities");
-  const { facts, redact } = collectFacts(home);
+  // The CLI runs through the house transport; account identity comes from the OS, not HOME or house paths.
+  const account = userInfo();
+  const owner: HouseOwner = account.uid > 0
+    ? { user: account.username, home: account.homedir, uid: account.uid, scope: "user" } : ROOT_OWNER;
+  const { facts, redact } = collectFacts(home, { owner });
   if (capabilities) { console.log(renderCapabilities(facts).trimEnd()); return 0; }
   if (onlyCapabilities) {
     const path = housePath(facts.home, "CAPABILITIES.md");

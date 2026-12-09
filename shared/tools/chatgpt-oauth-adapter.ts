@@ -5,6 +5,15 @@
  */
 
 import { readFileSync } from "fs";
+import { parseEnv } from "../scripts/env-file";
+import { bearerMatches } from "../scripts/local-service-auth";
+
+// Brain's transient unit carries only a path; never put credentials in unit arguments or snapshots.
+const tokenFile = process.env.GPT_ADAPTER_ENV_FILE;
+const LOCAL_TOKEN = process.env.GPT_ADAPTER_TOKEN || (tokenFile ? (() => {
+  try { return parseEnv(readFileSync(tokenFile, "utf8")).GPT_ADAPTER_TOKEN || ""; }
+  catch { throw new Error("Cannot read adapter environment"); }
+})() : "");
 import { chatgptModels, chatgptRoute, ChatGptRouteError, officialRouteError, OFFICIAL_TOKEN, OFFICIAL_RESOURCE, OFFICIAL_RESPONSES, readOfficialResponse, type ChatGptTokens } from "../scripts/chatgpt-signin";
 import { refreshStoredCredential, writePrivateJson } from "../scripts/credential-store";
 import { homedir } from "os";
@@ -807,6 +816,9 @@ function refused(req: Request): Response | null {
   if (!LOCAL_HOSTS.has((req.headers.get("host") ?? "").toLowerCase())) {
     return Response.json({ error: { message: "this adapter answers only on its own loopback address" } }, { status: 421 });
   }
+  if (LOCAL_TOKEN && !(req.method === "GET" && new URL(req.url).pathname === "/health") && !bearerMatches(req.headers.get("authorization"), LOCAL_TOKEN)) {
+    return Response.json({ error: { message: "unauthorized" } }, { status: 401 });
+  }
   const site = req.headers.get("sec-fetch-site");
   if (req.headers.get("origin") !== null || (site !== null && site !== "none")) {
     return Response.json({ error: { message: "requests from web pages are not accepted" } }, { status: 403 });
@@ -817,6 +829,7 @@ function refused(req: Request): Response | null {
   return null;
 }
 
+if (import.meta.main && !LOCAL_TOKEN) console.warn("[adapter] No local password configured; unprotected against local users.");
 if (import.meta.main) Bun.serve({
   port: PORT,
   hostname: "127.0.0.1",
@@ -826,6 +839,7 @@ if (import.meta.main) Bun.serve({
     const refusal = refused(req);
     if (refusal) return refusal;
     const url = new URL(req.url);
+    if (url.pathname === "/health" && req.method === "GET" && LOCAL_TOKEN && !bearerMatches(req.headers.get("authorization"), LOCAL_TOKEN)) return Response.json({ ok: true });
     if (url.pathname === "/health") return Response.json({ ok: true, ...routeHealth(), backend: "chatgpt-oauth", model: MODEL, identity: IDENTITY, port: PORT, effort: EFFORT || null, verbosity: VERBOSITY || null, reasoning_context: REASONING_CONTEXT || null, reasoning_replay: REPLAY, web_search: WEB_SEARCH, native_web_search: NATIVE_WEB_SEARCH, quota, sticky_sessions: turnState.size, turn_state_recovery: TURN_STATE_RECOVERY ? { rotation_needed: [...recovery.values()].filter((r) => r.rotationNeeded).length, pending: [...recovery.values()].filter((r) => r.pending).length } : null });
 
     let imageTurn = false;

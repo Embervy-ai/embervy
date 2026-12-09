@@ -308,6 +308,7 @@ function messageMenuHarness(voice: boolean) {
   document.activeElement = root;
   const build = new Function("document", "messagesEl", "setTimeout", "clearTimeout", `
     const window = {}, messageIds = new Set(), keptEntries = [];
+    const keyFieldChips = () => {}; // Menu fixture: innerHTML is not parsed into text nodes.
     let lastSeenTs = null;
     const safeMsgId = value => value, safeMediaUrl = value => value;
     const renderMarkdown = value => value, escapeHtml = value => value, escapeAttr = value => value;

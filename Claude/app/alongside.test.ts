@@ -274,7 +274,8 @@ test("production code has no fixed local default-port URLs or fixed house-unit o
       if (/test|node_modules|legacy-names/.test(file)) continue;
       readFileSync(file, "utf8").split("\n").forEach((line, i) => {
         if (/^\s*(#|\/\/|\*)/.test(line)) return;
-        if (/\btmux\b/.test(line) && !["server.ts", "house-runtime.ts", "house-runtime.sh", "start-claude-loop.sh", "loop-wrapper.sh", "loop-dialog.sh", "cache-ping.sh", "brain-loop.sh", "brain-loop-wrapper.sh"].some(name => file.endsWith("/" + name))) {
+        // house-docs-sandbox.ts runs nothing: it writes the handbook's read-only attach command for the socket and session it is given.
+        if (/\btmux\b/.test(line) && !["server.ts", "house-runtime.ts", "house-runtime.sh", "start-claude-loop.sh", "loop-wrapper.sh", "loop-dialog.sh", "cache-ping.sh", "brain-loop.sh", "brain-loop-wrapper.sh", "house-docs-sandbox.ts"].some(name => file.endsWith("/" + name))) {
           issues.push(`${file}:${i + 1}: ${line.trim()}`);
         }
         if (/https?:\/\/(?:localhost|127\.0\.0\.1):(?:3030|3041|3055)(?:[\/"'`])/.test(line)

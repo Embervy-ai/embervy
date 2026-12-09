@@ -448,6 +448,9 @@ test("a permission holds the browser draft until an explicit send after the answ
     const DRAFT_KEY = 'draft', sendBtn = {}, attachmentFeatureEnabled = () => true;
     const hideImagePreview = () => {}, showImagePreview = () => {}, hideReplyBar = () => {}, showReplyBar = () => {};
     const uploadRefusal = () => 'upload refused';
+    const keyFieldRow = { hidden: true }, keyFieldInput = { value: '' };
+    const setKeyFieldOpen = open => { keyFieldRow.hidden = !open; if (!open) keyFieldInput.value = ''; };
+    const setPlusOpen = () => {};
     ${state}
     ${body}
     return sendMessage;
@@ -608,6 +611,7 @@ test("the approval message path uses the same shell but alone attaches message I
     const safeMediaUrl = () => '', safeMsgId = id => id, renderMarkdown = text => text, withMedia = content => content;
     const showTyping = () => {}, workingEl = null, atBottom = () => true, scrollToBottom = () => {};
     const updateApproval = () => {}, refreshApproval = () => {};
+    const keyFieldChips = () => {}; // Card-shell fixture without a text-node DOM.
     ${section('  function renderApprovalCard(', '  function mailApprovalLabel(')}
     ${section('  function addMessage(', '  function addVoiceMessage(')}
     return addMessage;
@@ -701,6 +705,7 @@ test("late text and voice messages re-position closed history without moving the
     const renderMarkdown = text => text, withMedia = content => content;
     const showTyping = () => {}, workingEl = null, atBottom = () => true, scrollToBottom = () => {};
     const addKeptActions = () => {}, formatTime = ts => ts, formatDuration = () => '0:01';
+    const keyFieldChips = () => {}; // Ordering fixture without a text-node DOM.
     ${messageCode}
     return addMessage;
   `)({ document: h.document, messagesEl: h.messagesEl, escapeHtml, t: translate });

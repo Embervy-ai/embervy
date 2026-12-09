@@ -44,6 +44,16 @@ stop_if_marked() {
   exit 0
 }
 
+# Transient adapters belong to the same manager as the house's persistent units.
+if [ "${BRAIN_SYSTEMD_SCOPE:-}" = user ]; then
+  systemctl() {
+    local arg; local -a scoped=()
+    for arg in "$@"; do [ "$arg" = --system ] || scoped+=("$arg"); done
+    command systemctl --user "${scoped[@]}"
+  }
+  systemd-run() { command systemd-run --user "$@"; }
+fi
+
 BUN_BIN="${BUN_BIN:-$(command -v bun || true)}"
 [ -z "$BUN_BIN" ] && for c in /usr/local/bin/bun "$HOME/.bun/bin/bun"; do [ -x "$c" ] && BUN_BIN="$c" && break; done
 BRAIN_CMD="${BRAIN_CMD:-$BUN_BIN $BRAIN_HOME/brain.ts}"
@@ -85,7 +95,7 @@ export BRAIN_GPT_ADAPTER_PORT="$GPT_ADAPTER_PORT"
 
 brain_adapter_health() {
   local port="$1" identity="$2" timeout="$3" model="$4" body rc=0
-  body="$(curl -s -m "$timeout" -w '\n%{http_code}' "http://127.0.0.1:${port}/health" 2>/dev/null)" || rc=$?
+  body="$(curl --header @<(printf 'Authorization: Bearer %s\n' "${GPT_ADAPTER_TOKEN:-}") -s -m "$timeout" -w '\n%{http_code}' "http://127.0.0.1:${port}/health" 2>/dev/null)" || rc=$?
   printf '%s' "$body" | python3 -c '
 import json,sys,subprocess,re,base64,os
 sys.dont_write_bytecode = True
@@ -113,7 +123,7 @@ else:
         if own:
             try:
                 unit="brain-gpt-adapter-"+identity+".service"
-                metadata=subprocess.check_output(["systemctl","--system","show",unit,"--property=Environment"],text=True,timeout=10)
+                metadata=subprocess.check_output(["systemctl","--user" if os.environ.get("BRAIN_SYSTEMD_SCOPE") == "user" else "--system","show",unit,"--property=Environment"],text=True,timeout=10)
                 properties=dict(line.split("=",1) for line in metadata.splitlines() if "=" in line)
                 m=re.search(r"(?:^|\s)\"?BRAIN_GPT_UNIT_PLAN=([A-Za-z0-9+/=]+)",properties.get("Environment",""))
                 e={k:v for k,v in json.loads(base64.b64decode(m[1]))["env"].items() if isinstance(v,str) and v.strip("\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")}
@@ -261,6 +271,7 @@ import json,base64,sys,os,re
 unit,launch,binary,script,cwd,log,port,model,key,auth=sys.argv[1:]
 e={k:v for k,v in os.environ.items() if re.fullmatch(r"ADAPTER_[A-Z0-9_]+",k) and v.strip("\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")}
 e.update(ADAPTER_PORT=port,ADAPTER_MODEL=model,ADAPTER_CACHE_KEY=key,CHATGPT_AUTH_FILE=auth)
+if os.environ.get("GPT_ADAPTER_TOKEN"): e["GPT_ADAPTER_ENV_FILE"]=os.path.join(cwd,"brain.env")
 p=dict(unit=unit,launchId=launch,binary=binary,script=script,cwd=cwd,logFile=log,env=e)
 print(base64.b64encode(json.dumps(p).encode()).decode())
 ' "$unit" "$launch" "$binary" "$script" "$cwd" "$adapter_log" "$port" "$model" "$cache" "$auth")"

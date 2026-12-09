@@ -110,6 +110,30 @@ or later, and none of them is needed for the house to run.
 Before the actions on its list the agent asks first, with a card in the
 app. `SECURITY.md` says what that card is and what it is not.
 
+### Resident or Sandbox
+
+When you install Embervy on a rented server, you choose once how the house
+runs:
+
+- **Resident** (recommended if you do not manage Linux yourself) gives the
+  agent root on its server so it can handle updates, repairs and system
+  packages on its own.
+- **Sandbox** runs the agent as its own unprivileged Linux user without
+  `sudo`. The installer prepares the server as root; afterwards the agent
+  can change everything inside its house and nothing outside it — no system
+  files, no tunnel secret, no other house on the same server.
+  All 95 boundary probes passed across fresh install, reboot and repair
+  ([Sandbox verification report, 5 December 2026](./docs/sandbox-verification-2026-12-05.md)).
+
+**Making system changes on a Sandbox server as a human:** When a Sandbox
+house needs a host-level change (OS updates, system packages, a reboot, or
+tunnel configuration), connect over SSH as `root` using the emergency key
+the installer saved on your computer and run the command there. Changes
+inside the house itself can still be made by the agent or by you through
+the app (or via `embervy-house-run` from SSH). For passing API keys or
+passwords without putting them into chat history, use the **Key field** in
+the app's `+` menu.
+
 ## What this is
 
 Embervy ships in two layers — keep them together:

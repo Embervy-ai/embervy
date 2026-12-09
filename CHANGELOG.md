@@ -2,6 +2,26 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.12 (2026-12-09)
+
+### New
+
+- **Sandbox houses in the installer.** New houses on a rented server can now run as their own unprivileged Linux user without `sudo` (`Sandbox`), alongside the existing full-server `Resident` option (recommended if you do not manage Linux yourself). In sandbox mode, the installer prepares the server as root; afterwards the agent can change everything inside its house and nothing outside it (no system files, no tunnel secret, no other house on the same server).
+- **Key field in the app.** Secrets such as API keys and passwords can be handed between user and agent through the `+` menu's **Key field** instead of chat text. Values are stored outside `inbox.jsonl`, chat bubbles, the bridge and the chronicle, and the agent can write them straight into an env file (`set-env`), pass them into one command (`run`), offer a file back (`offer`), and remove them right after use (`drop`).
+- **Working memory in the inlet by default.** New houses with Lore start with `INLET_THOUGHTS=1` in `Brain/brain.env`, so relevant observations from Lore surface alongside archive excerpts before each turn. Existing houses can opt in by adding `INLET_THOUGHTS=1` to `Brain/brain.env`, and any house can turn it off by setting `INLET_THOUGHTS=0`.
+- **Language field before wake.** Finalize now includes an optional **Language** field (any language). When filled in, the installer notes it in `EMBERVY.md` / `CLAUDE.md` and in the agent's first-turn greeting so the resident speaks that language from its first reply.
+
+### Repairs
+
+- **Single Cloudflare sign-in for the agent's key.** When Cloudflare refuses the six-permission key request (HTTP 400 or 403 because the setup OAuth session does not carry the read-only log scopes), the installer now falls back cleanly to the four service permissions (Workers, D1, Vectorize, R2) during Finalize instead of triggering a second Cloudflare sign-in screen.
+- **No spurious inlet on background task notices.** Internal `[task]` completion announcements in Brain now set `skipInlet: true`, matching start greetings so finished background tasks do not pull unrelated archive snippets into the window.
+- **Installer responsiveness and resilience.** Disabled and working buttons render clearly in gray (including long-running first-time Claude sign-ins), the optional Agent Cloudflare access card stands out above the sign-in button, the closing Cloudflare handoff shows live progress states and a primary consent button instead of an empty box, polling no longer aborts during OAuth token exchange, and transient Cloudflare 5xx errors during Vectorize index creation retry automatically.
+
+### What you need to do
+
+- **Existing houses:** Run the update letter (`update.sh`) and restart the app service (`embervy-app`) to get the Key field. Optional: add `INLET_THOUGHTS=1` to `Brain/brain.env` (no restart required for the next turn).
+- **Memory worker:** Only needed if you want `health` to report `1.0.12`; no schema or logic change since 1.0.11.
+
 ## 1.0.11 (2026-12-07)
 
 ### Repairs

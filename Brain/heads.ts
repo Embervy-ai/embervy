@@ -113,19 +113,19 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       try { port = gptAdapterPort(env); }
       catch { return { name, model, contextWindow: window, transport: transportOverride ?? "api", endpoint: "", apiKey: "", pipeEnv: {}, unavailable: "invalid GPT adapter port (GPT_ADAPTER_PORT / BRAIN_GPT_ADAPTER_PORT)" }; }
       const unavailable = validAdapterCacheKey(env.BRAIN_GPT_CACHE_KEY) ? null : tr("BRAIN_GPT_CACHE_KEY is missing or invalid (set a resident-unique key; ASCII A-Z a-z 0-9 . _ -, 1–128 characters)");
+      const token = pick(env, "GPT_ADAPTER_TOKEN") || "subscription-via-adapter";
       const transport = transportOverride ?? ((pick(env, "BRAIN_GPT_TRANSPORT") as Transport) || "api");
       if (transport === "pipe") {
         const base = `http://127.0.0.1:${port}`;
         return {
-          name, transport, endpoint: base, apiKey: "subscription-via-adapter", model, contextWindow: window,
-          pipeEnv: { ...engineEnv(base, "subscription-via-adapter", window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
+          name, transport, endpoint: base, apiKey: token, model, contextWindow: window,
+          pipeEnv: { ...engineEnv(base, token, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
           unavailable,
         };
       }
       return {
         name, transport: "api", endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
-        // The adapter ignores the key, so a placeholder suffices.
-        apiKey: "subscription-via-adapter", model, contextWindow: window, pipeEnv: {}, unavailable,
+        apiKey: token, model, contextWindow: window, pipeEnv: {}, unavailable,
       };
     }
     case "grok": {

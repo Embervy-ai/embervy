@@ -53,7 +53,7 @@ export function doctor(env: Env, busProbe: (env: Env) => boolean = systemBusAvai
   check("inbox", writableInbox(env.BRAIN_APP_INBOX_FILE), "BRAIN_APP_INBOX_FILE: writable file or existing writable parent directory; creates nothing");
   let bus = false;
   try { bus = busProbe(env); } catch { /* missing executable/system bus */ }
-  check("system-bus", bus, "systemctl --system show --property=Version");
+  check("system-bus", bus, ["systemctl", ...systemBusArgs(env)].join(" "));
   const web = webConfigFromEnv(env, ROOT);
   const plan = webToolPlan(head, web, Boolean(env.BRAIN_CONTROL_TOKEN));
   const search = plan.via === "native" || plan.tools.includes("web_search");
@@ -82,8 +82,13 @@ function writableInbox(path: string | undefined): boolean {
   }
 }
 
-function systemBusAvailable(env: Env): boolean {
-  const result = spawnSync("systemctl", ["--system", "show", "--property=Version"], {
+// Keep the same exact scope mapping as brain.ts's private systemdCall.
+export function systemBusArgs(env: Env): string[] {
+  return [env.BRAIN_SYSTEMD_SCOPE === "user" ? "--user" : "--system", "show", "--property=Version"];
+}
+
+export function systemBusAvailable(env: Env, run: typeof spawnSync = spawnSync): boolean {
+  const result = run("systemctl", systemBusArgs(env), {
     env, encoding: "utf8", timeout: 5000,
   });
   return !result.error && result.status === 0 && /^Version=\S+/m.test(result.stdout || "");

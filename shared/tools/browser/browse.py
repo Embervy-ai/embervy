@@ -436,6 +436,8 @@ class GuardProxy:
         self.allow = parse_allow(allow, self.logger)
         self.tasks = set()
         self.loop = None
+        self.token = secrets.token_hex(32)
+        self.authorization = "Basic " + base64.b64encode(("house:" + self.token).encode()).decode()
 
     def allowed(self, value, port):
         address = ipaddress.ip_address(value)
@@ -506,6 +508,11 @@ class GuardProxy:
                 return
             header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), self.CONNECT_TIMEOUT)
             lines = header.decode("iso-8859-1").split("\r\n")
+            credentials = [line.split(":", 1)[1].strip() for line in lines[1:] if line.lower().startswith("proxy-authorization:")]
+            if len(credentials) != 1 or not hmac.compare_digest(credentials[0].encode(), self.authorization.encode()):
+                writer.write(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="house"\r\nContent-Length: 0\r\n\r\n')
+                await writer.drain()
+                return
             method, raw, version = lines[0].split(" ")
             if version not in ("HTTP/1.0", "HTTP/1.1"):
                 raise ValueError("invalid protocol")
@@ -690,6 +697,7 @@ def daemon(p: dict) -> None:
 def browser_daemon(p: dict, proxy: GuardProxy) -> None:
     os.makedirs(p["browser_home"], mode=0o700, exist_ok=True)
     os.makedirs(p["profile"], mode=0o700, exist_ok=True)
+    os.chmod(p["browser_home"], 0o700)
     os.chmod(p["profile"], 0o700)  # cookies and live sessions live here
     if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ and os.path.isdir(p["browsers"]):
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = p["browsers"]
@@ -700,7 +708,7 @@ def browser_daemon(p: dict, proxy: GuardProxy) -> None:
               f"run: bash {os.path.join(HERE, 'install.sh')}", file=sys.stderr)
         sys.exit(3)
 
-    token = secrets.token_hex(16)
+    token = secrets.token_hex(32)
     state = {"page": None}
     from collections import deque
     net_log: deque = deque(maxlen=300)
@@ -722,6 +730,7 @@ def browser_daemon(p: dict, proxy: GuardProxy) -> None:
         viewport={"width": 1280, "height": 900},
         user_agent=p["user_agent"],
         args=chromium_args(proxy.port),
+        proxy={"server": f"http://127.0.0.1:{proxy.port}", "username": "house", "password": proxy.token},
     )
 
     def on_response(res):
@@ -934,11 +943,30 @@ def fail(msg: str) -> None:
 def autostart(p: dict):
     """Daemon not running — start it with the Python that has Playwright."""
     import subprocess
+    import stat
     python = p["python"] if os.access(p["python"], os.X_OK) else sys.executable
     os.makedirs(os.path.dirname(p["log"]), exist_ok=True)
+    command = [python, os.path.abspath(__file__), "daemon"]
+    scope = os.environ.get('EMBERVY_SYSTEMD_SCOPE')
+    private = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'), 'systemd/private')
+    try:
+        reachable = stat.S_ISSOCK(os.stat(private).st_mode) and os.access(private, os.R_OK | os.W_OK)
+    except OSError:
+        reachable = False
+    user_manager = scope == 'user' if scope else reachable
+    if os.getuid() != 0 and user_manager:
+        # Do not leave a daemon in the caller's short-lived house command unit.
+        # The manager owns its lifetime and supplies the current house view.
+        command = ['systemd-run', '--user', '--collect', '--service-type=exec',
+                   '--property=StandardOutput=append:' + p['log'],
+                   '--property=StandardError=append:' + p['log'],
+                   *['--setenv=' + key + '=' + value for key, value in os.environ.items()
+                     if key in ('HOME', 'PATH', 'PLAYWRIGHT_BROWSERS_PATH', 'BROWSE_IDLE_MINUTES', 'BROWSE_MAX_MB')
+                     or key.startswith('EMBERVY_BROWSER_') or key == 'EMBERVY_HOME'], '--',
+                   *[arg.replace('$', '$$') for arg in command]]
     with open(p["log"], "ab") as log:
         return subprocess.Popen(
-            [python, os.path.abspath(__file__), "daemon"],
+            command,
             stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
         )
 
@@ -966,7 +994,8 @@ def main() -> None:
             return
         import time
         child = autostart(p)
-        for _ in range(30):
+        resubmitted = False
+        for attempt in range(30):
             time.sleep(1)
             try:
                 result = send(cmd, p)
@@ -974,8 +1003,13 @@ def main() -> None:
             except Exception as retry_exc:  # Startup can answer before its token file is ready.
                 if is_timeout(retry_exc):
                     fail(f"no answer within {CLIENT_TIMEOUT} s — the page may still be loading; try url, or stop")
+                # A successful systemd-run client exits before the daemon is ready.
                 if child.poll() is not None:
-                    child = autostart(p)
+                    if os.getuid() == 0:
+                        child = autostart(p)
+                    elif not resubmitted and (child.returncode != 0 or attempt >= 14):
+                        child = autostart(p)
+                        resubmitted = True
                 continue
         else:
             fail(f"browser daemon did not start — see {p['log']}; "

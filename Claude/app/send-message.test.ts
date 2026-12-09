@@ -1,6 +1,22 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
+// This fixture runs the production composer listeners without importing a test suite.
+function composer(_enabled: boolean, _show: Function, edited: Function) {
+  const nodes: Record<string, any> = {};
+  const element = (id: string) => nodes[id] ||= {
+    hidden: true, value: "", style: {}, dataset: {}, listeners: {},
+    classList: { toggle() {} }, setAttribute() {}, focus() {},
+    querySelector() { return null; }, contains() { return false; },
+    addEventListener(event: string, fn: Function) { this.listeners[event] = fn; },
+  };
+  const document = { getElementById: element, addEventListener() {} };
+  class MutationObserver { observe() {} }
+  const code = source.slice(source.indexOf('  const plusBtn ='), source.indexOf('  function keyFieldChips'));
+  const api = new Function('document', 'MutationObserver', 'featureEnabled', 'forgetEditedMessage', 'showKeyField', `${code}; return { setKeyFieldOpen, setPlusOpen };`)(document, MutationObserver, () => true, edited, () => {});
+  return { nodes, api };
+}
+
 const source = readFileSync(`${import.meta.dir}/public/app.js`, "utf8");
 
 test("the select action shows a pilcrow, keeps its translated label as title and selects the message", () => {
@@ -28,7 +44,11 @@ function harness(fetch: Function, images: File[] = [], random: Partial<Crypto> |
   const body = source.slice(source.indexOf("  async function sendMessage() {"), source.indexOf("  function showImagePreview() {"));
   const stateStart = source.indexOf("  let pendingTextSend = null;");
   const state = stateStart < 0 ? "" : source.slice(stateStart, source.indexOf("  function isImageFile(", stateStart));
-  const run = new Function("inputEl", "fetch", "localStorage", "addMessage", "window", "t", "images", "reply", "crypto", "setTimeout", `
+  let edited = () => {};
+  const field = composer(true, () => {}, () => edited());
+  const run = new Function("field", "inputEl", "fetch", "localStorage", "addMessage", "window", "t", "images", "reply", "crypto", "setTimeout", `
+    const keyFieldRow = field.nodes['key-field-row'], keyFieldInput = field.nodes['key-field-input'];
+    const { setKeyFieldOpen, setPlusOpen } = field.api;
     let lastSentText = '', lastSentTime = 0, messageSending = false, pendingImages = images, uploadsInFlight = 0;
     let replyTo = reply;
     const DRAFT_KEY = 'draft', sendBtn = {}, attachmentFeatureEnabled = () => true;
@@ -36,13 +56,16 @@ function harness(fetch: Function, images: File[] = [], random: Partial<Crypto> |
     const uploadRefusal = () => 'upload refused';
     ${state}
     ${body}
-    return { send: sendMessage, reply: () => replyTo, setReply(value) {
+    return { send: sendMessage, forgetEditedMessage, pending: () => pendingImages, reply: () => replyTo, setReply(value) {
       replyTo = value;
       if (typeof forgetEditedMessage === 'function') forgetEditedMessage();
     } };
-  `)(inputEl, fetch, { setItem: (k: string, v: string) => stored.set(k, v), removeItem: (k: string) => stored.delete(k) },
-    (...args: any[]) => bubbles.push(args), { alert: (s: string) => notices.push(s) }, (s: string) => s, images, reply, random, pause);
-  return { ...run, inputEl, stored, bubbles, notices, originalReply: reply, edit(value: string) {
+  `)(field, inputEl, fetch, { setItem: (k: string, v: string) => stored.set(k, v), removeItem: (k: string) => stored.delete(k) },
+    (...args: any[]) => { bubbles.push(args); }, { alert: (s: string) => notices.push(s) }, (s: string) => s, images, reply, random, pause);
+  edited = run.forgetEditedMessage;
+  return { ...run, inputEl, stored, bubbles, notices, field, originalReply: reply,
+    key(value: string) { field.api.setKeyFieldOpen(true); field.nodes['key-field-input'].value = value; field.nodes['key-field-input'].listeners.input(); },
+    edit(value: string) {
     inputEl.value = value;
     listeners.input?.();
   } };
@@ -294,4 +317,155 @@ for (const offline of [true, false]) test(`a refused image restores its caption 
   await h.send();
   expect(h.inputEl.value).toBe("draft");
   expect(h.stored.get("draft")).toBe("draft");
+});
+
+test("upload leaves the field untouched and preserves new dictation without locking text sends", async () => {
+  let finish!: (response: Response) => void;
+  const urls: string[] = [];
+  const h = harness((url: string) => {
+    urls.push(url);
+    if (url === "/api/image") return new Promise<Response>(resolve => { finish = resolve; });
+    return Response.json({ ok: true, id: "text" });
+  }, [new File(["image"], "first.png")]);
+  h.key(secret);
+  const sending = h.send();
+  expect(h.field.nodes["key-field-row"].hidden).toBe(false);
+  expect(h.field.nodes["key-field-input"].value).toBe(secret);
+  h.field.api.setKeyFieldOpen(false);
+  h.edit("dictated during upload");
+  await h.send();
+  expect(urls).toEqual(["/api/image", "/api/message"]);
+  h.edit("next dictation");
+  finish(Response.json({ ok: true, id: "image", image_url: "/api/images/first.png" }));
+  await sending;
+  expect(h.inputEl.value).toBe("next dictation");
+  expect(urls).toEqual(["/api/image", "/api/message"]);
+  expect(h.pending()).toEqual([]);
+  privateComposer(h);
+});
+
+const secret = "CANARY-key-field-<private>&value";
+const mark = "[Key field · abcdef123456]";
+function privateComposer(h: ReturnType<typeof harness>) {
+  expect(JSON.stringify(h.bubbles)).not.toContain(secret);
+  expect(h.notices.join(" ")).not.toContain(secret);
+  expect([...h.stored.values()].join(" ")).not.toContain(secret);
+}
+
+for (const outcome of ["confirmed", "refused", "offline", "silent retry"] as const) test(`key field ${outcome}: confirmation controls restoration and no value enters bubbles or notices`, async () => {
+  const bodies: any[] = [];
+  const h = harness((_url: string, options: any) => {
+    bodies.push(JSON.parse(options.body));
+    privateComposer(h);
+    expect(h.notices).toEqual([]);
+    if (outcome === "offline" || (outcome === "silent retry" && bodies.length < 3)) throw new TypeError("offline");
+    return Response.json(outcome === "refused" ? { ok: false, error: secret } : { ok: true, id: "key-message", text: `draft\n${mark}` });
+  });
+  h.key(secret);
+  await h.send();
+  const ok = outcome === "confirmed" || outcome === "silent retry";
+  expect(bodies).toHaveLength(outcome === "offline" || outcome === "silent retry" ? 3 : 1);
+  expect(new Set(bodies.map(body => JSON.stringify(body))).size).toBe(1);
+  expect(bodies[0].key_field).toBe(secret);
+  expect(bodies[0].text).toBe("draft");
+  expect(h.field.nodes["key-field-row"].hidden).toBe(ok);
+  expect(h.field.nodes["key-field-input"].value).toBe(ok ? "" : secret);
+  expect(h.inputEl.value).toBe(ok ? "" : "draft");
+  expect(h.bubbles).toHaveLength(ok ? 1 : 0);
+  if (ok) expect(h.bubbles[0][1]).toContain(mark);
+  expect(h.notices).toEqual(ok ? [] : ["chat.sendFailed"]);
+  privateComposer(h);
+  if (!ok) {
+    await h.send();
+    expect(new Set(bodies.map(body => body.client_id)).size).toBe(1);
+    privateComposer(h);
+  }
+});
+
+for (const change of ["unchanged", "field only", "field restored"] as const) test(`key field client id: ${change}`, async () => {
+  const bodies: any[] = [];
+  const h = harness((_url: string, options: any) => { bodies.push(JSON.parse(options.body)); return Response.json({ ok: false }); });
+  h.key(secret); await h.send();
+  if (change !== "unchanged") h.key("replacement value");
+  if (change === "field restored") h.key(secret);
+  await h.send();
+  expect(bodies[1].text).toBe(bodies[0].text);
+  expect(bodies[1].client_id === bodies[0].client_id).toBe(change === "unchanged");
+  expect(bodies[1].key_field).toBe(change === "field only" ? "replacement value" : secret);
+  privateComposer(h);
+});
+
+test("key field edits during silent retry keep the in-flight request unchanged", async () => {
+  const bodies: any[] = [];
+  let h: ReturnType<typeof harness>;
+  h = harness((_url: string, options: any) => {
+    bodies.push(JSON.parse(options.body));
+    if (bodies.length === 1) throw new TypeError("offline");
+    return Response.json({ ok: true, id: `sent-${bodies.length}`, text: mark });
+  }, [], globalThis.crypto, (fn: Function) => { h.key("next private value"); fn(); });
+  h.key(secret); await h.send();
+  expect(bodies[1]).toEqual(bodies[0]);
+  expect(h.field.nodes["key-field-input"].value).toBe("next private value");
+  await h.send();
+  expect(bodies[2].client_id).not.toBe(bodies[0].client_id);
+  expect(bodies[2].key_field).toBe("next private value");
+  privateComposer(h);
+});
+
+for (const failed of ["none", "first", "second", "offline first"] as const) test(`attachments leave the field for the next send: ${failed}`, async () => {
+  const calls: { url: string; caption?: string | null; body?: any }[] = [];
+  const h = harness((url: string, options: any) => {
+    if (url === "/api/image") {
+      const name = options.body.get("image").name;
+      calls.push({ url, caption: options.body.get("caption") });
+      const failure = (name === "first.png" && failed.includes("first")) || (name === "second.pdf" && failed === "second");
+      if (failure && failed.startsWith("offline")) throw new TypeError("offline");
+      return Response.json(failure ? { ok: false } : { ok: true, id: name, image_url: `/api/images/${name}` }, { status: failure ? 415 : 200 });
+    }
+    const body = JSON.parse(options.body); calls.push({ url, body });
+    return Response.json({ ok: true, id: "key", text: mark });
+  }, [new File(["image"], "first.png"), new File(["document"], "second.pdf")]);
+  h.key(secret);
+  let reads = 0;
+  const node = h.field.nodes["key-field-input"];
+  Object.defineProperty(node, "value", { configurable: true, get() { reads++; return secret; } });
+  await h.send();
+  expect(reads).toBe(0);
+  Object.defineProperty(node, "value", { configurable: true, writable: true, value: secret });
+  expect(calls.map(call => call.url)).toEqual(["/api/image", "/api/image"]);
+  expect(calls[0].caption).toBe("draft"); expect(calls[1].caption).toBeNull();
+  expect(h.pending()).toEqual([]);
+  expect(h.inputEl.value).toBe(failed.includes("first") ? "draft" : "");
+  expect(h.field.nodes["key-field-row"].hidden).toBe(false);
+  expect(node.value).toBe(secret);
+  privateComposer(h);
+  await h.send();
+  expect(calls).toHaveLength(3);
+  expect(calls[2].body.key_field).toBe(secret);
+  expect(calls[2].body.text).toBe(failed.includes("first") ? "draft" : "");
+  expect(h.field.nodes["key-field-row"].hidden).toBe(true);
+  privateComposer(h);
+});
+
+test("a failed field send does not overwrite new private typing", async () => {
+  let finish!: (r: Response) => void;
+  const h = harness(() => new Promise<Response>(resolve => { finish = resolve; }));
+  h.key(secret); const pending = h.send(); h.key("replacement");
+  finish(Response.json({ ok: false })); await pending;
+  expect(h.field.nodes["key-field-input"].value).toBe("replacement");
+});
+
+for (const code of ["keyField.tooLarge", "keyField.command", "keyField.invalid"]) test(`field refusal presents catalog reason without retry: ${code}`, async () => {
+  let calls = 0;
+  const h = harness(() => { calls++; return Response.json({ code, error: secret }, { status: code === "keyField.tooLarge" ? 413 : 400 }); });
+  h.key(secret); await h.send();
+  expect(calls).toBe(1); expect(h.notices).toEqual([code]); privateComposer(h);
+});
+
+test("field byte limit is checked before any request", async () => {
+  let calls = 0;
+  const h = harness(() => { calls++; return Response.json({ ok: true, id: "sent" }); });
+  h.key("é".repeat(8193)); await h.send();
+  expect(calls).toBe(0); expect(h.notices).toEqual(["keyField.tooLarge"]);
+  expect(h.field.nodes["key-field-row"].hidden).toBe(false);
 });
