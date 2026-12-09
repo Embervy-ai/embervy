@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ROOT_OWNER } from "../scripts/house-scope";
 import { collectFacts, configuredTunnel, handbookVars, localPublicIPv4, renderHandbook, renderInfrastructure } from "./house-docs";
 
 const temp = mkdtempSync(join(tmpdir(), "house-docs-keep-"));
@@ -38,10 +39,15 @@ for (const harness of ["brain", "claude-code"]) test(`${harness} keeps readable 
   mkdirSync(join(home, "Brain/scripts"));
   writeFileSync(join(home, "Brain/scripts/brain-doctor.ts"), "export {};\n");
   writeFileSync(join(home, "Brain/brain.env"), "BRAIN_HEAD=gpt\nBRAIN_UNIT=embervy-secondary-brain\nBRAIN_LOG_DIR=Brain/custom-logs\nBRAIN_INLET_WORKER_LOG=Brain/custom-logs/inlet.log\nBRAIN_FIRST_TURN_FILE=state/first-turn.md\nBRAIN_DOCTOR_CMD=private-command\nADAPTER_EFFORT=high\n");
+  const isNonRoot = (process.getuid?.() ?? 0) > 0;
   const text = run(home).stdout.toString();
-  for (const fragment of ["journalctl --vacuum-size=200M", "apt-get clean", "feed-token.ts rotate --env", "browse.py stop", ".claude/skills/browser/SKILL.md"]) expect(text).toContain(fragment);
+  const residentText = renderInfrastructure(collectFacts(home, { owner: ROOT_OWNER, queryUnits: false }).facts);
+  for (const fragment of ["journalctl --vacuum-size=200M", "apt-get clean", "feed-token.ts rotate --env", "browse.py stop", ".claude/skills/browser/SKILL.md"]) expect(residentText).toContain(fragment);
+  for (const fragment of ["feed-token.ts rotate --env", "browse.py stop", ".claude/skills/browser/SKILL.md"]) expect(text).toContain(fragment);
   if (harness === "brain") {
-    for (const fragment of ["session-<id>.jsonl", "conversation-<id>.jsonl", "brain-watchdog.log", "brain-cutoff.log", "Brain/custom-logs/inlet.log", "Brain/scripts/brain-doctor.ts", "journalctl -u embervy-secondary-brain.service", "state/first-turn.md", "reasoning effort: high"]) expect(text).toContain(fragment);
+    const expectedJournal = isNonRoot ? "journalctl --user -u embervy-secondary-brain.service" : "journalctl -u embervy-secondary-brain.service";
+    for (const fragment of ["session-<id>.jsonl", "conversation-<id>.jsonl", "brain-watchdog.log", "brain-cutoff.log", "Brain/custom-logs/inlet.log", "Brain/scripts/brain-doctor.ts", expectedJournal, "state/first-turn.md", "reasoning effort: high"]) expect(text).toContain(fragment);
+    expect(residentText).toContain("journalctl -u embervy-secondary-brain.service");
     expect(text).not.toContain("private-command");
   }
 });
@@ -191,12 +197,27 @@ for (const harness of ["brain", "claude-code"]) test(`${harness} renders its con
   writeFileSync(join(home, "tunnel.env"), `TUNNEL_TOKEN=${token}\n`);
   writeFileSync(join(home, "INFRASTRUCTURE.md"), `## Reachability\n- Tunnel: **configured-tunnel** (\`${tunnelId}\`)\n`);
   writeFileSync(join(home, "bin/systemctl"), `#!/bin/sh\ncase "$*" in\n  *embervy-secondary-tunnel.service) printf '%s\\n' 'LoadState=loaded' 'EnvironmentFiles=${home}/tunnel.env (ignore_errors=no)' 'ExecStart={ path=/usr/bin/cloudflared ; argv[]=/usr/bin/cloudflared --no-autoupdate tunnel run ; ignore_errors=no ; }';;\n  *) exit 1;;\nesac\n`, { mode: 0o755 });
-  for (let pass = 0; pass < 2; pass++) {
-    expect(run(home, "--write").exitCode).toBe(0);
-    const text = readFileSync(join(home, "INFRASTRUCTURE.md"), "utf8");
-    expect(text).toContain(`- Tunnel: **configured-tunnel** (\`${tunnelId}\`)`);
-    expect(text).not.toContain(token);
-    expect(text).not.toContain("private-value");
+  if ((process.getuid?.() ?? 0) === 0) {
+    for (let pass = 0; pass < 2; pass++) {
+      expect(run(home, "--write").exitCode).toBe(0);
+      const text = readFileSync(join(home, "INFRASTRUCTURE.md"), "utf8");
+      expect(text).toContain(`- Tunnel: **configured-tunnel** (\`${tunnelId}\`)`);
+      expect(text).not.toContain(token);
+      expect(text).not.toContain("private-value");
+    }
+  } else {
+    // Non-root CLI runs bind user scope, which intentionally omits root-owned tunnel queries; verify resident tunnel rendering directly.
+    const prevPath = process.env.PATH;
+    try {
+      process.env.PATH = `${home}/bin:${prevPath ?? ""}`;
+      const { facts, redact } = collectFacts(home, { owner: ROOT_OWNER });
+      const text = redact(renderInfrastructure(facts));
+      expect(text).toContain(`- Tunnel: **configured-tunnel** (\`${tunnelId}\`)`);
+      expect(text).not.toContain(token);
+      expect(text).not.toContain("private-value");
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
+    }
   }
   const facts = collectFacts(fixture(harness), { queryUnits: false }).facts;
   expect(renderInfrastructure(facts)).not.toContain("- Tunnel:");

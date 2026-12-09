@@ -78,7 +78,9 @@ mock.module("node:fs", () => ({
   statSync(path, ...args) {
     track(path);
     if (options.unreadableMarker && path === ${JSON.stringify(marker)}) denied();
-    return fs.statSync(path, ...args);
+    const st = fs.statSync(path, ...args);
+    // Keep host runner UID (e.g. non-root CI runner) from triggering ownership warnings in reboot tests.
+    return st && typeof st === "object" ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, gid: 0 }) : st;
   },
   accessSync(path, ...args) {
     track(path);

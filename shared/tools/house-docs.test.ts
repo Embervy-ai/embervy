@@ -502,15 +502,29 @@ ${parts.map(part => `${prefix}-${part}`).join("|")})
 *) printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n';;
 esac
 `, { mode: 0o755 });
+  const isNonRoot = (process.getuid?.() ?? 0) > 0;
   const result = run(home, "--write");
   expect(result.exitCode).toBe(0);
   const text = readFileSync(join(home, "INFRASTRUCTURE.md"), "utf8");
-  for (const part of parts) expect(text).toMatch(new RegExp(`${prefix}-${part.replaceAll(".", "\\.")}\x60 — .*active: active; enabled: enabled`));
+  // Non-root CLI runs bind user scope, which intentionally skips the root-owned tunnel service.
+  const cliParts = isNonRoot ? parts.filter(part => part !== "tunnel.service") : parts;
+  for (const part of cliParts) expect(text).toMatch(new RegExp(`${prefix}-${part.replaceAll(".", "\\.")}\x60 — .*active: active; enabled: enabled`));
   expect(text).not.toContain(`${prefix}-mail-poll.service\x60`);
   const queried = readFileSync(join(home, "unit-queries"), "utf8").split("\n").filter(line => /\.(service|timer)$/.test(line));
   expect(new Set(queried).size).toBe(queried.length);
   expect(queried.every(name => new RegExp(`^${prefix}-(app|brain|brain-watchdog|tunnel|ears|moments|loop|watchdog|mail-poll|calendar-poll)\\.(service|timer)$`).test(name))).toBe(true);
   expect(queried).not.toContain(harness === "brain" ? "embervy-secondary-app.service" : "embervy-app.service");
+  if (isNonRoot) {
+    expect(queried).not.toContain(`${prefix}-tunnel.service`);
+    const prevPath = process.env.PATH;
+    try {
+      process.env.PATH = `${home}/bin:${prevPath ?? ""}`;
+      const residentText = renderInfrastructure(collectFacts(home, { owner: ROOT_OWNER }).facts);
+      for (const part of parts) expect(residentText).toMatch(new RegExp(`${prefix}-${part.replaceAll(".", "\\.")}\x60 — .*active: active; enabled: enabled`));
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
+    }
+  }
 });
 
 for (const harness of ["brain", "claude-code"]) test(`header enrichment describes the ${harness} invocation without borrowing the other harness settings`, () => {
