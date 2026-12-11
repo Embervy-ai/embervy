@@ -1,11 +1,13 @@
 // Runs a persistent CLI subprocess and routes its streamed events to individual turns.
 // Keeping the subprocess alive preserves its prompt cache.
 
+import { FlagDetector, FlagHeldError, flagPolicy, stoppedTool, STOPPED_REPLY, type FlagPolicy, type FlagStage } from "./flag-hold";
 import { brainLocale, tr } from "./texts";
 import { APPROVAL_HOOK_MATCHER, approvalHookCommand, type ApprovalHookOptions } from "./approval-hook";
 import { brainTimezone } from "./time-marks";
 import { claudeAuthExpired, ClaudeAuthExpiredError, isClaudeAuthText, type ClaudeAuthProfile } from "./claude-auth";
 import { notesCliEnvironment } from "./notes";
+import type { HeadPipe } from "./pipe-seam";
 import { spawn, type Subprocess } from "bun";
 import { redactPreview, toolLogPreview, type HelperActivity } from "./live-view";
 import { LiveTurnTokens, type LiveTokensSnapshot } from "./live-tokens";
@@ -30,11 +32,16 @@ function pipeClock(): string {
 
 // Unexpected death needs canonical startup context on restart, not a conversation projection.
 export function isUnexpectedPipeDeathError(error: unknown): boolean {
+  // Runtime stops previously used the EOF error; preserve their restart classification.
+  if (error instanceof PipeStoppedError) return true;
   const message = error instanceof Error ? error.message : String(error ?? "");
   return message.startsWith("ClaudePipe: turn timeout after") || message.startsWith("ClaudePipe: stdout EOF before result event");
 }
 
 export interface PipeOptions {
+  flagPolicy?: FlagPolicy;
+  providerNative?: boolean;
+  firstTurnAfterCut?: boolean;
   authProfile?: ClaudeAuthProfile;
   model: string;
   systemPrompt: string;
@@ -61,8 +68,13 @@ export interface PipeOptions {
   toolRecords?: ToolRecordPolicy;
   logEvent?: (e: any) => void;
   onSelfTurn?: (event: SelfTurnEvent) => void;
+  // Input ownership only; these callbacks do not change flag detection or routing.
+  onSteerEcho?: (event: { uuid: string; turn: number; startsTurn: boolean }) => void;
+  onSteerExpired?: (uuid: string) => void;
+  onTurnBoundary?: (event: { turn: number; held: boolean; uncertain?: boolean; stage?: FlagStage }) => void;
   onUsage?: (sample: PipeUsageSample) => void;
   onLimits?: (info: unknown, model: string) => void;
+  onSuccessfulTurn?: () => void;
   onLiveTokens?: (snapshot: LiveTokensSnapshot) => void;
   onToolUse?: (tool: { id?: string; name: string; input: unknown }) => void;
   onHelperActivity?: (event: HelperActivity) => void;
@@ -477,13 +489,43 @@ export interface SelfTurnEvent {
   status?: "done" | "error" | "lost" | "absorbed";
   error?: string;
   authExpired?: boolean;
+  heldStage?: import("./flag-hold").FlagStage;
+  heldUncertain?: boolean;
   originKind?: string | null;
   resultIndex?: number | null;
   result?: SendResult | null;
   announced?: boolean;
 }
 
+export class PipeStoppedError extends Error {
+  constructor(message = "ClaudePipe: stopped by the runtime before the turn ended") {
+    super(message);
+    this.name = "PipeStoppedError";
+  }
+}
+
+// Recovery diagnostics must not erase the reason an open turn ended.
+export function withPipeErrorContext(error: unknown, message: string): Error {
+  return error instanceof PipeStoppedError ? new PipeStoppedError(message) : new Error(message);
+}
+
+export class PipeNotSentError extends Error {
+  constructor(cause: Error) {
+    super(`ClaudePipe: not sent: ${cause.message}`, { cause });
+    this.name = "PipeNotSentError";
+  }
+}
+
+/** A send folded into a held CLI-owned turn is an interjection, not its starter. */
+export class PipeHeldInterjectionError extends Error {
+  constructor(readonly stage: import("./flag-hold").FlagStage, readonly uncertain: boolean) {
+    super("ClaudePipe: interjection in a held open turn");
+    this.name = "PipeHeldInterjectionError";
+  }
+}
+
 export interface SendOptions {
+  messageId?: string;
   usageSource?: "turn" | "cache_ping" | "internal";
   steerable?: boolean;
   onWritten?: () => void;
@@ -495,6 +537,8 @@ const STEER_ECHO_TURNS = 2;
 
 interface Outbound {
   uuid: string;
+  messageId?: string;
+  parked?: boolean;
   text: string;
   kind: "send" | "steer";
   usageSource?: "turn" | "cache_ping" | "internal";
@@ -508,6 +552,7 @@ interface Outbound {
 }
 
 interface OpenTurn {
+  flags: FlagDetector;
   seq: number;
   acc: TurnAccumulator;
   owner: Outbound | null;
@@ -556,6 +601,10 @@ export class TurnAccumulator {
   readonly hopUsages: HopUsage[] = [];
   private readonly usageById = new Map<string, { raw: Record<string, any>; hop: HopUsage }>();
   private readonly assistantTextBlocks: string[] = [];
+  private readonly textMessageIds: string[] = [];
+  private readonly toolMessages = new Map<string, string>();
+  private readonly outreachByTool = new Map<string, string>();
+  private readonly stoppedMessages = new Set<string>();
   readonly nonAppToolUses: Array<{ id?: string; name: string; inputChars: number }> = [];
   private firstAssistantEventLogged = false;
   private streamMsgId: string | null = null;
@@ -588,8 +637,9 @@ export class TurnAccumulator {
     ({ servedModel: this.servedModel, assistantModelSeen: this.assistantModelSeen } = updateServedModel(this.servedModel, evt, this.assistantModelSeen));
   }
 
-  private noteText(text: string): void {
+  private noteText(text: string, messageId = this.streamMsgId ?? ""): void {
     this.assistantTextBlocks.push(text);
+    this.textMessageIds.push(messageId);
     if (!this.firstAssistantEventLogged) {
       this.firstAssistantEventLogged = true;
       this.opts.logEvent?.({ type: "claude_pipe_first_assistant_text", text_preview: toolLogPreview(text), chars: text.length });
@@ -645,6 +695,19 @@ export class TurnAccumulator {
         this.finalTextOnly = null;
         if (typeof block.tool_use_id === "string") this.outstandingToolIds.delete(block.tool_use_id);
         const content = block.content;
+        if (stoppedTool(content, block.is_error === true)) {
+          const message = this.toolMessages.get(block.tool_use_id);
+          if (message) {
+            this.stoppedMessages.add(message);
+            for (const [id, owner] of this.toolMessages) if (owner === message) {
+              const reply = this.pendingReplies.get(id);
+              if (reply) this.noteUndelivered(reply.text, id, typeof content === "string" ? content : STOPPED_REPLY);
+              this.pendingReplies.delete(id);
+              this.pendingRooms.delete(id);
+              this.pendingPeers.delete(id);
+            }
+          }
+        }
         let preview = "";
         let fullChars = 0;
         if (typeof content === "string") {
@@ -689,8 +752,9 @@ export class TurnAccumulator {
       for (const block of msg.content) {
         if (block?.type === "text" && typeof block.text === "string") {
           if (typeof msg.id === "string") this.classicTextSeenIds.add(msg.id);
-          this.noteText(block.text);
+          this.noteText(block.text, msg.id ?? this.streamMsgId ?? "");
         } else if (block?.type === "tool_use") {
+          if (block.id) this.toolMessages.set(block.id, msg.id ?? this.streamMsgId ?? block.id);
           const inputChars = JSON.stringify(block.input ?? {}).length;
           const savedInput = this.opts.toolRecords!.input(block.name, block.id, block.input ?? {});
           const isAppReply = this.appReplyTools.has(block.name);
@@ -721,15 +785,15 @@ export class TurnAccumulator {
           if (isAppReply) {
             const text = appReplySpeech(block.name, block.input);
             if (text.trim()) {
-              if (typeof block.id === "string") this.pendingReplies.set(block.id, { text, name: block.name });
+              if (typeof block.id === "string") { this.pendingReplies.set(block.id, { text, name: block.name }); this.outreachByTool.set(block.id, text); }
               else this.noteUndelivered(text, null, "no tool_use id");
             }
           } else {
             this.nonAppToolUses.push({ id: block.id, name: block.name, inputChars });
             const roomLine = roomSpeechLine(block.name, block.input);
-            if (roomLine && typeof block.id === "string") this.pendingRooms.set(block.id, roomLine);
+            if (roomLine && typeof block.id === "string") { this.pendingRooms.set(block.id, roomLine); this.outreachByTool.set(block.id, roomLine); }
             const peerLine = peerSpeechLine(block.name, block.input);
-            if (peerLine && typeof block.id === "string") this.pendingPeers.set(block.id, peerLine);
+            if (peerLine && typeof block.id === "string") { this.pendingPeers.set(block.id, peerLine); this.outreachByTool.set(block.id, peerLine); }
           }
         }
       }
@@ -766,12 +830,17 @@ export class TurnAccumulator {
   }
 
   private noteUndelivered(text: string, toolUseId: string | null, reason: string): void {
-    this.undeliveredReplyTexts.push(text);
+    if (!stoppedTool(reason)) this.undeliveredReplyTexts.push(text);
     this.opts.logEvent?.({ type: "claude_pipe_app_reply_undelivered", tool_use_id: toolUseId, reason: reason.slice(0, 300), characters: text.length });
   }
 
   finish(evt: any): { result: SendResult; isError: boolean; resultText: string } {
     this.observeModel(evt);
+    for (const [id, text] of this.outreachByTool) if (this.stoppedMessages.has(this.toolMessages.get(id) ?? "")) {
+      for (const list of [this.appReplyTexts, this.undeliveredReplyTexts, this.roomTexts, this.peerTexts]) {
+        for (let i = list.length - 1; i >= 0; i--) if (list[i] === text) list.splice(i, 1);
+      }
+    }
     for (const [id, reply] of this.pendingReplies) this.noteUndelivered(reply.text, id, "no tool_result before the turn ended");
     this.pendingReplies.clear();
     const undelivered = [...new Set(this.undeliveredReplyTexts)].filter((text) => !this.appReplyTexts.includes(text));
@@ -786,7 +855,14 @@ export class TurnAccumulator {
     };
     resultUsage.total_input = resultUsage.input_tokens + resultUsage.cache_creation_input_tokens + resultUsage.cache_read_input_tokens;
     // Delivered replies are the actual speech; the result text may contain only an MCP echo.
-    const finalContent = this.appReplyTexts.length > 0 ? this.appReplyTexts.join("\n\n") : resultText;
+    const safeText = (text: string): string => {
+      for (const [id, reply] of this.outreachByTool) if (reply && this.stoppedMessages.has(this.toolMessages.get(id) ?? "")) text = text.split(reply).join(STOPPED_REPLY);
+      for (let i = 0; i < this.assistantTextBlocks.length; i++) {
+        if (this.stoppedMessages.has(this.textMessageIds[i]) && this.assistantTextBlocks[i]) text = text.split(this.assistantTextBlocks[i]).join(STOPPED_REPLY);
+      }
+      return text;
+    };
+    const finalContent = safeText(this.appReplyTexts.length > 0 ? this.appReplyTexts.join("\n\n") : resultText);
     const hops = this.hopUsages;
     return {
       isError: !!evt.is_error,
@@ -805,8 +881,8 @@ export class TurnAccumulator {
         lastHopInputReported: usageNumber([...this.usageById.values()].at(-1)?.raw.input_tokens) !== null,
         sumHopPromptTokens: hops.reduce((s, h) => s + h.total_input, 0),
         sawCompactBoundary: this.sawCompactBoundary,
-        assistantText: this.assistantTextBlocks.join("\n\n").trim(),
-        finalText: this.finalTextOnly ?? "",
+        assistantText: this.assistantTextBlocks.map((text, i) => this.stoppedMessages.has(this.textMessageIds[i]) ? STOPPED_REPLY : text).join("\n\n").trim(),
+        finalText: safeText(this.finalTextOnly ?? ""),
         nonAppToolUses: this.nonAppToolUses,
         servedModel: this.servedModel,
         rateLimitInfo: this.rateLimitInfo,
@@ -817,7 +893,7 @@ export class TurnAccumulator {
   }
 }
 
-export class ClaudePipe {
+export class ClaudePipe implements HeadPipe {
   private proc: Subprocess | null = null;
   private stopped = false;
   private eof = false;
@@ -839,6 +915,7 @@ export class ClaudePipe {
   private echoedUuids = new Set<string>();
   private fallbackLogged = false;
   private readTimer: ReturnType<typeof setTimeout> | null = null;
+  private echoGrace: { turn: OpenTurn; event: any; send: Outbound; timer: ReturnType<typeof setTimeout> } | null = null;
   private expectTurnUntil = 0;
   private expectTimer: ReturnType<typeof setTimeout> | null = null;
   private waitLogged = false;
@@ -847,6 +924,7 @@ export class ClaudePipe {
   private pendingNotices: string[] = [];
   private pendingRateLimit: any = null;
   private lastLimitsModel: string | undefined;
+  private turnInterrupted = false;
   private stderrAuthFailure = false;
   private pendingWakePrompt: string | null = null;
   private resultsSeen = 0;
@@ -899,8 +977,11 @@ export class ClaudePipe {
       const configs = Array.isArray(this.opts.mcpConfig) ? this.opts.mcpConfig : [this.opts.mcpConfig];
       if (configs.length) args.push("--mcp-config", ...configs);
     }
-    if (!this.opts.disableTools && this.opts.disallowedTools?.length) {
-      args.push("--disallowedTools", this.opts.disallowedTools.join(","));
+    // Honor configured exclusions equally in hold and switch. Direct app tools
+    // remain available; a later hold preserves already completed deliveries.
+    const disallowed = this.opts.disallowedTools ?? [];
+    if (!this.opts.disableTools && disallowed.length) {
+      args.push("--disallowedTools", [...new Set(disallowed)].join(","));
     }
     if (this.opts.permissionPromptTool) args.push("--permission-prompt-tool", this.opts.permissionPromptTool);
     else if (this.opts.permissionPrompts) args.push("--permission-prompts", this.opts.permissionPrompts);
@@ -996,13 +1077,22 @@ export class ClaudePipe {
     }
   }
 
+  private nativeProvider(): boolean {
+    return (this.opts.providerNative ?? this.opts.model.startsWith("claude-")) && !this.opts.env?.ANTHROPIC_BASE_URL && !(this.opts.birthEnv ?? process.env).ANTHROPIC_BASE_URL;
+  }
+
+  holdsFlags(): boolean {
+    return this.nativeProvider() && (this.opts.flagPolicy ?? flagPolicy((this.opts.birthEnv ?? process.env).BRAIN_FLAG_POLICY)) === "hold";
+  }
+
   // The CLI counts thinking tokens against the output cap, so capped pings disable thinking.
   settingsArgForThisPipe(): string {
-    if (typeof this.opts.maxOutputTokens !== "number" && !this.opts.approvalHook) return this.opts.settingsPath;
+    if (typeof this.opts.maxOutputTokens !== "number" && !this.opts.approvalHook && !this.holdsFlags()) return this.opts.settingsPath;
     let base: Record<string, unknown> = {};
     try { base = JSON.parse(readFileSync(resolve(this.opts.cwd, this.opts.settingsPath), "utf8")); }
     catch { try { base = JSON.parse(this.opts.settingsPath); } catch { base = {}; } }
     const settings: Record<string, unknown> = { ...base, ...(typeof this.opts.maxOutputTokens === "number" ? { alwaysThinkingEnabled: false } : {}) };
+    if (this.holdsFlags()) settings.switchModelsOnFlag = false;
     if (this.opts.approvalHook) {
       const hooks = (settings.hooks ?? {}) as Record<string, unknown>;
       const preToolUse = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
@@ -1013,13 +1103,18 @@ export class ClaudePipe {
     return JSON.stringify(settings);
   }
 
+  currentTurnNumber(): number { return this.openTurn?.seq ?? this.turnSeq; }
+  currentTurnIsSend(): boolean {
+    return Boolean(this.openTurn?.owner || (!this.echoSeen && this.activeSend?.written && (!this.openTurn || this.activeSend.writtenTurnSeq < this.openTurn.seq) && !this.openTurn?.notices.length && !this.openTurn?.foreignCommand));
+  }
+
   getSessionId(): string | null {
     return this.sessionId;
   }
 
   isAlive(): boolean {
     if (!this.proc || this.stopped || this.eof) return false;
-    return this.proc.exitCode === null;
+    return this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
   brainVisibleTokens(): number {
@@ -1039,7 +1134,7 @@ export class ClaudePipe {
   }
 
   canSteer(): boolean {
-    if (!this.isAlive() || !this.proc?.stdin) return false;
+    if (!this.isAlive() || !this.proc?.stdin || this.queuedSend) return false;
     const owner = this.openTurn?.owner;
     if (owner && !owner.steerable) return false;
     if (this.activeSend && !this.activeSend.steerable) return false;
@@ -1048,10 +1143,12 @@ export class ClaudePipe {
 
   // A steer that misses the running turn can start a separate CLI turn.
   // False means nothing was delivered, so the caller can send it normally.
-  steer(text: string): boolean {
+  steeringTurnNumber(): number { return this.openTurn?.seq ?? this.turnSeq + 1; }
+
+  steer(text: string, uuid = randomUUID()): boolean {
     if (!this.canSteer()) return false;
     const entry: Outbound = {
-      uuid: randomUUID(), text, kind: "steer", steerable: true, written: false,
+      uuid, text, kind: "steer", steerable: true, written: false,
       writtenTurnSeq: this.turnSeq, closesSinceWrite: 0,
     };
     if (!this.writeLine(entry)) return false;
@@ -1062,12 +1159,12 @@ export class ClaudePipe {
 
   // The CLI retains its context; resending the system prompt or bridge would duplicate it.
   async send(userBlock: string, options: SendOptions = {}): Promise<SendResult> {
-    if (!this.proc || this.stopped || this.eof) throw new Error("ClaudePipe: not started or stopped");
+    if (!this.proc || this.stopped || this.eof) throw new PipeNotSentError(new Error("not started or stopped"));
     if (this.queuedSend || this.activeSend) throw new Error("ClaudePipe: send already in flight (no parallel sends)");
-    if (!this.proc.stdin) throw new Error("ClaudePipe: streams not ready");
+    if (!this.proc.stdin) throw new PipeNotSentError(new Error("streams not ready"));
     return await new Promise<SendResult>((resolve, reject) => {
       this.queuedSend = {
-        uuid: randomUUID(), text: userBlock, kind: "send", steerable: options.steerable !== false,
+        uuid: randomUUID(), messageId: options.messageId, text: userBlock, kind: "send", steerable: options.steerable !== false,
         usageSource: options.usageSource ?? "turn",
         written: false, writtenTurnSeq: 0, closesSinceWrite: 0, onWritten: options.onWritten, resolve, reject,
       };
@@ -1079,6 +1176,8 @@ export class ClaudePipe {
   control(request: Record<string, unknown>, timeoutMs = CONTROL_TIMEOUT_MS): Promise<ControlResult> {
     const subtype = String(request.subtype ?? "");
     if (!this.isAlive() || !this.proc?.stdin) return Promise.resolve({ ok: false, error: "pipe not running" });
+    // Even a failed interrupt request makes this turn unsuitable as a confirmation.
+    if (subtype === "interrupt" && (this.openTurn || this.activeSend?.written)) this.turnInterrupted = true;
     this.controlSeq += 1;
     const requestId = `brain_ctl_${this.controlSeq}_${randomUUID().slice(0, 8)}`;
     return new Promise<ControlResult>((resolve) => {
@@ -1166,23 +1265,34 @@ export class ClaudePipe {
       const sink = this.proc.stdin as any;
       if (sink && typeof sink.end === "function") await sink.end();
     } catch { /* ignore */ }
-    const deadline = Date.now() + timeoutMs;
-    while (this.proc.exitCode === null && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 100));
-    }
-    if (this.proc.exitCode === null) {
-      try { this.proc.kill("SIGTERM"); } catch { /* ignore */ }
-      const deadline2 = Date.now() + 2000;
-      while (this.proc.exitCode === null && Date.now() < deadline2) {
-        await new Promise(r => setTimeout(r, 100));
+    const proc = this.proc;
+    // Bun leaves exitCode null after a signal death. Wait for either kind of
+    // exit, and recheck status at the deadline before escalating.
+    const hasExited = () => proc.exitCode !== null || proc.signalCode !== null;
+    const waitForExit = async (ms: number): Promise<boolean> => {
+      if (hasExited()) return true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const exited = await Promise.race([
+          proc.exited.then(() => true),
+          new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ms); }),
+        ]);
+        return exited || hasExited();
+      } finally {
+        clearTimeout(timer);
       }
-      if (this.proc.exitCode === null) {
-        try { this.proc.kill("SIGKILL"); } catch { /* ignore */ }
+    };
+    if (!await waitForExit(timeoutMs)) {
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+      if (!await waitForExit(2000)) {
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
       }
     }
     // Let the reader see EOF, so a waiting send is answered before stop() returns.
     if (this.readerDone) await Promise.race([this.readerDone, new Promise(r => setTimeout(r, 500))]);
-    this.failAll(new Error("ClaudePipe: stdout EOF before result event (pipe died)"));
+    // A reader that has not settled yet must not hide already observed proof.
+    if (this.openTurn && this.shouldHoldFailure()) this.holdTurn(this.openTurn);
+    else this.failAll(new PipeStoppedError());
     this.clearReadTimer();
     this.opts.logEvent?.({
       type: "claude_pipe_stopped",
@@ -1219,6 +1329,19 @@ export class ClaudePipe {
     } catch (error) {
       this.opts.logEvent?.({ type: "claude_pipe_reader_error", error: String(error) });
     } finally {
+      // stdout can close just before Bun publishes the child's exit status.
+      // Reap briefly for uncertain EOF diagnostics, without blocking forever
+      // on a child that closed stdout but is still alive. Other policies and
+      // proven stops keep their existing path.
+      const proc = this.proc;
+      if (proc && proc.exitCode === null && proc.signalCode === null && (this.openTurn || this.activeSend)
+        && !this.openTurn?.flags.hasStopEvidence && this.shouldHoldFailure()) {
+        this.clearReadTimer();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try { await Promise.race([proc.exited, new Promise(resolve => { timer = setTimeout(resolve, 50); })]); }
+        catch { /* Missing exit status must not prevent EOF settlement. */ }
+        finally { clearTimeout(timer); }
+      }
       this.onEof();
     }
   }
@@ -1261,13 +1384,34 @@ export class ClaudePipe {
       this.ensureTurn().acc.cliAuthFailure = true;
       return;
     }
+    // Drain evidence for pending work even after an intentional stop.
+    // Never open an unrelated turn or forward output from the stopped pipe.
+    if (this.stopped && !this.openTurn && !this.activeSend?.written) return;
+    // Observe before ensureTurn resets and emits the first live snapshot, as in
+    // the original router. Hold checks still precede display of foreign output.
+    if (!this.holdsFlags()) this.noteLive(evt, "main");
+    if (["assistant", "stream_event", "result"].includes(evt.type) || (evt.type === "user" && Array.isArray(evt.message?.content) && evt.message.content.some((b: any) => b?.type === "tool_result"))) {
+      const turn = this.ensureTurn();
+      const changed = turn.flags.observe(evt, this.nativeProvider());
+      // Local cancellation excludes uncertain failures, never proven evidence.
+      // This decision is synchronous: an interrupt after settlement belongs to
+      // no earlier turn and cannot retract a hold that has already been emitted.
+      const ownAbort = this.ownAbort(turn);
+      if (this.holdsFlags() && (changed || (ownAbort && turn.flags.hasStopEvidence) ||
+        (turn.flags.failure(evt) && this.shouldHoldFailure(turn, evt)))) {
+        if (!turn.flags.hasStopEvidence) turn.flags.error();
+        this.holdTurn(turn, evt.type, evt);
+        return;
+      }
+    }
+    if (this.stopped) return;
     this.canonicalForwarder?.observe(evt);
     this.visibleContext.observe(evt);
 
     const type = evt.type;
     const usageOwner = this.openTurn?.owner ?? (!this.echoSeen ? this.activeSend : null);
     this.usageLedger.observe(evt, usageOwner?.usageSource ?? "internal");
-    this.noteLive(evt, "main");
+    if (this.holdsFlags()) this.noteLive(evt, "main");
     if (type === "control_request") {
       this.opts.logEvent?.({ type: "claude_pipe_control_request_unanswered", subtype: evt.request?.subtype ?? null });
       return;
@@ -1432,6 +1576,7 @@ export class ClaudePipe {
 
   private noteLifecycle(evt: any): void {
     if (evt.state !== "started") return; // Queued and completed events do not mark turn boundaries.
+    if (this.holdsFlags() && this.echoedUuids.has(evt.command_uuid)) return;
     const entry = this.outbound.find((e) => e.uuid === evt.command_uuid);
     if (entry) {
       this.echoSeen = true;
@@ -1444,6 +1589,8 @@ export class ClaudePipe {
   }
 
   private noteReplay(evt: any): void {
+    // A lifecycle+replay pair must not consume a second identical pending steer.
+    if (this.holdsFlags() && typeof evt.uuid === "string" && this.echoedUuids.has(evt.uuid)) return;
     const text = replayText(evt.message?.content);
     if (isCliNoOutputPrompt(text)) this.ensureTurn().acc.observe(evt);
     const entry = this.outbound.find((e) => e.uuid === evt.uuid)
@@ -1474,15 +1621,22 @@ export class ClaudePipe {
       return;
     }
     const spill = entry.writtenTurnSeq < turn.seq && !(this.activeSend && turn.owner === this.activeSend);
+    // Only the first input opening a distinct steer turn is a known starter.
+    // Other inputs folded into it, or into a task/wake turn, remain interjections.
+    const startsTurn = spill && !turn.owner && !turn.steerSpill && !this.activeSend && !turn.foreignCommand && !turn.notices.length;
     if (spill && !turn.owner) turn.steerSpill = true;
-    this.opts.logEvent?.({ type: "claude_pipe_steer_echo", turn: turn.seq, via, spill });
+    this.opts.logEvent?.({ type: "claude_pipe_steer_echo", turn: turn.seq, via, spill, uuid: entry.uuid });
+    this.observeInput(() => this.opts.onSteerEcho?.({ uuid: entry.uuid, turn: turn.seq, startsTurn }));
   }
 
   private ensureTurn(): OpenTurn {
     if (this.openTurn) return this.openTurn;
+    // A new turn wins over the missing-echo fallback for the preceding result.
+    this.finishEchoGrace(false);
     this.turnSeq += 1;
     const turn: OpenTurn = {
       seq: this.turnSeq,
+      flags: new FlagDetector(this.opts.model, this.turnSeq, this.opts.firstTurnAfterCut === true && this.turnSeq === 1, (event) => this.opts.logEvent?.(event)),
       acc: new TurnAccumulator(this.opts, this.canonicalForwarder, this.visibleContext, this.pendingRateLimit),
       owner: null,
       notices: this.pendingNotices,
@@ -1503,6 +1657,7 @@ export class ClaudePipe {
     this.openTurn = turn;
     this.liveTokens.reset(Date.now());
     this.emitLive();
+    this.pump();
     return turn;
   }
 
@@ -1531,7 +1686,7 @@ export class ClaudePipe {
     if (turn.decided) return;
     turn.decided = true;
     if (turn.owner) return;
-    if (this.activeSend?.written && !this.echoSeen) return;
+    if (this.activeSend?.written && this.activeSend.writtenTurnSeq < turn.seq && !this.echoSeen) return;
     turn.announced = true;
     const kind = this.selfKind(turn, null);
     this.opts.logEvent?.({ type: "claude_pipe_self_turn_start", turn: turn.seq, kind, notices: turn.notices.length });
@@ -1540,6 +1695,32 @@ export class ClaudePipe {
 
   private closeTurn(evt: any): void {
     const turn = this.ensureTurn();
+    const send = this.activeSend;
+    if (!turn.owner && send?.written && send.writtenTurnSeq === turn.seq) {
+      // A folded input occasionally has no echo. Wait briefly for a distinct
+      // follow-on turn before attributing this result to the waiting send.
+      this.openTurn = null;
+      this.clearReadTimer();
+      this.echoGrace = { turn, event: evt, send, timer: setTimeout(() => this.finishEchoGrace(true), SELF_TURN_GRACE_MS) };
+      return;
+    }
+    this.completeTurn(turn, evt);
+  }
+
+  private finishEchoGrace(absorbed: boolean): void {
+    const pending = this.echoGrace;
+    if (!pending) return;
+    this.echoGrace = null;
+    clearTimeout(pending.timer);
+    if (absorbed && this.activeSend === pending.send) {
+      pending.turn.owner = pending.send;
+      this.outbound = this.outbound.filter(entry => entry !== pending.send);
+      this.opts.logEvent?.({ type: "claude_pipe_send_echo_missing_absorbed", turn: pending.turn.seq, message_id: pending.send.messageId ?? pending.send.uuid });
+    }
+    this.completeTurn(pending.turn, pending.event);
+  }
+
+  private completeTurn(turn: OpenTurn, evt: any): void {
     const { result, isError: cliError, resultText } = turn.acc.finish(evt);
     if (turn.hopLimit !== null) {
       const note = `(Tool-call limit reached after ${turn.hopLimit} model requests. The saved state is ready for the next turn.)`;
@@ -1562,13 +1743,15 @@ export class ClaudePipe {
     if (expired.length) {
       this.outbound = this.outbound.filter((e) => !expired.includes(e));
       this.opts.logEvent?.({ type: "claude_pipe_steer_echo_missing", count: expired.length });
+      for (const entry of expired) this.observeInput(() => this.opts.onSteerExpired?.(entry.uuid));
     }
     if (this.outbound.some((e) => e.kind === "steer") || this.pendingNotices.length) this.expectTurn();
 
     let owner = turn.owner;
     const originKind = result.originKind ?? null;
-    if (!owner && this.activeSend?.written && !this.echoSeen && !originKind && !turn.foreignCommand && !turn.notices.length) {
-      // Without CLI echoes, unmarked results need a waiting-send fallback to avoid hanging the caller.
+    if (!owner && this.activeSend?.written && this.activeSend.writtenTurnSeq < turn.seq && !this.echoSeen && !originKind && !turn.foreignCommand && !turn.notices.length) {
+      // Without echoes, only a turn opened AFTER the write can own it.
+      // An input written into an existing self turn may miss it and start the next turn.
       owner = this.activeSend;
       this.outbound = this.outbound.filter((e) => e !== owner);
       if (!this.fallbackLogged) {
@@ -1583,20 +1766,15 @@ export class ClaudePipe {
       (result.rateLimitInfo?.status !== "rejected" && claudeAuthExpired(this.opts.authProfile, failureText, code))));
     // An intentional budget interrupt is an orderly turn boundary, even if the CLI reports an error.
     const isError = cliError && (turn.hopLimit === null || auth || result.rateLimitInfo?.status === "rejected");
-    let errorFields: { subtype: string | null; status_code: number | string | null; error: string } | undefined;
-    if (isError) {
-      const subtype = typeof evt.subtype === "string" ? evt.subtype : null;
-      const statusCode = (typeof code === "number" && Number.isFinite(code)) || (typeof code === "string" && code.length <= 100) ? code : null;
-      const details = [subtype ? `subtype ${subtype}` : "", statusCode !== null ? `status ${statusCode}` : ""].filter(Boolean);
-      const text = failureText || `no error text from the CLI${details.length ? ` (${details.join(", ")})` : ""}`;
-      // Keep routing decisions independent of redaction and share one bounded diagnosis with both owners.
-      errorFields = {
-        subtype: subtype === null ? null : this.opts.toolRecords!.diagnostic(subtype),
-        status_code: statusCode === null ? null : this.opts.toolRecords!.diagnostic(statusCode),
-        // An expired sign-in keeps its fixed wording; the CLI's own sentence about it never reaches a log.
-        error: auth ? "Claude sign-in expired" : this.opts.toolRecords!.diagnostic(text).slice(0, 600),
-      };
+    const errorFields = isError ? this.errorFields(evt, auth) : undefined;
+    // Use the CLI's success, not the normalized isError: a hop-limit interrupt
+    // resolves normally for callers but does not confirm subscription telemetry.
+    if (!cliError && evt.subtype === "success" && turn.hopLimit === null && !this.turnInterrupted && !this.stopped && !this.eof) {
+      try { this.opts.onSuccessfulTurn?.(); }
+      catch { /* Optional telemetry cannot invalidate a completed turn. */ }
     }
+    this.turnInterrupted = false;
+    this.observeInput(() => this.opts.onTurnBoundary?.({ turn: turn.seq, held: false }));
     if (owner && owner.kind === "send") {
       if (this.activeSend === owner) this.activeSend = null;
       this.opts.logEvent?.({ type: "claude_pipe_turn_end", turn: turn.seq, owner: "brain", result_index: result.resultIndex, origin: originKind, is_error: isError, ...errorFields });
@@ -1623,6 +1801,11 @@ export class ClaudePipe {
     this.pump();
   }
 
+  private observeInput(callback: () => void): void {
+    try { callback(); }
+    catch (error) { this.opts.logEvent?.({ type: "claude_pipe_input_observer_error", error: String(error) }); }
+  }
+
   private emitSelf(event: SelfTurnEvent): void {
     try {
       this.opts.onSelfTurn?.(event);
@@ -1637,10 +1820,13 @@ export class ClaudePipe {
       const payload = JSON.stringify({ type: "user", uuid: entry.uuid, message: { role: "user", content: entry.text } }) + "\n";
       const sink = this.proc.stdin as any;
       sink.write(payload);
-      if (typeof sink.flush === "function") void sink.flush();
       entry.written = true;
       entry.writtenTurnSeq = this.turnSeq;
       this.outbound.push(entry);
+      // Once accepted by stdin, a flush failure cannot prove non-delivery.
+      try {
+        if (typeof sink.flush === "function") void Promise.resolve(sink.flush()).catch(() => undefined);
+      } catch { /* The ordinary EOF/timeout path settles written inputs. */ }
       return true;
     } catch {
       return false;
@@ -1650,8 +1836,13 @@ export class ClaudePipe {
   private pump(): void {
     const entry = this.queuedSend;
     if (!entry || this.eof || this.stopped || !this.proc) return;
-    if (this.openTurn || this.activeSend) return;
-    const wait = this.expectTurnUntil - Date.now();
+    const blocked = this.activeSend || (this.openTurn && (this.openTurn.owner || !entry.steerable));
+    const wait = this.openTurn ? 0 : this.expectTurnUntil - Date.now();
+    if ((blocked || wait > 0) && !entry.parked) {
+      entry.parked = true;
+      this.opts.logEvent?.({ type: "claude_pipe_send_parked", turn: this.openTurn?.seq ?? null, message_id: entry.messageId ?? entry.uuid });
+    }
+    if (blocked) return;
     if (wait > 0) {
       if (!this.waitLogged) {
         this.waitLogged = true;
@@ -1664,10 +1855,11 @@ export class ClaudePipe {
     this.waitLogged = false;
     this.queuedSend = null;
     if (!this.writeLine(entry)) {
-      entry.reject?.(new Error("ClaudePipe: stdin write failed"));
+      entry.reject?.(new PipeNotSentError(new Error("stdin write failed")));
       return;
     }
     this.activeSend = entry;
+    if (this.openTurn) this.opts.logEvent?.({ type: "claude_pipe_send_into_open_turn", turn: this.openTurn.seq, message_id: entry.messageId ?? entry.uuid });
     this.visibleContext.addUserPayload(entry.text);
     try { entry.onWritten?.(); } catch (error) {
       this.opts.logEvent?.({ type: "claude_pipe_on_written_error", error: String(error) });
@@ -1690,16 +1882,91 @@ export class ClaudePipe {
   /** An idle pipe is silent by design; its death shows as EOF. */
   private armReadTimer(): void {
     this.clearReadTimer();
-    if (this.eof || this.stopped) return;
+    if (this.eof || this.stopped || this.echoGrace) return;
     if (!this.openTurn && !this.activeSend) return;
     const ms = pipeReadTimeoutMs(this.openTurn?.acc.outstandingTools() ?? 0);
     this.readTimer = setTimeout(() => this.onReadTimeout(ms), ms);
   }
 
+  private ownAbort(turn: OpenTurn | null = this.openTurn): boolean {
+    return this.stopped || this.turnInterrupted || (turn !== null && turn.hopLimit !== null);
+  }
+
+  // Known account failures need their existing limit notice or sign-in recovery,
+  // not an uncertain provider hold. Proven stops still take precedence.
+  private hasClassifiedFailure(turn: OpenTurn | null, evt?: any): boolean {
+    if (turn?.flags.hasStopEvidence) return false;
+    const limit = turn?.acc.rateLimitInfo ?? this.pendingRateLimit;
+    if (limit?.status === "rejected") return true;
+    if (!this.opts.authProfile) return false;
+    if (turn?.acc.cliAuthFailure || this.stderrAuthFailure) return true;
+    // Without a result, only observed diagnostics count: stale credentials alone
+    // do not classify a pipe death or timeout as an expired sign-in.
+    if (evt?.type !== "result") return false;
+    const resultText = typeof evt.result === "string" ? evt.result : evt.result == null ? "" : String(evt.result);
+    const text = resultText || (Array.isArray(evt.errors) ? evt.errors.filter((e: unknown) => typeof e === "string").join("\n") : "");
+    const code = evt.status_code ?? evt.statusCode ?? evt.auth_status_code ?? evt.status ?? evt.error?.status ?? evt.error?.status_code ?? evt.error?.code ?? evt.error?.type ?? evt.error_code;
+    return claudeAuthExpired(this.opts.authProfile, text, code);
+  }
+
+  private shouldHoldFailure(turn: OpenTurn | null = this.openTurn, evt?: any): boolean {
+    return this.holdsFlags() && (turn?.flags.hasStopEvidence === true ||
+      (!this.ownAbort(turn) && !this.hasClassifiedFailure(turn, evt)));
+  }
+
+  // Shared with the ordinary result-error path; diagnostics never enter held errors or conversation records.
+  private errorFields(evt: any, auth = false): { subtype: string | null; status_code: number | string | null; error: string } {
+    const resultText = typeof evt.result === "string" ? evt.result : evt.result == null ? "" : String(evt.result);
+    const assistantText = evt.type === "assistant" ? (typeof evt.message?.content === "string" ? evt.message.content
+      : Array.isArray(evt.message?.content) ? evt.message.content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n") : "") : "";
+    const failureText = resultText || (Array.isArray(evt.errors) ? evt.errors.filter((e: unknown) => typeof e === "string").join("\n") : "")
+      || (evt.type === "assistant" ? assistantText || (typeof evt.error === "string" ? evt.error : evt.error?.message) : "");
+    const code = evt.status_code ?? evt.statusCode ?? evt.auth_status_code ?? evt.status ?? evt.error?.status ?? evt.error?.status_code ?? evt.error?.code ?? evt.error?.type ?? evt.error_code;
+    const subtype = typeof evt.subtype === "string" ? evt.subtype : null;
+    const statusCode = (typeof code === "number" && Number.isFinite(code)) || (typeof code === "string" && code.length <= 100) ? code : null;
+    const details = [subtype ? `subtype ${subtype}` : "", statusCode !== null ? `status ${statusCode}` : ""].filter(Boolean);
+    const text = failureText || `no error text from the CLI${details.length ? ` (${details.join(", ")})` : ""}`;
+    return {
+      subtype: subtype === null ? null : this.opts.toolRecords!.diagnostic(subtype),
+      status_code: statusCode === null ? null : this.opts.toolRecords!.diagnostic(statusCode),
+      error: auth ? "Claude sign-in expired" : this.opts.toolRecords!.diagnostic(text).slice(0, 600),
+    };
+  }
+
+  private holdTurn(turn: OpenTurn, cause: "result" | "assistant" | "read_timeout" | "eof" = "eof", evt?: any): void {
+    if (!turn.owner && this.currentTurnIsSend()) turn.owner = this.activeSend;
+    const diagnosis: Record<string, unknown> = {};
+    if (turn.flags.uncertain) {
+      diagnosis.cause = cause;
+      if (evt) {
+        Object.assign(diagnosis, this.errorFields(evt));
+        for (const key of ["stop_reason", "terminal_reason"]) {
+          const value = evt[key] ?? evt.message?.[key];
+          if (value != null) diagnosis[key] = String(this.opts.toolRecords!.diagnostic(value)).slice(0, 100);
+        }
+      } else if (cause === "eof") {
+        diagnosis.exit_code = this.proc?.exitCode ?? null;
+        diagnosis.signal = this.proc?.signalCode ?? null;
+      }
+    }
+    this.opts.logEvent?.({ type: "claude_pipe_turn_held", turn: turn.seq, stage: turn.flags.stage, ordered: this.opts.model, uncertain: turn.flags.uncertain, ...diagnosis });
+    this.observeInput(() => this.opts.onTurnBoundary?.({ turn: turn.seq, held: true, uncertain: turn.flags.uncertain, stage: turn.flags.stage }));
+    this.failAll(new FlagHeldError(turn.flags.stage, turn.flags.uncertain));
+    void this.stop(0).catch(() => undefined);
+  }
+
   private onReadTimeout(ms: number): void {
     this.readTimer = null;
     if (this.eof || this.stopped) return;
+    // A completed turn waiting only for echo attribution is not a provider halt.
+    if (this.echoGrace) { this.finishEchoGrace(true); return; }
     this.opts.logEvent?.({ type: "claude_pipe_read_timeout", ms, open_turn: this.openTurn?.seq ?? null, waiting_send: Boolean(this.activeSend) });
+    if (this.shouldHoldFailure()) {
+      const turn = this.ensureTurn();
+      if (!turn.flags.hasStopEvidence) turn.flags.error();
+      this.holdTurn(turn, "read_timeout");
+      return;
+    }
     this.failAll(new Error(`ClaudePipe: turn timeout after ${ms}ms`));
     void this.stop(1000).catch(() => undefined);
   }
@@ -1707,16 +1974,25 @@ export class ClaudePipe {
   private onEof(): void {
     if (this.eof) return;
     this.eof = true;
+    this.finishEchoGrace(true);
     this.clearReadTimer();
     this.clearExpectTimer();
     this.opts.logEvent?.({ type: "claude_pipe_eof", stopped: this.stopped, exit_code: this.proc?.exitCode ?? null, open_turn: this.openTurn?.seq ?? null });
-    this.failAll(new Error("ClaudePipe: stdout EOF before result event (pipe died)"));
+    if (this.shouldHoldFailure() && (this.openTurn || this.activeSend)) {
+      // An unexplained EOF before result must not retry the starting input.
+      const turn = this.ensureTurn();
+      if (!turn.flags.hasStopEvidence) turn.flags.error();
+      this.holdTurn(turn);
+    } else this.failAll(this.stopped
+      ? new PipeStoppedError()
+      : new Error("ClaudePipe: stdout EOF before result event (pipe died)"));
   }
 
   flushUsage(): void { this.usageLedger.snapshot(); }
 
   private failAll(error: Error): void {
-    if (this.opts.authProfile && (this.stderrAuthFailure || this.openTurn?.acc.cliAuthFailure)) error = new ClaudeAuthExpiredError();
+    this.finishEchoGrace(true);
+    if (!(error instanceof FlagHeldError) && this.opts.authProfile && (this.stderrAuthFailure || this.openTurn?.acc.cliAuthFailure)) error = new ClaudeAuthExpiredError();
     this.usageLedger.finish();
     // Pipe death makes helper completion unobservable; mark tasks lost rather than successful.
     for (const [id, task] of this.bgTasks) {
@@ -1732,9 +2008,13 @@ export class ClaudePipe {
     this.outbound = [];
     const turn = this.openTurn;
     this.openTurn = null;
-    for (const entry of sends) entry.reject?.(error);
-    if (turn && !(turn.owner && sends.includes(turn.owner))) {
-      this.emitSelf({ phase: "end", turn: turn.seq, kind: this.selfKind(turn, null), notices: turn.notices, wakePrompt: null, status: "lost", error: error.message, authExpired: error instanceof ClaudeAuthExpiredError, originKind: null, resultIndex: null, result: null, announced: turn.announced });
+    const interjection = error instanceof FlagHeldError && turn
+      ? sends.find(entry => entry.written && entry.writtenTurnSeq === turn.seq) : undefined;
+    for (const entry of sends) entry.reject?.(entry === interjection && error instanceof FlagHeldError
+      ? new PipeHeldInterjectionError(error.stage, error.uncertain)
+      : entry.written ? error : new PipeNotSentError(error));
+    if (turn && (interjection || !(turn.owner && sends.includes(turn.owner)))) {
+      this.emitSelf({ phase: "end", turn: turn.seq, kind: this.selfKind(turn, null), notices: turn.notices, wakePrompt: null, status: "lost", error: error.message, authExpired: error instanceof ClaudeAuthExpiredError, ...(error instanceof FlagHeldError ? { heldStage: error.stage, heldUncertain: error.uncertain } : {}), originKind: null, resultIndex: null, result: null, announced: turn.announced });
     }
   }
 }

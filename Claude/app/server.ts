@@ -17,7 +17,7 @@ import { websocketOriginAllowed } from "./ws-origin";
 import { HouseLookStore, HouseLookInputError, readLookBody, MAX_LOOK_BODY_BYTES } from "./house-look";
 import { parseEnv } from "../../shared/scripts/env-file";
 import { withCredentialLock, writePrivateText } from "../../shared/scripts/credential-store";
-import { KeySetupError, keySetupHead, saveHeadKey } from "./brain-key-setup";
+import { KeySetupError, keySetupHead, keySetupLabel, saveHeadKey } from "./brain-key-setup";
 import { createHash, timingSafeEqual as bufferTimingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { boundedRequest, REQUEST_BODY_MAX } from "./request-body";
@@ -29,6 +29,7 @@ import { applyDoctorMutes, parseDoctorMutes, pruneDoctorMutes, rawDoctorStatus, 
 import { serveStatic } from "hono/bun";
 import { checkEmailBlacklist } from "./config/email-blacklist";
 import { loadStrings, t as translate, clientScript, pageVersion, escapeHtml as escapeText } from "./strings";
+import { AGY_HEAD_ENV_KEYS, agyHeadEnvLines, agySignedIn, startAgySignIn, finishAgySignIn, validAgyCode } from "../../shared/scripts/agy-signin";
 import { claudeSignedIn, finishClaudeSignIn, localRunner, startClaudeSignIn, claudeScreenExpired, needsClaudeLogin, parseClaudeAuth, claudeProfile } from "../../shared/scripts/claude-signin";
 import { chatgptAuthJson, exchangeChatGptCode, GPT_HEAD_ENV_KEYS, gptHeadEnvLines, probeChatGpt, startChatGptSignIn, type ChatGptSignInAttempt } from "../../shared/scripts/chatgpt-signin";
 import { ansiToHtml } from "./ansi";
@@ -1040,12 +1041,14 @@ app.use("*", async (c, publicNext) => {
     return next();
   }
 
-  // Muting is a human decision, and so is signing the server in to a Claude
-  // account: neither the agent bearer nor local/dev trust suffices.
-  if (path === "/api/doctor/mute" || path.startsWith("/api/brain/claude-signin/") || path.startsWith("/api/brain/chatgpt-signin/") || path.startsWith("/api/brain/key-setup/")) {
+  // Muting and account sign-in are human decisions:
+  // neither the agent bearer nor local/dev trust suffices.
+  if (path === "/api/doctor/mute" || path.startsWith("/api/brain/claude-signin/") || path.startsWith("/api/brain/chatgpt-signin/") || path.startsWith("/api/brain/agy-signin/") || path.startsWith("/api/brain/key-setup/")) {
     if (!APP_SESSION_SECRET) return c.json({ error: "unauthorized" }, 401);
+    c.header("Cache-Control", "no-store");
     const authenticated = await isAuthenticatedFromCookie(c.req.header("cookie") || "").catch(() => false);
     if (!authenticated) return c.json({ error: "unauthorized" }, 401);
+    if (!websocketOriginAllowed(c.req.raw, calendarConfig.publicUrl)) return c.json({ error: "Forbidden origin" }, 403);
     return next();
   }
 
@@ -1670,11 +1673,79 @@ app.post("/api/brain/key-setup/:head/save", async (c) => {
   try {
     const body = await c.req.json().catch(() => null);
     await saveHeadKey(BRAIN_ENV_FILES[0]!, head, body?.key);
-    return c.json({ ok: true, effective: S("brainMenu.key.saved") });
+    return c.json({ ok: true, effective: S("brainMenu.key.saved", { name: keySetupLabel(head) }) });
   } catch (error) { return headKeyError(c, error); }
 });
 
 let chatgptAttempt: { attempt: ChatGptSignInAttempt; at: number } | null = null;
+
+// Pin the binary and profile to the link. Concurrent requests must not replace a waiting login.
+let agyAttempt: { bin: string; geminiDir?: string; appDataDir?: string; at: number } | null = null;
+let agySignInBusy = false;
+function agyHouseSettings() {
+  const env: Record<string, string> = {};
+  for (const file of BRAIN_ENV_FILES) {
+    const parsed = parseEnv(readText(file));
+    for (const key of ["BRAIN_STATE_DIR", "BRAIN_AGY_APP_DATA_DIR", ...AGY_HEAD_ENV_KEYS]) {
+      if (!env[key]?.trim() && parsed[key]?.trim()) env[key] = parsed[key];
+    }
+  }
+  return {
+    env, stateDir: env.BRAIN_STATE_DIR?.trim() || join(BRAIN_DIR, "state"),
+    bin: env.BRAIN_AGY_BIN?.trim(), geminiDir: env.BRAIN_AGY_GEMINI_DIR?.trim(),
+    appDataDir: env.BRAIN_AGY_APP_DATA_DIR?.trim(),
+  };
+}
+function prepareAgyHead(bin: string, geminiDir?: string) {
+  const { env, stateDir } = agyHouseSettings();
+  const lines = agyHeadEnvLines(env, { bin, geminiDir, houseDir: EMBERVY_HOME_DIR, stateDir, bunPath: process.execPath });
+  // The leading newline also handles an existing file without a final newline.
+  if (lines.length) appendFileSync(BRAIN_ENV_FILES[0]!, `\n${lines.join("\n")}\n`, { mode: 0o600 });
+}
+app.post("/api/brain/agy-signin/start", async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
+  if (agySignInBusy) return c.json({ error: "Gemini sign-in is busy" }, 409);
+  agySignInBusy = true;
+  agyAttempt = null;
+  try {
+    const settings = agyHouseSettings();
+    const already = await agySignedIn(localRunner, settings);
+    if (already.signedIn && already.bin) {
+      prepareAgyHead(already.bin, settings.geminiDir);
+      return c.json({ ok: true, already: true });
+    }
+    const started = await startAgySignIn(localRunner, { ...settings, installIfMissing: true });
+    if (!started.ok) return c.json({ error: "Could not start Gemini sign-in. Request a new link." }, 502);
+    agyAttempt = { bin: started.bin, geminiDir: settings.geminiDir, appDataDir: settings.appDataDir, at: Date.now() };
+    return c.json({ ok: true, url: started.url });
+  } catch { return c.json({ error: "Could not prepare Gemini sign-in" }, 502); }
+  finally { agySignInBusy = false; }
+});
+app.post("/api/brain/agy-signin/code", async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
+  if (agySignInBusy) return c.json({ error: "Gemini sign-in is busy" }, 409);
+  agySignInBusy = true;
+  try {
+    const body = await c.req.json().catch(() => null);
+    const input = typeof body?.code === "string" ? body.code : "";
+    // Reject oversized input rather than silently truncating a credential.
+    if (!validAgyCode(input)) return c.json({ error: "Paste a valid authorization code or Antigravity callback URL" }, 400);
+    const waiting = agyAttempt;
+    if (!waiting || Date.now() - waiting.at > 15 * 60_000) return c.json({ error: "Request a new Gemini sign-in link" }, 409);
+    const done = await finishAgySignIn(localRunner, input.trim(), waiting);
+    agyAttempt = null;
+    if (!done.ok) return c.json({ error: "Gemini sign-in was not confirmed. Request a new link." }, 400);
+    prepareAgyHead(waiting.bin, waiting.geminiDir);
+    return c.json({ ok: true });
+  } catch {
+    // Neither runner exceptions nor submitted credentials belong in responses or logs.
+    agyAttempt = null;
+    return c.json({ error: "Could not complete Gemini sign-in" }, 502);
+  } finally { agySignInBusy = false; }
+});
+
 const CHATGPT_ATTEMPT_MS = 15 * 60_000;
 function chatgptHouseSettings() {
   let text = "";
@@ -3553,6 +3624,7 @@ const server = Bun.serve({
     // The peer's bounded wait must finish before Bun closes the internal request.
     if (PEERS.length && url.pathname === "/api/internal/peer/send") server.timeout(req, 30);
     if (url.pathname.startsWith("/api/brain/claude-signin/")) server.timeout(req, 120);
+    if (url.pathname.startsWith("/api/brain/agy-signin/")) server.timeout(req, 180);
     // Let the 10 s provider deadline return its safe error before HTTP idles out.
     if (url.pathname.startsWith("/api/brain/key-setup/")) server.timeout(req, 20);
 

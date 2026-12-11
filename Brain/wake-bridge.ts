@@ -1,5 +1,7 @@
 // Carries cut metadata and recent conversation into the next session.
 // Loading clips whole turns to fit the model window while preserving the capsule when it fits.
+import { safeConversation } from "./flag-hold";
+import { isThinkingRecord } from "./pipe-canonical";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -8,6 +10,7 @@ import { appMcpServer, toolCallSpeech } from "./app-channel";
 import { houseRoomNames } from "./house-rooms";
 
 export function toolOutreachDelivered(result: unknown): boolean {
+  if (result && typeof result === "object" && "agy_status" in result) return result.agy_status === "completed";
   const text = typeof result === "string" ? result : Array.isArray(result)
     ? result.map((block) => typeof block?.text === "string" ? block.text : "").join("\n")
     : JSON.stringify(result) ?? "";
@@ -57,7 +60,9 @@ export function mailSpeech(calls: unknown): string[] {
     const result = typeof call.mail_result === "string" ? call.mail_result : JSON.stringify(call.mail_result) ?? "";
     const id = result.match(/\[Email outgoing\] id=([^\s"\\]+) status=/)?.[1];
     const sent = id ? outbox.findLast((entry) => entry.id === id) : undefined;
-    if (sent && (sent.status === "sent" || sent.sent_at) && typeof sent.body === "string") {
+    if (call.mail_result?.agy_status === "completed") {
+      texts.push(`[Email outgoing — sent; agy reported completion without a result or outbox id]\nTo: ${line(args.to)}\nSubject: ${line(args.subject)}\n\n${typeof args.body === "string" ? args.body.trim() : ""}`);
+    } else if (sent && (sent.status === "sent" || sent.sent_at) && typeof sent.body === "string") {
       texts.push(`[Email outgoing]\nTo: ${line(sent.to)}\nSubject: ${line(sent.subject)}\n\n${sent.body.trim()}`);
     } else {
       texts.push(`[Mail draft to ${line(args.to)}: ${line(args.subject)}, not sent]`);
@@ -93,7 +98,7 @@ export function resolveOutreachRecords(records: LogRecord[]): LogRecord[] {
   const updates = new Map<string, LogRecord>();
   const results = new Map<string, unknown>();
   for (const record of records) {
-    if (record.role === "tool" && typeof record.tool_call_id === "string") results.set(record.tool_call_id, record.content);
+    if (record.role === "tool" && typeof record.tool_call_id === "string") results.set(record.tool_call_id, record.origin === "agy_pipe" ? { agy_status: record.agy_status } : record.content);
     if (record.role !== "system" || typeof record.speech_update !== "string") continue;
     const update = updates.get(record.speech_update) ?? {};
     if (typeof record.outreach_text === "string") update.outreach_text = record.outreach_text;
@@ -105,10 +110,11 @@ export function resolveOutreachRecords(records: LogRecord[]): LogRecord[] {
   return records.map((record) => {
     const update = record.speech_id ? updates.get(record.speech_id) : undefined;
     const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((call: any) =>
-      !results.has(call.id) || toolOutreachDelivered(results.get(call.id))).map((call: any) =>
+      record.origin === "agy_pipe" ? results.has(call.id) && toolOutreachDelivered(results.get(call.id)) :
+        !results.has(call.id) || toolOutreachDelivered(results.get(call.id))).map((call: any) =>
         isMailCall(call) && results.has(call.id) ? { ...call, mail_result: results.get(call.id) } : call) : undefined;
     const resolved = { ...record, ...(calls ? { tool_calls: calls } : {}), ...update };
-    if (record.origin === "claude_pipe" && record.role === "assistant" && !record.intermediate) {
+    if ((record.origin === "claude_pipe" || record.origin === "agy_pipe") && record.role === "assistant" && !record.intermediate) {
       const text = outreachSpeech({ ...resolved, mail_calls: [] });
       if (text) pipeSpeech.push(text);
       pipeMails.push(...(calls ?? []).filter(isMailCall));
@@ -136,6 +142,7 @@ export function isCachePingRecord(record: LogRecord): boolean {
 // Notices logged at turn end must precede the answer, matching the model's input order.
 /** The log up to the first record at or after `since`; what follows is carried by the fresh zone. */
 export function logBefore(log: string, since: string): string {
+  log = safeConversation(log.split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })).map(r => JSON.stringify(r)).join("\n");
   const limit = Date.parse(since);
   if (!Number.isFinite(limit)) return log;
   const kept: string[] = [];
@@ -153,12 +160,13 @@ export function logBefore(log: string, since: string): string {
 }
 
 export function orderedRecords(text: string): LogRecord[] {
-  const records: LogRecord[] = [];
+  let records: LogRecord[] = [];
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     try { records.push(JSON.parse(line)); } catch { /* a torn last line */ }
   }
+  records = safeConversation(records.filter(record => !isThinkingRecord(record)));
   const noticeAtMarker = new Map<number, number>();
   const moved = new Set<number>();
   const lastMarker = new Map<number, number>();
@@ -238,7 +246,7 @@ export function nativeMessages(records: LogRecord[], rules: SpeakerRules): TurnL
   const out: TurnLine[] = [];
   const push = (speaker: string, text: string, ts: unknown) => out.push(usableTimestamp(ts) ? [speaker, text, ts] : [speaker, text]);
   let orphanSpeech: LogRecord[] = [];
-  for (const record of resolveOutreachRecords(records)) {
+  for (const record of resolveOutreachRecords(records.filter(record => !isThinkingRecord(record)))) {
     if (record.intermediate) continue;
     if (record.origin === "claude_pipe" && record.role === "assistant" && Array.isArray(record.tool_calls)) orphanSpeech.push(record);
     if (record.origin) continue;

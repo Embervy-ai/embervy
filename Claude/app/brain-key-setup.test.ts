@@ -53,3 +53,34 @@ test("replacement preserves aliases, comments, similar names and unrelated bytes
     }
   } finally { globalThis.fetch = originalFetch; rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("GLM key setup validates z.ai quota responses (HTTP 200 code 200 vs HTTP 200 code 401 vs HTTP 401)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glm-key-probe-"));
+  const file = join(dir, "brain.env");
+  const originalFetch = globalThis.fetch;
+  let nextResp: () => Response = () => Response.json({ code: 200, data: { limits: [] } });
+  let seenUrl = "";
+  globalThis.fetch = (async (input: any) => { seenUrl = String(input); return nextResp(); }) as typeof fetch;
+  try {
+    writeFileSync(file, "OTHER=1\n");
+    await saveHeadKey(file, "glm", "not-a-real-glm-key.123");
+    expect(seenUrl).toBe("https://api.z.ai/api/monitor/usage/quota/limit");
+    expect(readFileSync(file, "utf8")).toBe("OTHER=1\nGLM_CODE_KEY=not-a-real-glm-key.123\n");
+
+    for (const [resp, expected] of [
+      [() => Response.json({ code: 401, msg: "token expired or incorrect", success: false }), "rejected"],
+      [() => new Response("unauthorized", { status: 401 }), "rejected"],
+      [() => Response.json({ code: 200, data: {} }), "unchecked"],
+      [() => new Response("bad gateway", { status: 502 }), "unchecked"],
+    ] as const) {
+      nextResp = resp;
+      let err: unknown;
+      try { await saveHeadKey(file, "glm", "not-a-real-glm-key.999"); } catch (e) { err = e; }
+      expect(err instanceof KeySetupError && err.code === expected).toBe(true);
+      expect(readFileSync(file, "utf8")).toBe("OTHER=1\nGLM_CODE_KEY=not-a-real-glm-key.123\n");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

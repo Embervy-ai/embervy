@@ -1,6 +1,7 @@
 /** system-prompt.ts — opt-in context files and minimal tool rules, read afresh at prompt construction. */
+/** Context files and minimal tool rules, read afresh at prompt construction. */
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { systemPromptMode, type HeadSpec, type SystemPromptMode } from "./heads";
+import { isClaudeCliPipe, systemPromptMode, type HeadSpec, type SystemPromptMode } from "./heads";
 import { loadClaudeToolRules } from "./claude-prompt";
 import { join } from "node:path";
 import { notesDirectory, notesMaxBytes, notesSection } from "./notes";
@@ -47,9 +48,9 @@ function readPromptFile(file: string, maxBytes: number, kind: "context" | "tool_
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-/** Brain supplies opt-in notes to every head, but other context files stay API-only because the CLI loads project instructions itself. */
+/** Native project loaders keep their own context; other pipes receive the project file at birth. */
 export function systemPromptExtras(
-  head: Pick<HeadSpec, "name" | "transport">,
+  head: Pick<HeadSpec, "name" | "transport" | "pipeKind" | "pipeCwd">,
   env: Env,
   log: Log,
   mode: SystemPromptMode = systemPromptMode(head, env),
@@ -65,18 +66,27 @@ export function systemPromptExtras(
   }
   const parsed = Number(env.BRAIN_CONTEXT_FILE_MAX_BYTES);
   const maxBytes = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 80000;
-  if (head.transport === "api") {
+  const externalProjectContext = head.transport === "pipe" && !isClaudeCliPipe(head);
+  if (head.transport === "api" || externalProjectContext) {
     const skills = skillsSection(env, log);
     if (skills) parts.push(skills);
-    const files = (env.BRAIN_CONTEXT_FILES ?? "").split(":").map((file) => file.trim()).filter(Boolean);
+    // An explicitly empty setting disables the fallback. Use the actual pipe working directory.
+    const files = env.BRAIN_CONTEXT_FILES === undefined && externalProjectContext
+      ? [join(head.pipeCwd ?? (env.BRAIN_CLAUDE_CWD?.trim() || import.meta.dir), "CLAUDE.md")]
+      : (env.BRAIN_CONTEXT_FILES ?? "").split(":").map((file) => file.trim()).filter(Boolean);
     const sections: string[] = [];
     for (const file of files) {
-      const text = readPromptFile(file, maxBytes, "context", log);
-      if (text !== null) sections.push(`### ${file}\n\n${text}`);
+      let truncated = false;
+      let failure = "unreadable";
+      const text = readPromptFile(file, maxBytes, "context", event => {
+        if (event.type === "context_file_missing") failure = "missing";
+        log(event);
+      }, () => { truncated = true; });
+      sections.push(`### ${file}\n\n${text === null ? `[Context file ${failure}.]` : text}${truncated ? `\n[Context file truncated after ${maxBytes} bytes.]` : ""}`);
     }
     if (sections.length) parts.push(`## Context files\n\n${sections.join("\n\n")}`);
   }
-  if (mode === "replace") {
+  if (mode === "replace" || head.name === "agy") {
     const file = env.BRAIN_TOOL_RULES_FILE?.trim();
     const rules = file ? readPromptFile(file, maxBytes, "tool_rules", log) : null;
     // An explicitly empty rules file is allowed; missing/unreadable falls back.
@@ -89,10 +99,10 @@ export function systemPromptExtras(
 /** Runtime entry: append does not even look up a CLI. An explicit rules-file
  * override keeps its own semantics; otherwise replace uses the version cache. */
 export async function loadSystemPromptExtras(
-  head: Pick<HeadSpec, "name" | "transport">, env: Env, log: Log,
+  head: Pick<HeadSpec, "name" | "transport" | "pipeKind" | "pipeCwd">, env: Env, log: Log,
   mode: SystemPromptMode = systemPromptMode(head, env),
 ): Promise<string[]> {
-  const automatic = mode === "replace" && !env.BRAIN_TOOL_RULES_FILE?.trim()
+  const automatic = (head.transport === "api" || isClaudeCliPipe(head)) && mode === "replace" && !env.BRAIN_TOOL_RULES_FILE?.trim()
     ? await loadClaudeToolRules(env, log) : null;
   return systemPromptExtras(head, env, log, mode, automatic);
 }

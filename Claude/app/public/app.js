@@ -3775,7 +3775,7 @@
   let bmReloadTimer = null;
   let bmKeyForm = null;
   let bmKeyBusy = false;
-  const bmSignIns = { claude: { url: "", code: "", busy: false }, gpt: { url: "", code: "", busy: false } };
+  const bmSignIns = { claude: { url: "", code: "", busy: false }, gpt: { url: "", code: "", busy: false }, agy: { url: "", code: "", busy: false } };
 
   function showBrainMenuButton(brain) {
     if (!brainMenuBtn) return;
@@ -3975,7 +3975,7 @@
       if (!d.restartOnly) for (const head of d.heads) {
         if (!head.available && !head.setupHidden && head.setup === "key" && Object.hasOwn(BM_KEY_SETUP, head.name)) brainMenuBody.append(bmKeySetup(head));
       }
-      for (const kind of ["claude", "gpt"]) {
+      for (const kind of ["claude", "gpt", "agy"]) {
         if (d.heads.some((h) => h.name === kind && !h.available && !h.current)) brainMenuBody.append(bmSignIn(kind));
       }
     } else if (!brainMenuLoading) {
@@ -4018,8 +4018,11 @@
     brainMenuBody.append(session);
   }
 
-  // Provider-specific help is kept separate from the common key form. GLM is not enabled.
-  const BM_KEY_SETUP = { kimi: { source: () => t("brainMenu.key.kimiSource") } };
+  // Provider-specific help is kept separate from the common key form.
+  const BM_KEY_SETUP = {
+    kimi: { source: () => t("brainMenu.key.kimiSource") },
+    glm: { source: () => t("brainMenu.key.glmSource") },
+  };
   async function bmKeyRequest(head, input) {
     if (bmKeyBusy) return;
     const body = JSON.stringify({ key: input.value });
@@ -4087,6 +4090,12 @@
       title: () => t("brainMenu.gptSignIn.title"), note: () => t("brainMenu.gptSignIn.note"),
       start: () => t("brainMenu.gptSignIn.start"), step2: () => t("brainMenu.gptSignIn.step2"),
       placeholder: () => t("brainMenu.gptSignIn.placeholder"), done: () => t("brainMenu.gptSignIn.done"),
+    },
+    agy: {
+      route: "/api/brain/agy-signin", field: "code",
+      title: () => t("brainMenu.agySignIn.title"), note: () => t("brainMenu.agySignIn.note"),
+      start: () => t("brainMenu.agySignIn.start"), step2: () => t("brainMenu.agySignIn.step2"),
+      placeholder: () => t("brainMenu.agySignIn.placeholder"), done: () => t("brainMenu.agySignIn.done"),
     },
   };
   function bmSignIn(kind) {

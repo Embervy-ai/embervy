@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { validAdapterCacheKey, gptAdapterPort, HEAD_NAMES, resolveHead, resolveHeadChoice, type HeadName, type HeadSpec, type Transport } from "./heads";
+import { validAdapterCacheKey, gptAdapterPort, HEAD_NAMES, visibleHeadNames, resolveHead, resolveHeadChoice, type HeadName, type HeadSpec, type Transport } from "./heads";
 import { MAX_LIVES_READ } from "./wake-bridge";
 
 import { tr } from "./texts";
@@ -39,10 +39,10 @@ export function parseWindow(raw: string): number | null {
   return validWindow(value) ? value : null;
 }
 
-export function parseMove(argument: string): Result<MoveRequest> {
+export function parseMove(argument: string, env: Env = process.env, current?: string): Result<MoveRequest> {
   const [raw, ...parts] = argument.trim().split(/\s+/);
   const name = raw?.toLowerCase();
-  if (!knownHead(name)) return { ok: false, error: tr`${tr(MOVE_USAGE)} — known heads: ${HEAD_NAMES.join(", ")}` };
+  if (!knownHead(name)) return { ok: false, error: tr`${tr(MOVE_USAGE)} — known heads: ${visibleHeadNames(env, current).join(", ")}` };
   const request: MoveRequest = { name };
   for (const part of parts) {
     if (part.startsWith("bridge=")) {
@@ -56,7 +56,7 @@ export function parseMove(argument: string): Result<MoveRequest> {
       if (request.contextWindow !== undefined || value === null) return { ok: false, error: tr("window=K: specify a positive token window once, e.g. 250k, 1m or 500000") };
       request.contextWindow = value;
     } else if (part.startsWith("effort=")) {
-      if (request.effort !== undefined || !/^[a-z][a-z0-9_-]{0,19}$/.test(part.slice(7))) return { ok: false, error: tr("effort=X: specify a valid effort level once") };
+      if (request.effort !== undefined || (name === "agy" ? !part.slice(7) : !/^[a-z][a-z0-9_-]{0,19}$/.test(part.slice(7)))) return { ok: false, error: tr("effort=X: specify a valid effort level once") };
       request.effort = part.slice(7);
     } else if (part.includes("=") || request.model !== undefined || !validModel(part)) {
       return { ok: false, error: tr`invalid or extra argument — ${tr(MOVE_USAGE)}` };
@@ -71,8 +71,8 @@ export function validateHeadState(value: unknown): Result<HeadState> {
   const v = value as Record<string, unknown>;
   if (v.version !== 1) return { ok: false, error: "unknown head state version" };
   if (!knownHead(v.head)) return { ok: false, error: "unknown head in state file" };
-  if (!validModel(v.model) || !validWindow(v.window)) return { ok: false, error: "invalid model or window in head state" };
-  const expected = ["claude", "glm", "kimi"].includes(v.head) ? "pipe" : "api";
+  if (!(validModel(v.model) || (v.head === "agy" && v.model === "")) || !validWindow(v.window)) return { ok: false, error: "invalid model or window in head state" };
+  const expected = ["claude", "glm", "kimi", "agy"].includes(v.head) ? "pipe" : "api";
   if ((v.transport !== "pipe" && v.transport !== "api") || (v.head !== "gpt" && v.transport !== expected)) {
     return { ok: false, error: "invalid transport in head state" };
   }
@@ -85,8 +85,8 @@ export function headStateFor(head: HeadSpec): HeadState {
   return checked.value;
 }
 
-export function prepareMove(argument: string, env: Env): Result<{ target: HeadSpec; state: HeadState; bridgeSessions?: number; effort?: string }> {
-  const parsed = parseMove(argument);
+export function prepareMove(argument: string, env: Env, current?: string): Result<{ target: HeadSpec; state: HeadState; bridgeSessions?: number; effort?: string }> {
+  const parsed = parseMove(argument, env, current);
   if (!parsed.ok) return parsed;
   const request = parsed.value;
   const target = resolveHeadChoice(request.name, env, request);

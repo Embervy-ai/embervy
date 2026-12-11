@@ -285,6 +285,22 @@ describe("shapeBrainHeads", () => {
     ]) expect(shapeBrainHeads({ ...RAW, ...metadata })).toEqual(menu);
   });
 
+  test("empty current model (e.g. fresh Gemini/agy CLI default) shapes cleanly instead of 502", () => {
+    const raw = {
+      current: { head: "agy", model: "", transport: "pipe", effort: null, effortApplied: "high", effortVia: "cli", supportsEffort: true, effortLevels: ["low", "medium", "high", "xhigh"] },
+      heads: [{ name: "agy", label: "Gemini", available: true, models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", family: "Gemini", version: "Gemini 4 Neon" }] }],
+    };
+    const m = shapeBrainHeads(raw)!;
+    expect(m).not.toBeNull();
+    expect(m.current.head).toBe("agy");
+    expect(m.current.headLabel).toBe("Gemini");
+    expect(m.current.model).toBe("");
+    expect(m.current.modelLabel).toBe("default");
+    expect(m.current.family).toBeNull();
+    expect(m.heads[0]!.current).toBe(true);
+    expect(m.heads[0]!.families[0]!.models[0]!.kind).toBe("model");
+  });
+
   test("garbage → null", () => {
     expect(shapeBrainHeads(null)).toBeNull();
     expect(shapeBrainHeads("x")).toBeNull();
@@ -454,19 +470,69 @@ function menuSurface(extraRequest?: string) {
   return { controls, elements, refresh, requests, change, fixture, load, texts, all, body };
 }
 
+describe("Gemini sign-in menu", () => {
+  const raw = (available: boolean) => ({ ...RAW, heads: [...RAW.heads,
+    { name: "agy", label: "Gemini", available, reason: available ? null : "Gemini is not signed in", models: [] },
+  ] });
+  test("projection preserves Gemini identity and availability without inventing model entries", () => {
+    for (const available of [false, true]) {
+      const head = shapeBrainHeads(raw(available))!.heads.find(h => h.name === "agy")!;
+      expect(head).toMatchObject({ name: "agy", label: "Gemini", available, current: false, families: [] });
+      expect(head.reason).toBe(available ? null : "Gemini is not signed in");
+    }
+  });
+  test("only an unavailable, inactive Gemini shows sign-in", async () => {
+    const ui = menuSurface();
+    await ui.load(shapeBrainHeads(raw(false)));
+    expect(ui.texts()).toContain("brainMenu.agySignIn.title");
+    expect(ui.texts()).toContain("brainMenu.agySignIn.start");
+    await ui.load(shapeBrainHeads(raw(true)));
+    expect(ui.texts()).not.toContain("brainMenu.agySignIn.title");
+    const active = { ...raw(false), current: { ...RAW.current, head: "agy", model: "gemini-test" } };
+    await ui.load(shapeBrainHeads(active));
+    expect(ui.texts()).not.toContain("brainMenu.agySignIn.title");
+  });
+  test("Gemini posts its callback as code and refreshes the menu after completion", async () => {
+    const ui = menuSurface();
+    await ui.load(shapeBrainHeads(raw(false)));
+    const button = (text: string) => ui.all(ui.body).find(n => n.tagName === "button" && n.textContent === text)!;
+    const start = button("brainMenu.agySignIn.start").listeners.click!();
+    const request = ui.requests.at(-1)!;
+    expect(request.path).toBe("/api/brain/agy-signin/start");
+    expect(request.init.credentials).toBe("include");
+    request.resolve(Response.json({ ok: true, url: "https://accounts.google.com/o/oauth2/auth?state=test" }));
+    await start;
+    const input = ui.all(ui.body).find(n => n.tagName === "input")!;
+    expect((input as any).placeholder).toBe("brainMenu.agySignIn.placeholder");
+    input.value = "https://antigravity.google/oauth-callback?code=not-a-real-code";
+    input.listeners.input!();
+    const finishing = button("brainMenu.claudeSignIn.finish").listeners.click!();
+    const submitted = ui.requests.at(-1)!;
+    expect(submitted.path).toBe("/api/brain/agy-signin/code");
+    expect(JSON.parse(String(submitted.init.body))).toEqual({ code: input.value });
+    submitted.resolve(Response.json({ ok: true }));
+    for (let i = 0; i < 20 && ui.requests.at(-1) === submitted; i++) await Bun.sleep(1);
+    expect(ui.requests.at(-1)!.path).toBe("/api/brain/heads");
+    ui.requests.at(-1)!.resolve(Response.json(shapeBrainHeads(raw(true))));
+    await finishing;
+    expect(ui.texts()).not.toContain("brainMenu.agySignIn.title");
+    expect(ui.all(ui.body).some(n => n.tagName === "input")).toBe(false);
+  });
+});
+
 describe("Brain key setup surface", () => {
   const raw = (name = "kimi", available = false, setup: unknown = "key") => ({ ...RAW,
     heads: [...RAW.heads, { name, label: name, available, reason: "translated arbitrary reason", setup, models: [] }],
   });
   test("only the advertised, supported missing-key head has Set up; no string matching", async () => {
     const ui = menuSurface();
-    for (const data of [raw(), raw("kimi", true), raw("kimi", false, null), raw("glm"), raw("constructor"), RAW,
+    for (const data of [raw(), raw("kimi", true), raw("kimi", false, null), raw("glm"), raw("glm", true), raw("grok"), raw("constructor"), RAW,
       { restartOnly: true, current: { headLabel: "Claude Code" }, heads: [] }]) {
       await ui.load(shapeBrainHeads(data) || data);
-      const expected = data.heads.some((h: any) => h.name === "kimi" && !h.available && h.setup === "key");
+      const expected = data.heads.some((h: any) => (h.name === "kimi" || h.name === "glm") && !h.available && h.setup === "key");
       expect(ui.texts().includes("brainMenu.key.setup")).toBe(expected);
       expect(ui.texts().some(text => /remove/i.test(text))).toBe(false);
-      expect(ui.all(ui.body).filter(n => n.tagName === "section" && n.children[0]?.textContent === "kimi")).toHaveLength(expected ? 1 : 0);
+      expect(ui.all(ui.body).filter(n => n.tagName === "section" && (n.children[0]?.textContent === "kimi" || n.children[0]?.textContent === "glm"))).toHaveLength(expected ? 1 : 0);
     }
   });
   test("hidden setup never hides an available head from the Head selector", async () => {

@@ -81,10 +81,21 @@ export class AppImageTurn {
   private total = 0;
   private parts = new Map<TextMessage, ImagePart[]>();
   private originals: TextMessage[] = [];
-  constructor(private readonly config: AppImageConfig, private readonly transport: string) {}
+  constructor(private readonly config: AppImageConfig, private readonly transport: string,
+    private readonly onSkipped?: (reason: string) => void) {}
+
+  /** Stage a prompt's validation budget; adopt only after stdin accepts it. */
+  fork(): AppImageTurn {
+    const copy = new AppImageTurn(this.config, this.transport, this.onSkipped);
+    copy.count = this.count; copy.total = this.total;
+    return copy;
+  }
 
   prepare(text: string, refs: readonly AppImageRef[]): { text: string; parts: ImagePart[] } {
-    if (!this.config.enabled || this.transport !== "api") return { text, parts: [] };
+    if (!this.config.enabled || this.transport !== "api") {
+      if (refs.length) this.onSkipped?.(!this.config.enabled ? "App images are disabled" : "Transport does not support images");
+      return { text, parts: [] };
+    }
     const notes: string[] = [], parts: ImagePart[] = [];
     for (const ref of refs) {
       const name = safeName(ref);
@@ -129,6 +140,7 @@ export class AppImageTurn {
         notes.push(imageNote(name, mime, size));
       } catch {
         // Fixed reasons only; never stringify filesystem errors or file contents.
+        this.onSkipped?.(reason);
         notes.push(`${imageNote(name, mime, size)} Image not attached: ${reason}.`);
       } finally { if (fd !== undefined) closeSync(fd); }
     }

@@ -32,3 +32,14 @@ for (const scope of ["system", "user"]) {
     });
   }
 }
+
+test("doctor recognises agy built-in search_web when BRAIN_AGY_BUILTIN_TOOLS=allow", () => {
+  const base = { BRAIN_HEAD: "agy", BRAIN_AGY_BIN: "/usr/bin/agy", BRAIN_AGY_LOGIN_CHECK: "0", BRAIN_CONTROL_TOKEN: "test-control-token-123456", BRAIN_STATE_DIR: "/nonexistent-doctor-test" };
+  const allowed = doctor({ ...base, BRAIN_AGY_BUILTIN_TOOLS: "allow", BRAIN_AGY_DISALLOWED_TOOLS: "swarm,run_workflow" }, () => true);
+  const webAllowed = allowed.checks.find((c) => c.name === "web-backend");
+  expect(webAllowed?.detail).toContain("agy built-in search_web");
+  expect(webAllowed?.detail).not.toContain("Warning:");
+
+  const blocked = doctor({ ...base, BRAIN_AGY_BUILTIN_TOOLS: "allow", BRAIN_AGY_DISALLOWED_TOOLS: "swarm,search_web" }, () => true);
+  expect(blocked.checks.find((c) => c.name === "web-backend")?.detail).toContain("Warning:");
+});

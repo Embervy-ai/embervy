@@ -3,12 +3,14 @@
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgyAcp, AgyAuthenticationError } from "./agy-acp";
 
 export interface ModelInfo {
   id: string;
   label: string;
   description?: string;
   resolvedModel?: string;
+  aliases?: string[];
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
 }
@@ -259,4 +261,108 @@ export async function probeGptModels(authFile: string, opts: ProbeOptions = {}):
     authorization: `Bearer ${tok.access_token}`, "chatgpt-account-id": tok.account_id,
     "OpenAI-Beta": "responses=experimental", originator: "codex_cli_rs", accept: "application/json",
   }, modelsFromGptBody, opts);
+}
+
+const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+const AGY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const AGY_EFFORT = /^[a-z][a-z0-9_-]{0,19}$/;
+
+function sortEffortLevels(levels: Iterable<string>): string[] {
+  const unique = [...new Set(levels)].filter((l) => AGY_EFFORT.test(l));
+  return unique.sort((a, b) => {
+    const ia = AGY_EFFORT_ORDER.indexOf(a);
+    const ib = AGY_EFFORT_ORDER.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+export function modelsFromAgySession(session: unknown): ModelInfo[] | null {
+  if (!session || typeof session !== "object") return null;
+  const obj = session as Record<string, any>;
+  const configOptions = Array.isArray(obj.configOptions) ? obj.configOptions : [];
+  const modelOpt = configOptions.find((opt: any) => opt && typeof opt === "object" && opt.id === "model");
+  const thoughtOpt = configOptions.find((opt: any) => opt && typeof opt === "object" && opt.id === "thought_level");
+  const available = Array.isArray(obj.models?.availableModels) ? obj.models.availableModels : [];
+  const currentModel = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : "";
+  const activeThoughtLevels = Array.isArray(thoughtOpt?.options)
+    ? thoughtOpt.options.map((o: any) => (typeof o?.value === "string" ? o.value.trim() : "")).filter((v: string) => AGY_EFFORT.test(v))
+    : [];
+
+  if (Array.isArray(modelOpt?.options) && modelOpt.options.length > 0) {
+    const baseEntries = modelOpt.options
+      .filter((o: any) => typeof o?.value === "string" && AGY_ID.test(o.value.trim()))
+      .map((o: any) => ({
+        id: o.value.trim(),
+        label: typeof o.name === "string" && o.name.trim() ? o.name.trim().slice(0, 60) : o.value.trim(),
+      }));
+    if (!baseEntries.length) return null;
+    const baseIds = new Set(baseEntries.map((e: { id: string }) => e.id));
+    return baseEntries.map(({ id, label }: { id: string; label: string }) => {
+      const aliases: string[] = [];
+      const effortLevels: string[] = [];
+      for (const m of available) {
+        const mid = typeof m?.modelId === "string" ? m.modelId.trim() : "";
+        if (!mid || mid === id || baseIds.has(mid) || !AGY_ID.test(mid)) continue;
+        if (!mid.startsWith(`${id}-`)) continue;
+        const suffix = mid.slice(id.length + 1);
+        if (!AGY_EFFORT.test(suffix)) continue;
+        aliases.push(mid);
+        effortLevels.push(suffix);
+      }
+      if (id === currentModel && activeThoughtLevels.length) effortLevels.push(...activeThoughtLevels);
+      const levels = sortEffortLevels(effortLevels);
+      return {
+        id,
+        label,
+        ...(aliases.length ? { aliases: [...new Set(aliases)] } : {}),
+        supportsEffort: levels.length > 0,
+        ...(levels.length ? { supportedEffortLevels: levels } : {}),
+      };
+    });
+  }
+
+  if (available.length > 0) {
+    const models = available
+      .filter((m: any) => typeof m?.modelId === "string" && AGY_ID.test(m.modelId.trim()))
+      .map((m: any) => ({
+        id: m.modelId.trim(),
+        label: typeof m.name === "string" && m.name.trim() ? m.name.trim().slice(0, 60) : m.modelId.trim(),
+      }));
+    return models.length ? models : null;
+  }
+  return null;
+}
+
+export async function probeAgyModels(opts: {
+  binary?: string | readonly string[];
+  cwd: string;
+  geminiDir?: string;
+  appDataDir?: string;
+  timeoutMs?: number;
+  onFailure?: FailureReporter;
+}): Promise<ModelInfo[] | null> {
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  const acp = new AgyAcp({
+    binary: opts.binary,
+    cwd: opts.cwd,
+    geminiDir: opts.geminiDir,
+    appDataDir: opts.appDataDir,
+  });
+  try {
+    await acp.start();
+    await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "brain-probe", version: "1" } }, { timeoutMs });
+    const session = await acp.request("session/new", { cwd: opts.cwd, mcpServers: [] }, { timeoutMs });
+    const models = modelsFromAgySession(session);
+    if (models?.length) return models;
+    opts.onFailure?.({ kind: "unavailable" });
+    return null;
+  } catch (error) {
+    opts.onFailure?.({ kind: error instanceof AgyAuthenticationError ? "auth" : "unavailable" });
+    return null;
+  } finally {
+    await acp.stop(2_000).catch(() => {});
+  }
 }

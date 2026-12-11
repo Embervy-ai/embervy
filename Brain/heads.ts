@@ -1,9 +1,9 @@
 // Which model answers.
-// One table of heads over two transports: "pipe" runs an unmodified `claude -p`
-// (Claude itself or an Anthropic-compatible engine), "api" runs Brain's own OpenAI-compatible loop.
+// A pipe runs an explicitly selected thinking program (Claude CLI or ACP);
+// an API head runs Brain's own OpenAI-compatible loop.
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { accountSeamFromEnv } from "./account";
 import type { CatalogState, CatalogStates } from "./head-models";
@@ -19,10 +19,19 @@ export function claudeLoginAvailable(env: Record<string, string | undefined>): b
   return existsSync(join(effective.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude"), ".credentials.json"));
 }
 
+export function agyLoginAvailable(env: Record<string, string | undefined>): boolean {
+  const home = env.HOME?.trim() || homedir();
+  const geminiDir = env.BRAIN_AGY_GEMINI_DIR?.trim() || ".gemini-brain";
+  const appDataDir = env.BRAIN_AGY_APP_DATA_DIR?.trim() || "antigravity-cli";
+  const base = isAbsolute(geminiDir) ? geminiDir : join(home, geminiDir);
+  return existsSync(join(base, appDataDir, "antigravity-oauth-token"));
+}
+
 export type Transport = "pipe" | "api";
 export type SystemPromptMode = "append" | "replace";
 
 export function systemPromptMode(head: Pick<HeadSpec, "name" | "transport">, env: Record<string, string | undefined>): SystemPromptMode {
+  if (head.name === "agy") return "append";
   const mode = env[`BRAIN_${head.name.toUpperCase()}_SYSTEM_PROMPT_MODE`]?.trim().toLowerCase();
   if (mode === "replace" || mode === "append") return mode;
   return head.transport === "pipe" ? "replace" : "append";
@@ -39,11 +48,24 @@ export interface HeadSpec {
   unavailable: string | null;
   unavailableReason?: "missing-key";
   effort?: string | null;
+  pipeKind?: "claude-cli" | "agy";
+  pipeBinary?: string;
+  pipeCwd?: string;
+}
+
+// The fallback accepts older callers' structural head objects; resolved pipe
+// heads always carry an explicit program identity.
+type PipeIdentity = { name: string; transport: string; pipeKind?: HeadSpec["pipeKind"]; pipeEnv?: Record<string, string> };
+export function isClaudeCliPipe(head: PipeIdentity): boolean {
+  return head.transport === "pipe" && (head.pipeKind === "claude-cli" || (head.pipeKind === undefined && ["claude", "gpt", "kimi", "glm"].includes(head.name)));
+}
+export function isNativeClaudePipe(head: PipeIdentity): boolean {
+  return isClaudeCliPipe(head) && head.name === "claude" && !head.pipeEnv?.ANTHROPIC_BASE_URL;
 }
 
 type Env = Record<string, string | undefined>;
 
-export const HEAD_NAMES = ["claude", "gpt", "grok", "kimi", "glm", "api"] as const;
+export const HEAD_NAMES = ["claude", "gpt", "grok", "kimi", "glm", "agy", "api"] as const;
 export type HeadName = typeof HEAD_NAMES[number];
 
 function pick(env: Env, ...keys: string[]): string {
@@ -86,8 +108,8 @@ export function engineEnv(baseUrl: string, token: string, contextWindow: number)
 // The Claude head uses only the subscription; engine heads use an auth token.
 // Neither may inherit an API key because mixed credentials cause HTTP 401.
 export function pipeUnsetEnv(head: HeadSpec): string[] {
-  if (head.transport !== "pipe") return [];
-  if (head.pipeEnv.ANTHROPIC_BASE_URL) return ["ANTHROPIC_API_KEY"];
+  if (!isClaudeCliPipe(head)) return [];
+  if (!isNativeClaudePipe(head)) return ["ANTHROPIC_API_KEY"];
   return ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"];
 }
 
@@ -96,10 +118,18 @@ import { tr } from "./texts";
 export function resolveHead(nameRaw: string, env: Env, transportOverride?: Transport): HeadSpec {
   const name = (nameRaw || "api").trim().toLowerCase();
   switch (name) {
+    case "agy": return {
+      name, transport: "pipe", pipeKind: "agy", endpoint: "", apiKey: "",
+      model: pick(env, "BRAIN_AGY_MODEL"), contextWindow: num(env, "BRAIN_AGY_CONTEXT", 510_000),
+      pipeBinary: pick(env, "BRAIN_AGY_BIN") || "agy",
+      pipeCwd: pick(env, "BRAIN_AGY_CWD", "BRAIN_CLAUDE_CWD") || import.meta.dir,
+      pipeEnv: {}, unavailable: (env.BRAIN_AGY_LOGIN_CHECK === "1" || !pick(env, "BRAIN_AGY_BIN")) && !agyLoginAvailable(env)
+        ? tr("Gemini (Antigravity) is not signed in on this server") : null,
+    };
     case "claude": {
       const model = pick(env, "BRAIN_CLAUDE_MODEL", "BRAIN_MODEL_CLAUDE") || "claude-opus-5-5[1m]";
       return {
-        name, transport: "pipe", endpoint: "", apiKey: "", model,
+        name, transport: "pipe", pipeKind: "claude-cli", endpoint: "", apiKey: "", model,
         contextWindow: num(env, "BRAIN_CLAUDE_CONTEXT", 1_000_000),
         pipeEnv: {}, unavailable: env.BRAIN_CLAUDE_LOGIN_CHECK === "1" && !claudeLoginAvailable(env)
           ? tr("Claude is not logged in on this server") : null,
@@ -111,14 +141,14 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       const window = num(env, "BRAIN_GPT_CONTEXT", num(env, "EMBERVY_GPT_CONTEXT", 1_000_000));
       let port: string;
       try { port = gptAdapterPort(env); }
-      catch { return { name, model, contextWindow: window, transport: transportOverride ?? "api", endpoint: "", apiKey: "", pipeEnv: {}, unavailable: "invalid GPT adapter port (GPT_ADAPTER_PORT / BRAIN_GPT_ADAPTER_PORT)" }; }
+      catch { return { name, model, contextWindow: window, transport: transportOverride ?? "api", ...(transportOverride === "pipe" ? { pipeKind: "claude-cli" as const } : {}), endpoint: "", apiKey: "", pipeEnv: {}, unavailable: "invalid GPT adapter port (GPT_ADAPTER_PORT / BRAIN_GPT_ADAPTER_PORT)" }; }
       const unavailable = validAdapterCacheKey(env.BRAIN_GPT_CACHE_KEY) ? null : tr("BRAIN_GPT_CACHE_KEY is missing or invalid (set a resident-unique key; ASCII A-Z a-z 0-9 . _ -, 1–128 characters)");
       const token = pick(env, "GPT_ADAPTER_TOKEN") || "subscription-via-adapter";
       const transport = transportOverride ?? ((pick(env, "BRAIN_GPT_TRANSPORT") as Transport) || "api");
       if (transport === "pipe") {
         const base = `http://127.0.0.1:${port}`;
         return {
-          name, transport, endpoint: base, apiKey: token, model, contextWindow: window,
+          name, transport, pipeKind: "claude-cli", endpoint: base, apiKey: token, model, contextWindow: window,
           pipeEnv: { ...engineEnv(base, token, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
           unavailable,
         };
@@ -144,7 +174,7 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       const model = pick(env, "BRAIN_KIMI_MODEL", "EMBERVY_KIMI_MODEL") || "kimi-for-coding";
       const window = num(env, "BRAIN_KIMI_CONTEXT", model === "kimi-for-coding" ? 1_048_576 : 262_144);
       return {
-        name, transport: "pipe", endpoint: base, apiKey: key, model, contextWindow: window,
+        name, transport: "pipe", pipeKind: "claude-cli", endpoint: base, apiKey: key, model, contextWindow: window,
         pipeEnv: { ...engineEnv(base, key, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
         unavailable: key ? null : "KIMI_CODE_KEY (or BRAIN_KIMI_API_KEY) is not set",
         ...(!key ? { unavailableReason: "missing-key" as const } : {}),
@@ -156,9 +186,10 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       const model = pick(env, "BRAIN_GLM_MODEL", "EMBERVY_GLM_MODEL") || "glm-5.2[1m]";
       const window = num(env, "BRAIN_GLM_CONTEXT", 1_000_000);
       return {
-        name, transport: "pipe", endpoint: base, apiKey: key, model, contextWindow: window,
-        pipeEnv: engineEnv(base, key, window),
+        name, transport: "pipe", pipeKind: "claude-cli", endpoint: base, apiKey: key, model, contextWindow: window,
+        pipeEnv: { ...engineEnv(base, key, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
         unavailable: key ? null : "GLM_CODE_KEY (or BRAIN_GLM_API_KEY, ZAI_MCP_KEY) is not set",
+        ...(!key ? { unavailableReason: "missing-key" as const } : {}),
       };
     }
     case "api":
@@ -182,7 +213,7 @@ export function resolveHeadChoice(name: string, env: Env, choice: { model?: stri
   if (choice.model !== undefined) selected[`${prefix}_MODEL`] = choice.model;
   if (choice.contextWindow !== undefined) selected[name === "api" ? "BRAIN_CONTEXT_WINDOW" : `${prefix}_CONTEXT`] = String(choice.contextWindow);
   const head = resolveHead(name, selected, choice.transport);
-  if (choice.contextWindow !== undefined && head.transport === "pipe") {
+  if (choice.contextWindow !== undefined && isClaudeCliPipe(head)) {
     head.pipeEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(head.contextWindow);
   }
   return head;
@@ -249,14 +280,16 @@ export function parseEffort(raw: unknown, extra: readonly string[] = []): string
 // Catalog-only effort levels require a direct Claude connection and catalog support;
 // engine endpoints and CLIs without that level reject them at startup.
 export function birthEffort(head: HeadSpec, level: string | null | undefined, catalogLevels: readonly string[] = []): string | null {
+  if (head.pipeKind === "agy") return level ?? null;
   if (!level || headEffortSupport(head).via !== "cli") return null;
   if (isStandardEffort(level)) return level;
-  return !head.pipeEnv.ANTHROPIC_BASE_URL && catalogLevels.includes(level) ? level : null;
+  return isNativeClaudePipe(head) && catalogLevels.includes(level) ? level : null;
 }
 
 // Validate effort against the destination model, not the running model.
 // GPT pipe effort is an adapter startup setting, not a live CLI setting.
 export function validateTargetEffort(head: HeadSpec, raw: string, model?: { supportsEffort?: boolean; supportedEffortLevels?: string[] }): { ok: true; level: string | null } | { ok: false; error: string } {
+  if (head.pipeKind === "agy") return { ok: true, level: raw === "default" ? null : raw };
   const effective = head.name === "gpt" && head.transport === "pipe" ? { ...head, transport: "api" as const } : head;
   const support = effortLevelsFor(effective, model);
   const parsed = parseEffort(raw, support.levels);
@@ -264,7 +297,7 @@ export function validateTargetEffort(head: HeadSpec, raw: string, model?: { supp
   if (parsed && support.levels.includes(parsed) && head.transport === "api" && !requestEffort(head, parsed)) {
     return { ok: false, error: tr`effort=${raw}: target head ${head.name} (${head.model}) reports this level, but the request transport does not support it yet` };
   }
-  if (parsed && support.levels.includes(parsed) && head.transport === "pipe" && head.name !== "gpt" && !birthEffort(head, parsed, support.levels)) {
+  if (parsed && support.levels.includes(parsed) && isClaudeCliPipe(head) && head.name !== "gpt" && !birthEffort(head, parsed, support.levels)) {
     return { ok: false, error: tr`effort=${raw}: target head ${head.name} (${head.model}) reports this level, but the pipe cannot start with it yet` };
   }
   if (!parsed || !support.supported || !support.levels.includes(parsed)) return { ok: false, error: tr`effort=${raw}: target head ${head.name} (${head.model}) allows ${support.levels.join("|") || tr("no effort level")}|default` };
@@ -272,6 +305,10 @@ export function validateTargetEffort(head: HeadSpec, raw: string, model?: { supp
 }
 
 export function effortLevelsFor(head: HeadSpec, model?: { supportsEffort?: boolean; supportedEffortLevels?: string[] }): { supported: boolean; levels: string[] } {
+  if (head.pipeKind === "agy") {
+    const listed = (model?.supportedEffortLevels ?? []).filter((l) => typeof l === "string" && l.trim().length > 0);
+    return { supported: true, levels: listed };
+  }
   const via = headEffortSupport(head).via;
   if (via === "none") return { supported: false, levels: [] };
   if (model?.supportsEffort === false) return { supported: false, levels: [] };
@@ -285,8 +322,9 @@ export interface EffortSupport {
 }
 
 export function headEffortSupport(head: HeadSpec): EffortSupport {
-  if (head.transport === "pipe") {
-    if (!head.pipeEnv.ANTHROPIC_BASE_URL) {
+  if (head.pipeKind === "agy") return { via: "cli", note: "thought_level via ACP; values are validated by the program, not a Brain catalog" };
+  if (isClaudeCliPipe(head)) {
+    if (isNativeClaudePipe(head)) {
       return { via: "cli", note: "live via the CLI control protocol, no restart; Opus 5.5/Fable 5.1 keep the cache, other models recompute it once; models without effort (Haiku) ignore it" };
     }
     if (head.name === "gpt") {
@@ -320,7 +358,7 @@ export function parseHeadCommand(argument: string): { name: string; model?: stri
   let model: string | undefined, effort: string | undefined;
   for (const part of rest) {
     if (part.startsWith("effort=")) {
-      if (effort !== undefined || !/^[a-z][a-z0-9_-]{0,19}$/.test(part.slice(7))) return { name: name.toLowerCase(), error: tr("effort=X: specify a valid effort level once") };
+      if (effort !== undefined || (name.toLowerCase() === "agy" ? !part.slice(7) : !/^[a-z][a-z0-9_-]{0,19}$/.test(part.slice(7)))) return { name: name.toLowerCase(), error: tr("effort=X: specify a valid effort level once") };
       effort = part.slice(7);
     } else if (part === "pipe" || part === "api") transport = part;
     else if (part.includes("=") || model !== undefined) return { name: name.toLowerCase(), error: tr("invalid or extra /head argument") };
@@ -330,7 +368,7 @@ export function parseHeadCommand(argument: string): { name: string; model?: stri
 }
 
 const HEAD_LABELS: Record<string, string> = {
-  claude: "Claude", gpt: "ChatGPT", grok: "Grok", kimi: "Kimi", glm: "GLM", api: "Own endpoint",
+  claude: "Claude", gpt: "ChatGPT", grok: "Grok", kimi: "Kimi", glm: "GLM", agy: "Gemini", api: "Own endpoint",
 };
 
 export type ModelGroup = "catalog" | "more";
@@ -353,6 +391,7 @@ export interface ProbedModel {
   label: string;
   description?: string;
   resolvedModel?: string;
+  aliases?: string[];
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
 }
@@ -373,7 +412,7 @@ export function switchIdOf(m: Pick<ProbedModel, "id" | "resolvedModel">): string
   return m.id === resolved || m.id.startsWith(bare) ? m.id : resolved;
 }
 
-const MODEL_FAMILIES = ["opus", "fable", "sonnet", "haiku", "astra", "sol", "terra", "luna"];
+const MODEL_FAMILIES = ["opus", "fable", "sonnet", "haiku", "astra", "sol", "terra", "luna", "gemini"];
 export const OTHER_FAMILY = "Other";
 
 // Whole words only, so "sol" never matches inside another word.
@@ -412,7 +451,7 @@ export interface HeadChoice {
 /** Only provider evidence counts, never the configured or fallback menu entries. */
 export function selectedModelMissing(model: string, models: ProbedModel[] | null | undefined, catalog?: CatalogState): boolean {
   return Boolean(catalog && catalog.updatedAt !== null && !catalog.stale && !catalog.lastFailure && models
-    && !models.some((m) => [m.id, m.resolvedModel].some((id) => id
+    && !models.some((m) => [m.id, m.resolvedModel, ...(m.aliases ?? [])].some((id) => id
       && (!detectSubstrateDrift(model, id).drift || !detectSubstrateDrift(id, model).drift))));
 }
 
@@ -421,7 +460,7 @@ export function selectedModelWarning(name: string, model: string): string {
 }
 
 // Capability and typed failure are separate: merely being unavailable is not enough.
-const KEY_SETUP_HEADS: ReadonlySet<string> = new Set(["kimi"]);
+const KEY_SETUP_HEADS: ReadonlySet<string> = new Set(["kimi", "glm"]);
 
 export function parseModelList(raw: string | undefined): Array<{ id: string; label: string }> {
   if (!raw || !raw.trim()) return [];
@@ -433,13 +472,18 @@ export function parseModelList(raw: string | undefined): Array<{ id: string; lab
   }).filter((m) => m.id);
 }
 
+export function visibleHeadNames(_env: Env, _current?: string): HeadName[] {
+  return [...HEAD_NAMES];
+}
+
 export function headChoices(
   env: Env,
   probed: Partial<Record<string, ProbedModel[]>> = {},
   current?: { name: string; model: string },
   catalogs: CatalogStates = {},
 ): HeadChoice[] {
-  return HEAD_NAMES.filter((name) => name !== "api" || Boolean(env.BRAIN_ENDPOINT)).map((name) => {
+  // Include unconfigured heads so existing houses can set them up in the app.
+  return visibleHeadNames(env, current?.name).filter(name => name !== "api" || Boolean(env.BRAIN_ENDPOINT)).map((name) => {
     const head = resolveHead(name, env);
     const asked = probed[name] ?? [];
     const configured = parseModelList(env[`BRAIN_${name.toUpperCase()}_MODELS`]);
@@ -455,7 +499,8 @@ export function headChoices(
       const resolved = m.resolvedModel?.trim() || undefined;
       const same = models.find((x) => x.id === id);
       if (same) {
-        if (group === "catalog" && m.id !== id && !same.aliases?.includes(m.id)) same.aliases = [...(same.aliases ?? []), m.id];
+        const extraAliases = [...(m.aliases ?? []), ...(group === "catalog" && m.id !== id ? [m.id] : [])].filter((a) => a && a !== id && !same.aliases?.includes(a));
+        if (extraAliases.length) same.aliases = [...(same.aliases ?? []), ...extraAliases];
         return;
       }
       if (seen.has(m.id) || seen.has(id)) return;
@@ -470,7 +515,7 @@ export function headChoices(
         id, label, group, family: familyOf(id, label, m.description), version,
         ...(m.description ? { description: m.description } : {}),
         ...(resolved ? { resolvedModel: resolved } : {}),
-        ...(m.id !== id ? { aliases: [m.id] } : {}),
+        ...((m.aliases?.length || m.id !== id) ? { aliases: [...new Set([...(m.aliases ?? []), ...(m.id !== id ? [m.id] : [])])].filter((a) => a !== id) } : {}),
         ...(supportsEffort !== undefined ? { supportsEffort } : {}),
         ...(levels?.length ? { supportedEffortLevels: levels } : {}),
       });
@@ -482,8 +527,7 @@ export function headChoices(
       ...(KEY_SETUP_HEADS.has(name) && head.unavailableReason === "missing-key" ? { setup: "key" as const } : {}),
       // Presentation only: hiding setup never changes head availability.
       ...((env.BRAIN_HEAD_SETUP_HIDE ?? "").split(",").some((entry) => entry.trim() === name) ? { setupHidden: true } : {}),
-      ...(!head.unavailable && catalogs[name] ? { catalog: catalogs[name], selectedModelMissing: selectedModelMissing(keep ?? head.model, probed[name], catalogs[name]) } : {}),
-    };
+      ...(!head.unavailable && catalogs[name] ? { catalog: catalogs[name], selectedModelMissing: selectedModelMissing(keep ?? head.model, probed[name], catalogs[name]) } : {}) };
   });
 }
 
@@ -496,7 +540,7 @@ export function headChoicesText(choices: HeadChoice[], current: { name: string; 
     const more = c.models.filter((m) => m.group === "more");
     lines.push(`${mark} ${c.name} — ${c.label}${c.available ? `: ${show(catalog)}` : ` — not available: ${c.reason}`}`);
     if (c.available && more.length) lines.push(`    more: ${show(more)}`);
-    if (c.name === current.name && !c.models.some((m) => modelMatches(m, current.model))) lines.push(`    active model: ${current.model}`);
+    if (c.name === current.name && !c.models.some((m) => modelMatches(m, current.model))) lines.push(`    active model: ${current.model || "(default)"}`);
     if (c.available && c.catalog && (c.catalog.stale || c.catalog.lastFailure)) {
       const zone = brainTimezone();
       const stamp = c.catalog.updatedAt === null ? "unknown (no successful refresh)"

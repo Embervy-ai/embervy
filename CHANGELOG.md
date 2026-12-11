@@ -2,6 +2,25 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.13 (2026-12-11)
+
+### New
+
+- **Five Brain heads in the house and installer.** Brain and the guided installer now support five full heads side by side: **Claude**, **ChatGPT**, **Gemini (Antigravity CLI / `agy`)**, **Kimi** (graduated from beta, including built-in web search), and **GLM** (`glm-5.2[1m]` via Z.ai API key). New houses can start on any of the five heads, and existing Brain houses can switch between them from the app's Brain menu or chat without moving their memory, skills, or history.
+- **Google sign-in helper for Gemini.** Houses and the installer include a shared sign-in flow (`shared/scripts/agy-signin.ts`) for Antigravity CLI with an isolated `.gemini-brain` profile, plus `/usage` and `agy usage` guidance in `Brain/README.md`.
+
+### Repairs
+
+- **Windows installer SSH host-pinning.** Replaced Unix-only path splitting on local paths with `path.dirname`/`path.join` so host-key pinning no longer fails with `ENOENT` on Windows.
+- **Antigravity CLI `>= 1.5.26` compatibility.** Brain requests `_meta.antigravity.eagerMcpServers` on `session/new` and maps lazy `call_mcp_tool` calls strictly for the house's own MCP servers so house tools stay available on current `agy` builds (1.5.26–1.5.28), alongside 429 banner protection, turn-boundary bleed guards, and flag-hold handling.
+- **App Brain menu and doctor fixes.** The Brain menu no longer returns HTTP 502 when a CLI head has no fixed default model configured, `brain-doctor` recognises Gemini's built-in `search_web` when built-in tools are allowed, and `CAPABILITIES.md` is written only after `brain-doctor` passes.
+- **Test isolation.** Isolated `BRAIN_STATE_DIR` in the `brain-doctor` test suite and excluded `.runtime`/`extensions` from the house-installer boundary test.
+
+### What you need to do
+
+- **Existing houses:** Run the update letter (`update.sh`), restart the app service (`embervy-app`), and in Brain houses cut/restart Brain so the new head modules load. No Cloudflare deploy or `bun install` is required.
+- **Memory worker:** Only needed if you want `health` to report `1.0.13`; no schema or logic change since 1.0.11.
+
 ## 1.0.12 (2026-12-09)
 
 ### New

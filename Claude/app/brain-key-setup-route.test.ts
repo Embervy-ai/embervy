@@ -83,7 +83,7 @@ startAuthenticatedControlEndpoint({ port: ${controlPort}, token: ${JSON.stringif
     }
     expect(requests).toBe(0);
     let menu = await heads();
-    expect(menu.heads.filter((h: any) => h.setup === "key").map((h: any) => h.name)).toEqual(["kimi"]);
+    expect(menu.heads.filter((h: any) => h.setup === "key").map((h: any) => h.name)).toEqual(["kimi", "glm"]);
     expect(menu.heads.find((h: any) => h.name === "kimi").available).toBe(false);
     for (const key of [null, "", "short", " ".repeat(20), "x".repeat(513), "12345678\n", "12345678\r", "12345678\t", "12345678\u007f", "12345678é", " 12345678",
       "NOT-A-REAL-KIMI-KEY-$TWO", "12345678#comment", "12345678 space", '12345678"quoted"', "12345678'quoted'", "12345678\\backslash"]) {
@@ -148,7 +148,7 @@ startAuthenticatedControlEndpoint({ port: ${controlPort}, token: ${JSON.stringif
       expect(kimi.setup).toBe(withKey ? undefined : "key");
     }
     writeFileSync(envFile, initial);
-    for (const head of ["glm", "gpt", "unknown"]) {
+    for (const head of ["grok", "gpt", "unknown"]) {
       expect((await fetch(`${app.base}/api/brain/key-setup/${head}/save`, { method: "POST", headers: { cookie: app.cookie } })).status).toBe(404);
     }
     provider.stop(true);

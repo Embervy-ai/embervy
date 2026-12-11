@@ -215,11 +215,18 @@ test("the queued greeting bypasses the inlet worker, while person and other inte
   const source = readFileSync(brainPath, "utf8");
   const greeting = source.match(/queue\.push\((\{[^\n]*text: GREET_PROMPT[^\n]*\})\);/);
   expect(greeting).not.toBeNull();
-  const options = source.match(/runTurn\(state, item\.text, inletOn, (\{[^\n]+\})\);/);
+  // Bound the match by the following statement, not a line or the first
+  // closing brace: delivery callbacks can themselves contain blocks/calls.
+  const options = source.match(/runTurn\(state, item\.text, inletOn, (\{[\s\S]+?\})\);\s*turnCompleted\s*=/);
   expect(options).not.toBeNull();
   // Evaluate the production queue entry and forwarding expression so losing either marker fails this test.
   const result = await run(sandbox(), `
     const GREET_PROMPT = "Start greeting";
+    // The extracted options also carry delivery bookkeeping; isolate that
+    // unrelated callback while exercising the real runTurn/inlet boundary.
+    const deliveryItems = [], deferredCommit = false;
+    let written = false, awaitingPipeWrite = false;
+    const processQueue = () => {};
     const queue = [${greeting![1]}];
     let item = takeTurnItem(queue);
     const state = makeInitialState([]);

@@ -224,6 +224,13 @@ export class TaskRegistry {
 }
 
 
+// The exact local capabilities eligible for the agy house proxy. list_dir and
+// other Brain controls deliberately remain outside this opt-in surface.
+export const HOUSE_TOOL_NAMES = new Set([
+  "read_file", "write_file", "edit_file", "grep", "glob", "repo_map",
+  "bash", "task_start", "task_status", "task_output",
+]);
+
 export function residentToolDefs(config: ResidentConfig): ResidentToolDef[] {
   if (!config.root) return [];
   const defs: ResidentToolDef[] = [

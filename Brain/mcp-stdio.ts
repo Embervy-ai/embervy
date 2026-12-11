@@ -87,7 +87,7 @@ export class StdioMcpClient {
   }
 
   alive(): boolean {
-    return !!this.proc && this.proc.exitCode === null;
+    return !!this.proc && this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
   async callTool(tool: string, args: Record<string, unknown>, timeoutMs = 600_000): Promise<string> {

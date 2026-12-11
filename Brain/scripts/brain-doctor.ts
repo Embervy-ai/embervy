@@ -22,7 +22,7 @@ export function doctor(env: Env, busProbe: (env: Env) => boolean = systemBusAvai
   const stateDir = env.BRAIN_STATE_DIR ?? join(ROOT, "state");
   const selected = loadHeadState(env.BRAIN_HEAD_FILE || join(stateDir, "brain-head.json"), env);
   const head = selected.head;
-  check("head", !head.unavailable, head.unavailable || `${head.name} / ${head.model} / ${head.transport} (${selected.source})`);
+  check("head", !head.unavailable, head.unavailable || `${head.name} / ${head.model || "(default)"} / ${head.transport} (${selected.source})`);
   if (selected.error) check("head-state", true, "Warning: saved head selection invalid; environment fallback active");
   if (head.name === "gpt") {
     check("gpt-cache-key", validAdapterCacheKey(env.BRAIN_GPT_CACHE_KEY), "BRAIN_GPT_CACHE_KEY: ASCII A-Z a-z 0-9 . _ -, 1–128 characters (value not shown)");
@@ -56,8 +56,11 @@ export function doctor(env: Env, busProbe: (env: Env) => boolean = systemBusAvai
   check("system-bus", bus, ["systemctl", ...systemBusArgs(env)].join(" "));
   const web = webConfigFromEnv(env, ROOT);
   const plan = webToolPlan(head, web, Boolean(env.BRAIN_CONTROL_TOKEN));
-  const search = plan.via === "native" || plan.tools.includes("web_search");
-  check("web-backend", true, search ? plan.note : tr`Warning: no usable search backend for this head — ${plan.note}`);
+  const agyDisallowed = (env.BRAIN_AGY_DISALLOWED_TOOLS || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const agyBuiltInSearch = head.pipeKind === "agy" && env.BRAIN_AGY_BUILTIN_TOOLS === "allow" && !agyDisallowed.includes("search_web");
+  const search = plan.via === "native" || plan.tools.includes("web_search") || agyBuiltInSearch;
+  const webDetail = agyBuiltInSearch && !plan.tools.includes("web_search") ? `agy built-in search_web · ${plan.note}` : plan.note;
+  check("web-backend", true, search ? webDetail : tr`Warning: no usable search backend for this head — ${plan.note}`);
   return { ok: checks.every((c) => c.ok), checks };
 }
 

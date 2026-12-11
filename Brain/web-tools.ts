@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "node:path";
 
 type Env = Record<string, string | undefined>;
 
-export const SEARCH_BACKENDS = ["brave", "tavily", "searxng"] as const;
+export const SEARCH_BACKENDS = ["brave", "tavily", "searxng", "kimi"] as const;
 export type SearchBackend = typeof SEARCH_BACKENDS[number];
 export type WebToolName = "web_search" | "web_fetch";
 export const WEB_TOOL_NAMES: ReadonlySet<string> = new Set<WebToolName>(["web_search", "web_fetch"]);
@@ -30,6 +30,7 @@ export const WEB_TOOL_NAMES: ReadonlySet<string> = new Set<WebToolName>(["web_se
 export const DEFAULT_SEARCH_ENDPOINTS: Record<Exclude<SearchBackend, "searxng">, string> = {
   brave: "https://api.search.brave.com/res/v1/web/search",
   tavily: "https://api.tavily.com/search",
+  kimi: "https://api.kimi.com/coding/v1/search",
 };
 
 export const MAX_REDIRECTS = 5;
@@ -121,22 +122,26 @@ export function resolveBrowser(env: Env, brainDir: string, timeoutMs: number): {
 }
 
 export function webConfigFromEnv(env: Env, brainDir: string): WebConfig {
-  const key = pick(env, "BRAIN_WEB_SEARCH_API_KEY");
+  const searchKey = pick(env, "BRAIN_WEB_SEARCH_API_KEY");
+  const kimiKey = pick(env, "KIMI_CODE_KEY", "BRAIN_KIMI_API_KEY");
   const endpoint = pick(env, "BRAIN_WEB_SEARCH_ENDPOINT");
-  // Accept the Brave key and endpoint aliases for configuration compatibility.
-  const backend = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase() || (key ? "brave" : "");
+  // A search key alone still selects Brave; only the Kimi-only case selects Kimi.
+  const backend = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase() || (searchKey ? "brave" : kimiKey ? "kimi" : "");
+  const key = searchKey || (backend === "kimi" ? kimiKey : "");
   let search: SearchConfig | null = null;
   let searchOff: string | null = null;
   if (!backend) {
     searchOff = endpoint
       ? "BRAIN_WEB_SEARCH_ENDPOINT is set, but neither BRAIN_WEB_SEARCH_BACKEND nor BRAIN_WEB_SEARCH_API_KEY"
-      : "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng)";
+      : "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng|kimi)";
   } else if (OFF_WORDS.has(backend)) {
     searchOff = "switched off (BRAIN_WEB_SEARCH_BACKEND=off)";
   } else if (!(SEARCH_BACKENDS as readonly string[]).includes(backend)) {
     searchOff = `unknown search backend '${backend}' (known: ${SEARCH_BACKENDS.join(", ")})`;
   } else if (backend === "searxng" && !endpoint) {
     searchOff = "searxng needs BRAIN_WEB_SEARCH_ENDPOINT (the instance URL, e.g. http://127.0.0.1:8888)";
+  } else if (backend === "kimi" && !key) {
+    searchOff = "kimi needs BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY";
   } else if (backend !== "searxng" && !key) {
     searchOff = `${backend} needs BRAIN_WEB_SEARCH_API_KEY`;
   } else {
@@ -144,7 +149,9 @@ export function webConfigFromEnv(env: Env, brainDir: string): WebConfig {
     let valid = false;
     try { valid = /^https?:$/.test(new URL(url).protocol); } catch { valid = false; }
     if (valid) search = { backend: backend as SearchBackend, endpoint: url, apiKey: key };
-    else searchOff = `BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL: ${url}`;
+    else searchOff = backend === "kimi"
+      ? "BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL"
+      : `BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL: ${url}`;
   }
   const fetch = !OFF_WORDS.has((pick(env, "BRAIN_WEB_FETCH") || "on").toLowerCase());
   const browserTimeout = positive(env, "BRAIN_WEB_BROWSER_TIMEOUT_MS", 100_000);
@@ -168,7 +175,9 @@ export interface WebToolPlan {
   note: string;
 }
 
+import { isNativeClaudePipe } from "./heads";
 interface PlanHead {
+  pipeKind?: "claude-cli" | "agy";
   name: string;
   transport: "pipe" | "api";
   pipeEnv: Record<string, string>;
@@ -187,7 +196,11 @@ export function webToolPlan(head: PlanHead, config: WebConfig, controlEndpoint: 
   if (head.transport === "api") {
     return { via: "resident", tools: own, disallowNative: [], note: `${searchWord} · ${fetchWord}` };
   }
-  if (!head.pipeEnv.ANTHROPIC_BASE_URL) {
+  if (head.pipeKind === "agy") return {
+    via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative: [],
+    note: controlEndpoint ? `mcp__brain__ ${searchWord} · ${fetchWord}` : "Brain web tools require BRAIN_CONTROL_TOKEN",
+  };
+  if (isNativeClaudePipe(head)) {
     return { via: "native", tools: [], disallowNative: [], note: "Claude Code's own WebSearch/WebFetch (Anthropic runs the search)" };
   }
   if (head.name === "gpt") {
@@ -841,6 +854,7 @@ interface SearchHit { title: string; url: string; snippet: string }
 function searchError(config: SearchConfig, status: number, retryAfter: string | null): string {
   const who = `web search (${config.backend})`;
   if (config.backend === "searxng" && status === 403) return `error: ${who} HTTP 403 — is the json format enabled in the instance's settings.yml (search: formats: [html, json])?`;
+  if (config.backend === "kimi" && (status === 401 || status === 403)) return `error: ${who} rejected the Kimi key (HTTP ${status}) — check BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY`;
   if (status === 401 || status === 403) return `error: ${who} rejected the key (HTTP ${status}) — check BRAIN_WEB_SEARCH_API_KEY`;
   if (status === 429) return `error: ${who} rate limit reached (HTTP 429${retryAfter ? `, retry after ${retryAfter} s` : ""})`;
   if (status === 432 || status === 433) return `error: ${who} plan or credit limit reached (HTTP ${status})`;
@@ -864,6 +878,16 @@ async function searchRequest(config: SearchConfig, query: string, limit: number)
       },
     };
   }
+  if (config.backend === "kimi") {
+    return {
+      url: config.endpoint,
+      init: {
+        method: "POST",
+        headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ text_query: query, limit, enable_page_crawling: false, timeout_seconds: 30 }),
+      },
+    };
+  }
   const url = new URL(config.endpoint);
   if (!/\/search\/?$/.test(url.pathname)) url.pathname = `${url.pathname.replace(/\/+$/, "")}/search`;
   url.searchParams.set("q", query);
@@ -874,15 +898,28 @@ async function searchRequest(config: SearchConfig, query: string, limit: number)
 function searchHits(config: SearchConfig, data: any): SearchHit[] {
   const list: any[] = config.backend === "brave"
     ? (Array.isArray(data?.web?.results) ? data.web.results : [])
-    : (Array.isArray(data?.results) ? data.results : []);
+    : config.backend === "kimi"
+      ? (Array.isArray(data?.search_results) ? data.search_results : [])
+      : (Array.isArray(data?.results) ? data.results : []);
   return list.map((item) => ({
     title: inlineText(item?.title ?? "").slice(0, 200),
     url: String(item?.url ?? "").trim(),
-    snippet: inlineText(config.backend === "brave" ? item?.description ?? "" : item?.content ?? "").slice(0, 500),
+    snippet: inlineText(config.backend === "brave" ? item?.description ?? "" : config.backend === "kimi" ? item?.snippet ?? "" : item?.content ?? "").slice(0, 500),
   })).filter((hit) => /^https?:\/\//i.test(hit.url));
 }
 
 export async function webSearch(config: WebConfig, args: Record<string, unknown>, deps: WebDeps = {}): Promise<string> {
+  if (config.search?.backend !== "kimi") return executeWebSearch(config, args, deps);
+  // Providers and transport errors can echo credentials; keep them out of tool output.
+  try {
+    const output = await executeWebSearch(config, args, deps);
+    return config.search.apiKey ? output.split(config.search.apiKey).join("[redacted]") : output;
+  } catch {
+    return "error: web search (kimi) failed";
+  }
+}
+
+async function executeWebSearch(config: WebConfig, args: Record<string, unknown>, deps: WebDeps): Promise<string> {
   const search = config.search;
   if (!search) return `error: web search is not configured — ${config.searchOff}`;
   const query = String(args.query ?? "").trim();

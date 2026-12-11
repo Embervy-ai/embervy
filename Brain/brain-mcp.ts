@@ -1,6 +1,7 @@
 // Exposes local control tools through a stdio MCP proxy.
 
 import { STATUS_TOOL_ACCOUNT_WORD } from "./account";
+import { HOUSE_TOOL_NAMES } from "./resident-tools";
 import { tr } from "./texts";
 import { webToolDefs } from "./web-tools";
 import { appendFileSync } from "node:fs";
@@ -53,7 +54,7 @@ export async function callControl(name: string, args: unknown, fetchImpl: typeof
 } = {}): Promise<{ text: string; isError: boolean }> {
   const started = Date.now();
   // The approval handler owns the card deadline, including any deadline returned by the app.
-  const deadline = name === "approve" && opts.timeoutMs === undefined ? undefined : AbortSignal.timeout(opts.timeoutMs ?? callTimeoutMs(name));
+  const deadline = (name === "approve" || HOUSE_TOOL_NAMES.has(name)) && opts.timeoutMs === undefined ? undefined : AbortSignal.timeout(opts.timeoutMs ?? callTimeoutMs(name));
   const signal = opts.signal && deadline ? AbortSignal.any([opts.signal, deadline]) : opts.signal ?? deadline;
   const deny = (outcome: ApprovalOutcome, error?: unknown) => {
     const event = { type: "approval_transport_end", decision: "deny", outcome, wait_ms: Date.now() - started };
@@ -82,7 +83,7 @@ export async function callControl(name: string, args: unknown, fetchImpl: typeof
       try { answer = JSON.parse(body?.text); } catch { /* Invalid responses deny permission. */ }
       if (!res.ok || !body?.ok || !["allow", "deny"].includes(answer?.behavior)) return deny("invalid");
     }
-    if (body?.ok && typeof body.text === "string") return { text: body.text, isError: false };
+    if (body?.ok && typeof body.text === "string") return { text: body.text, isError: body.isError === true };
     return { text: `error: ${body?.error ?? `HTTP ${res.status}`}`, isError: true };
   } catch (err: any) {
     if (name === "approve") {

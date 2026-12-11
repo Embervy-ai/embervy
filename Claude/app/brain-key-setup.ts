@@ -2,14 +2,36 @@ import { readFile } from "node:fs/promises";
 import { envLine, envLineKey } from "../../shared/scripts/env-file";
 import { withCredentialLock, writePrivateText } from "../../shared/scripts/credential-store";
 
-// Deliberate allowlist. A future provider gets its own non-generating probe;
+// Deliberate allowlist. Each provider has its own non-generating probe;
 // neither the browser nor an environment variable can redirect credentials.
 const KEY_SETUPS = {
-  kimi: { variable: "KIMI_CODE_KEY", probe: "https://api.kimi.com/coding/v1/usages" },
+  kimi: {
+    label: "Kimi",
+    variable: "KIMI_CODE_KEY",
+    probe: "https://api.kimi.com/coding/v1/usages",
+    checkBody: (body: any): "ok" | "rejected" | "unchecked" =>
+      body && typeof body === "object" && body.usages && typeof body.usages === "object" && !Array.isArray(body.usages)
+        ? "ok" : "unchecked",
+  },
+  glm: {
+    label: "GLM",
+    variable: "GLM_CODE_KEY",
+    probe: "https://api.z.ai/api/monitor/usage/quota/limit",
+    // z.ai returns HTTP 200 with { code: 401 } for invalid keys and { code: 200, data: { limits: [...] } } for valid Coding Plan keys.
+    checkBody: (body: any): "ok" | "rejected" | "unchecked" => {
+      if (!body || typeof body !== "object") return "unchecked";
+      if (body.code === 401 || body.code === "401") return "rejected";
+      if (body.code === 200 && body.data && typeof body.data === "object" && Array.isArray(body.data.limits)) return "ok";
+      return "unchecked";
+    },
+  },
 } as const;
 export type KeySetupHead = keyof typeof KEY_SETUPS;
 export function keySetupHead(head: string): head is KeySetupHead {
   return Object.hasOwn(KEY_SETUPS, head);
+}
+export function keySetupLabel(head: KeySetupHead): string {
+  return KEY_SETUPS[head].label;
 }
 export class KeySetupError extends Error {
   constructor(public code: "invalid" | "rejected" | "unchecked" | "storage") {
@@ -53,9 +75,8 @@ export async function saveHeadKey(file: string, head: KeySetupHead, key: unknown
       throw new KeySetupError(response.status === 401 ? "rejected" : "unchecked");
     }
     const body = await response.json();
-    if (!body || typeof body !== "object" || !body.usages || typeof body.usages !== "object") {
-      throw new KeySetupError("unchecked");
-    }
+    const verdict = KEY_SETUPS[head].checkBody(body);
+    if (verdict !== "ok") throw new KeySetupError(verdict);
   } catch (error) {
     if (error instanceof KeySetupError) throw error;
     throw new KeySetupError("unchecked");

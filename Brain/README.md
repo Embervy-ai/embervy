@@ -122,8 +122,8 @@ back to replace its credential. After saving, the menu reloads: Kimi is selectab
 under **Head**, and its setup section disappears. External overrides, fallback
 env files, or `BRAIN_NO_ENV_FILE=1` can still make the actual head list differ;
 the app always shows Brain's response.
-The `setup: "key"` menu capability comes from Brain's typed missing-key reason;
-only Kimi is enabled, not GLM.
+The `setup: "key"` menu capability comes from Brain's typed missing-key reason
+(enabled for Kimi and GLM; Gemini uses the app's Google sign-in flow via `shared/scripts/agy-signin.ts`).
 
 The human sets up a key-based head in the Brain menu. Changing or removing a
 key is the agent's job, on the human's request: edit the `KIMI_CODE_KEY` line in
@@ -138,6 +138,7 @@ never an available head. This works for any head that advertises setup.
 |---|---|---|---|
 | `claude` | pipe | unmodified `claude -p` (stream-json); Claude Code runs its own tool loop with the MCP servers, hooks and skills of `BRAIN_CLAUDE_CWD`; the house's prompt comes from `BRAIN_SYSTEM` | a logged-in Claude subscription (`BRAIN_CLAUDE_LOGIN_CHECK=1` makes the head unavailable until the credentials file exists) |
 | `glm`, `kimi` | pipe | the same pipe with engine env `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` | `GLM_CODE_KEY` / `KIMI_CODE_KEY` (or `BRAIN_GLM_API_KEY` / `BRAIN_KIMI_API_KEY`) |
+| `agy` | pipe | persistent Antigravity CLI (`agy acp`, Gemini) with `--gemini-dir .gemini-brain` and the house's MCP relay | a logged-in Google account under `$HOME/.gemini-brain` (`BRAIN_AGY_LOGIN_CHECK=1` checks for its OAuth token) |
 | `gpt` | api or pipe | `shared/tools/chatgpt-oauth-adapter.ts`: its chat-completions front (api) or its Anthropic front through `claude -p` (pipe) | the adapter in its own unit, `BRAIN_GPT_CACHE_KEY`, a ChatGPT login (`CHATGPT_AUTH_FILE`) |
 | `grok` | api | `https://api.x.ai/v1/chat/completions` | `XAI_API_KEY` or `BRAIN_GROK_API_KEY` |
 | `api` | api | `BRAIN_ENDPOINT` / `BRAIN_API_KEY` / `BRAIN_MODEL` | an OpenAI-compatible endpoint |
@@ -155,6 +156,8 @@ raising the GPT cut. Warn and cut can be raised in
 `brain.env` at any time without a cut, up to the window: Brain rereads them at
 the next model call. A cut above 95 % of the running head's window is clamped
 there (event `watchdog_clamped`, and `/status` says so).
+
+**Usage and quota.** `/usage [session|today|week]` in chat reports this house's own recorded token totals and cache ratio per model across every head, including `agy`. For the remaining Google Antigravity subscription quota (which has no web dashboard), the CLI exposes `agy usage` (or `agy usage --json`). Because Brain keeps its Google sign-in under `$HOME/.gemini-brain` while `agy usage` reads `$HOME/.gemini`, run it with a private temporary `HOME` containing copies of `antigravity-oauth-token`, `installation_id` and `jetski_state.pbtxt` under `.gemini/antigravity-cli/` rather than touching the live `.gemini-brain` database.
 
 `/heads` (and `GET /heads` on the control endpoint) shows what each head
 reports itself, asked only when a key or login exists and cached for six

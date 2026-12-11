@@ -40,10 +40,16 @@ import { stdin as input, stdout as output } from "node:process";
 import type { LiveTokensSnapshot } from "./live-tokens";
 import { readPendingUploads, writePendingUploads, type PendingUpload } from "./pending-uploads";
 import { freshZoneCut } from "./fresh-zone";
+import { FlagHeldError, heldNotice, helperOutputHasStop, nativeFlagHold, nextStartOmission, previousHeld, missingMessagesLine, safeConversation, stoppedTool, undoLastCompletedTurn } from "./flag-hold";
 import { AppImageTurn, appImageConfig, inboxImageRefs, imageContentChars, imageErrorDiagnostic, type AppImageRef, type RequestMessage } from "./app-images";
 import { splitArchive } from "./rag-split";
-import { ToolRecordPolicy } from "./pipe-canonical";
-import { isCliNoOutputPrompt, ClaudePipe, pipeWatchdogTokens, anthropicUsage, UNKNOWN_MODEL, usageNumber, type PipeUsageSample, type UsageTokens, type UsageSource, type SelfTurnEvent, type SelfTurnKind, type SendResult } from "./claude-pipe";
+import { ToolRecordPolicy, isThinkingRecord } from "./pipe-canonical";
+import { isCliNoOutputPrompt, ClaudePipe, PipeStoppedError, withPipeErrorContext, PipeNotSentError, PipeHeldInterjectionError, pipeWatchdogTokens, anthropicUsage, UNKNOWN_MODEL, usageNumber, type PipeUsageSample, type UsageTokens, type UsageSource, type SelfTurnEvent, type SelfTurnKind, type SendResult, type PipeOptions } from "./claude-pipe";
+import type { HeadPipe } from "./pipe-seam";
+import { AgyPipe, AgyProviderBannerError, type AgyPipeOptions, type AgyLiveActivity } from "./agy-pipe";
+import { AgyAuthenticationError, AgyProcessEndedError, agyTurnEffects, agyLoginCommand } from "./agy-acp";
+import { loadAgyMcpServers } from "./agy-mcp";
+import { isClaudeCliPipe, isNativeClaudePipe } from "./heads";
 import { brainTimezone } from "./time-marks";
 import { ClaudeAuthExpiredError, credentialsPath, credentialsStamp, writeClaudeAuthState, type ClaudeAuthProfile } from "./claude-auth";
 import { firstLoggedAt, firstMessageAtInLog, localDateKey, noteLoggedAt } from "./archive-date";
@@ -61,28 +67,28 @@ import { residentTaskActivity, type ResidentTaskEntry } from "./resident-tasks";
 import { addPin, initialPinsState, listActivePins, PinLimitError, PinTtlError, removePin, renderPinBlock, type PinsState } from "./pins";
 import { loadPinsAny, renderHousePinBlock, savePinsAny, type PinsFormat } from "./pins-house";
 import type { DriftGuardState } from "./drift-guard";
-import { HEAD_NAMES, cachePingMinutes, validateTargetEffort, birthEffort, effortLevelsFor, gptServedModelMatches, headChoices, headChoicesText, selectedModelMissing, selectedModelWarning, catalogModel, headEffortSupport, modelMatches, parseEffort, parseHeadCommand, pipeUnsetEnv, requestEffort, resolveHead, resolveHeadChoice, systemPromptMode, watchdogThresholds, WATCHDOG_CUT_CEILING, type HeadSpec, type Transport, type WatchdogThresholds } from "./heads";
+import { HEAD_NAMES, visibleHeadNames, cachePingMinutes, validateTargetEffort, birthEffort, effortLevelsFor, gptServedModelMatches, headChoices, headChoicesText, selectedModelMissing, selectedModelWarning, catalogModel, headEffortSupport, modelMatches, parseEffort, parseHeadCommand, pipeUnsetEnv, requestEffort, resolveHead, resolveHeadChoice, systemPromptMode, watchdogThresholds, WATCHDOG_CUT_CEILING, type HeadSpec, type Transport, type WatchdogThresholds } from "./heads";
 import {
   appendDueReminders, lateReminders, markRemindersDelivered, readCalendars, readFreshWarning, readPendingReminders, renderSense,
   REMINDER_TAG, reminderEscalationText, weatherCacheFromOpenMeteo, weatherLine, type SenseState, type WeatherCache,
 } from "./sense";
-import { appMcpServer, appBroadcast, appReplySpeech, isAppReplyTool, ApprovalWaits, approvalFailure, channelTag, commitCursor, inboxConsoleLine, isForeignEntry, isPeerTool, isRoomTool, loadCursor, toolCallSpeech, readInbox, saveCursor, inboxBatchBytes, type InboxCursor } from "./app-channel";
+import { appMcpServer, appBroadcast, appReplySpeech, isAppReplyTool, ApprovalWaits, approvalFailure, channelTag, commitCursor, inboxConsoleLine, houseLocal, isForeignEntry, isPeerTool, isRoomTool, loadCursor, toolCallSpeech, readInbox, saveCursor, inboxBatchBytes, type InboxCursor } from "./app-channel";
 import { createBrainEcho, isBrainEcho } from "./echo";
-import { ModelCatalogCache, modelsListRequest, probeClaudeModels, probeGptModels, probeListModels, type CatalogReadMode, type CatalogFailure, type CatalogStates, type ModelInfo } from "./head-models";
+import { ModelCatalogCache, modelsListRequest, probeAgyModels, probeClaudeModels, probeGptModels, probeListModels, type CatalogReadMode, type CatalogFailure, type CatalogStates, type ModelInfo } from "./head-models";
 import { accountSeamFromEnv, type RateLimitInfo } from "./account";
 import { LimitsStore, formatLimitsStatus } from "./limits";
 import { headFile } from "./head-file";
 import { projectionSeamFromEnv } from "./projection";
-import { isScheduledTurn, roomUserSpeaker, outreachSpeech, isMailCall, toolOutreachDelivered, resolveOutreachRecords } from "./wake-bridge";
+import { isScheduledTurn, roomUserSpeaker, outreachSpeech, mailSpeech, isMailCall, toolOutreachDelivered, resolveOutreachRecords } from "./wake-bridge";
 import { jumpSeamFromEnv } from "./jump";
 import { ALIASES } from "./aliases";
 import { checkParallel, claimLock, lockFileFromEnv } from "./lock";
 import { loadMcpConfig, prefixedToolName, splitPrefixedToolName, StdioMcpClient } from "./mcp-stdio";
 import { houseCapabilities, houseMapExtra, renderHouseMap } from "./house-map";
 import { loadSystemPromptExtras } from "./system-prompt";
-import { startAuthenticatedControlEndpoint } from "./control-endpoint";
+import { controlTokenUnusableReason, startAuthenticatedControlEndpoint } from "./control-endpoint";
 import {
-  buildCompletionMessage, dispatchResidentTool, jailResolve as residentJailResolve, RESIDENT_TOOL_NAMES, residentToolDefs, shellEnv, TaskRegistry, type ResidentConfig,
+  buildCompletionMessage, dispatchResidentTool, jailResolve as residentJailResolve, HOUSE_TOOL_NAMES, RESIDENT_TOOL_NAMES, residentToolDefs, shellEnv, TaskRegistry, type ResidentConfig,
 } from "./resident-tools";
 import {
   birthRebuildNeeded, bridgeCapBytes, CACHE_PING_ORIGIN, captureJumpIfForeign, clipBridge, finishWakeBridge, fitBirthMaterial, isCachePingRecord, markOwnBridge, numberLine, SCHEDULED_SPEAKER, tailWholeTurns, writeWakeBridgeSync,
@@ -339,13 +345,13 @@ const GATEWAY_CLASSIFIER: ReplyClassifierConfig = {
 const CONTROL_TOKEN = process.env.BRAIN_CONTROL_TOKEN ?? "";
 const CONTROL_PORT = Number(process.env.BRAIN_CONTROL_PORT ?? "3910");
 export const PIPE_PROFILE_KEYS = [
-  "BRAIN_CLAUDE_SETTINGS", "BRAIN_CLAUDE_SETTING_SOURCES", "BRAIN_CLAUDE_CWD", "BRAIN_CLAUDE_BIN",
+  "BRAIN_FLAG_POLICY", "BRAIN_CLAUDE_SETTINGS", "BRAIN_CLAUDE_SETTING_SOURCES", "BRAIN_CLAUDE_CWD", "BRAIN_CLAUDE_BIN",
   "BRAIN_PIPE_MCP_CONFIG", "BRAIN_PIPE_PERMISSION", "BRAIN_OWN_SKILLS_WRITE", "BRAIN_APPROVAL", "BRAIN_APPROVAL_RULES", "BRAIN_APPROVAL_TOOLS", "BRAIN_APPROVAL_SCRATCH",
   "BRAIN_ENABLE_TOOLS", "BRAIN_DISALLOWED_TOOLS", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES",
   "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES",
   "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
   "CLAUDE_CODE_SILENT_TURN_REMINDER",
-  ...HEAD_NAMES.flatMap((head) => ["SYSTEM_PROMPT_MODE", "ENABLE_TOOLS", "DISALLOWED_TOOLS"].map((suffix) => `BRAIN_${head.toUpperCase()}_${suffix}`)),
+  ...HEAD_NAMES.flatMap((head) => ["SYSTEM_PROMPT_MODE", "ENABLE_TOOLS", "DISALLOWED_TOOLS"].filter(suffix => head !== "agy" || suffix !== "SYSTEM_PROMPT_MODE").map((suffix) => `BRAIN_${head.toUpperCase()}_${suffix}`)),
 ];
 
 /** Compare contents, not mtime: replacing a settings file at the same path counts. */
@@ -364,14 +370,16 @@ export interface PipeProfile {
   stamps: Record<string, string>;
 }
 
-export function readPipeProfile(env: Record<string, string | undefined>): PipeProfile {
-  const selected = Object.fromEntries(PIPE_PROFILE_KEYS.map((key) => [key, env[key]]));
+export function readPipeProfile(env: Record<string, string | undefined>, head?: HeadSpec): PipeProfile {
+  const agy = head?.pipeKind === "agy";
+  const keys = agy ? ["BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
+  const selected = Object.fromEntries(keys.map((key) => [key, env[key]]));
   // For the reminder, unset means "0", not empty; /reload must notice that change.
-  const stamps = Object.fromEntries(PIPE_PROFILE_KEYS.map((key) => [key, createHash("sha256")
+  const stamps = Object.fromEntries(keys.map((key) => [key, createHash("sha256")
     .update(env[key] ?? (key === "CLAUDE_CODE_SILENT_TURN_REMINDER" ? "0" : "")).digest("hex")]));
-  const cwd = env.BRAIN_CLAUDE_CWD ?? HERE;
+  const cwd = agy ? head.pipeCwd ?? HERE : env.BRAIN_CLAUDE_CWD ?? HERE;
   for (const [key, value] of [
-    ["BRAIN_CLAUDE_SETTINGS", env.BRAIN_CLAUDE_SETTINGS ?? "{}"],
+    ["BRAIN_CLAUDE_SETTINGS", agy ? "" : env.BRAIN_CLAUDE_SETTINGS ?? "{}"],
     ["BRAIN_PIPE_MCP_CONFIG", env.BRAIN_PIPE_MCP_CONFIG ?? ""],
   ]) {
     // Inline JSON has no backing file. Relative CLI paths belong to its cwd.
@@ -384,6 +392,9 @@ export function readPipeProfile(env: Record<string, string | undefined>): PipePr
   ]) {
     if (path && key) stamps[key] = (stamps[key] ?? "") + reloadFileStamp(path);
   }
+  if (agy && (env.BRAIN_CLAUDE_SETTING_SOURCES ?? "user,project,local").split(",").map(s => s.trim()).includes("project")) {
+    stamps.projectMcp = reloadFileStamp(join(cwd, ".mcp.json"));
+  }
   return { env: selected, stamps };
 }
 
@@ -392,7 +403,7 @@ export function changedPipeProfile(before: PipeProfile, after: PipeProfile): str
     .filter((key) => before.stamps[key] !== after.stamps[key]);
 }
 
-const INITIAL_PIPE_PROFILE = readPipeProfile(process.env);
+const INITIAL_PIPE_PROFILE = readPipeProfile(process.env, process.env.BRAIN_HEAD === "agy" ? resolveHead("agy", process.env) : undefined);
 function pipeEnvironment(state: RuntimeState): Record<string, string | undefined> {
   return { ...process.env, ...state.pipeProfile?.env };
 }
@@ -473,6 +484,7 @@ export interface Message {
   content: string | null;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
+  agy_tool_history?: string;
   name?: string;
 }
 
@@ -497,6 +509,20 @@ interface ModelPricing {
 }
 
 export interface RuntimeState {
+  agyPendingInput?: Message;
+  agyStartError?: string;
+  agySkippedKinds?: Set<string>;
+  agyVersion?: string | null;
+  flagPreviousHeld?: boolean;
+  previousTurnNotice?: string;
+  flagAwaitHuman?: boolean;
+  flagFirstTurn?: boolean;
+  flagInletBlock?: string;
+  flagContextBlock?: string | null;
+  flagSteerRecovery?: QueueItem[];
+  flagDiscardedTimes?: string[];
+  flagMissingTimes?: string[];
+  flagUncertainNoticeAt?: number;
   model: string;
   systemPrompt: string;
   tools: OpenAIToolDef[];
@@ -504,7 +530,7 @@ export interface RuntimeState {
   totalPromptTokens: number;
   totalCompletionTokens: number;
   lastPromptTokens: number;
-  liveTurn?: LiveTokensSnapshot | null;
+  liveTurn?: LiveTokensSnapshot | AgyLiveActivity | null;
   apiTool?: string | null;
   watchdogWarnedAt: number;
   wakeLoaded: boolean;
@@ -520,7 +546,7 @@ export interface RuntimeState {
   headStateActive?: boolean;
   move?: { target: HeadState; bridgeSessions?: number; effort?: string | null };
   watchdog?: WatchdogThresholds;
-  pipe?: ClaudePipe | null;
+  pipe?: HeadPipe | null;
   claudeAuth?: { profile: ClaudeAuthProfile; stamp: string; lastProbe: number; watcher?: FSWatcher; timer?: ReturnType<typeof setInterval> };
   pipeBirths?: number;
   pipeFirstSendPending?: boolean;
@@ -586,6 +612,38 @@ export function apiUsageRecord(response: any, head: string, source: UsageSource)
   return { type: "usage", id: randomUUID(), ts: new Date().toISOString(), head, source,
     model: typeof response?.model === "string" && response.model.trim() ? response.model : UNKNOWN_MODEL,
     ...apiUsageTokens(response?.usage), ...(!response?.usage ? { reason: "usage_not_reported" } : {}) };
+}
+
+
+/** API heads receive one completed hop at a time rather than Claude's streamed
+ * events. Keep the same live-turn contract by publishing the latest window and
+ * accumulating this turn's uncached input + output after every hop. */
+export function apiLiveTurnSnapshot(
+  current: LiveTokensSnapshot | null | undefined,
+  usage: ChatResponse["usage"],
+  fallbackPrompt: number,
+  fallbackOutput: number,
+  now = Date.now(),
+): LiveTokensSnapshot {
+  const parsed = apiUsageTokens(usage);
+  const prompt = typeof usage?.prompt_tokens === "number" && Number.isFinite(usage.prompt_tokens)
+    ? Math.max(0, Math.floor(usage.prompt_tokens)) : Math.max(0, Math.floor(fallbackPrompt));
+  const output = parsed.output ?? Math.max(0, Math.floor(fallbackOutput));
+  const read = parsed.cache_read ?? 0;
+  const write = parsed.cache_write ?? 0;
+  const input = parsed.input ?? Math.max(0, prompt - read - write);
+  const previousMain = current?.main ?? 0;
+  const estimatedHere = parsed.output === null || typeof usage?.prompt_tokens !== "number";
+  return {
+    main: previousMain + output,
+    helpers: current?.helpers ?? 0,
+    startedAt: current?.startedAt ?? now,
+    estimated: (previousMain > 0 && current?.estimated === true) || estimatedHere,
+    cold: (current?.cold ?? 0) + input + write + output,
+    window: prompt + output,
+    tool: current?.tool ?? null,
+    lastEventAt: now,
+  };
 }
 
 export function readUsagePrices(path: string | undefined): UsagePrices | null {
@@ -717,15 +775,51 @@ const syntheticInputs = new WeakSet<object>();
 // Archive-only metadata must not become part of model-facing messages.
 const outreachTexts = new WeakMap<object, string>();
 
+let activeRecordTurn: { id: string; at: string } | null = null;
+const stoppedRecordTools = new Set<string>();
+const stoppedRecordMessages = new Set<string>();
 function logTurn(message: Message | Record<string, unknown>, fields: Record<string, unknown> = {}): void {
+  if (activeRecordTurn && !(message as any).flag_turn) Object.assign(message, { flag_turn: activeRecordTurn.id, flag_at: activeRecordTurn.at });
   try {
     ensureLogDirectory();
     const now = new Date();
     if (message.role === "assistant" && !speechIds.has(message)) speechIds.set(message, randomUUID());
     appendFileSync(CONVERSATION_LOG, JSON.stringify({ ts: now.toISOString(), ...toolRecords.record(message), ...fields, ...(mailCalls.has(message) ? { mail_calls: mailCalls.get(message) } : {}), ...(speechIds.has(message) ? { speech_id: speechIds.get(message) } : {}), ...(syntheticInputs.has(message) ? { internal_input: true } : {}), ...(outreachTexts.has(message) ? { outreach_text: outreachTexts.get(message) } : {}) }) + "\n");
     noteLoggedAt(message, now.getTime());
+    if ((message as any).flag_action === "held" || stoppedRecordMessages.has((message as any).provider_message)
+      || (message.role === "tool" && (stoppedRecordTools.has((message as any).tool_call_id) || stoppedTool(message.content, (message as any).is_error !== false)))) sanitizeStoppedConversation();
   } catch (error) {
     logEvent({ type: "conversation_log_failure", error: String(error) });
+  }
+}
+
+// Keep rejected content only in the normalized raw event log. Sanitization is
+// synchronous and atomic so every bridge/export reader sees the same boundary.
+function sanitizeStoppedConversation(): void {
+  const records = readFileSync(CONVERSATION_LOG, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+  const safe = safeConversation(records, true);
+  for (const record of safe) if (record.provider_stopped_placeholder) {
+    for (const id of record.stopped_tool_ids ?? []) stoppedRecordTools.add(id);
+    if (record.provider_message) stoppedRecordMessages.add(record.provider_message);
+  }
+  for (const record of records) if (!record.flag_action && !safe.includes(record)) logEvent({ type: "provider_held_record", held: true, record });
+  const kept = [...safe, ...records.filter(record => record.flag_action)];
+  const temp = `${CONVERSATION_LOG}.flag-tmp`;
+  writeFileSync(temp, kept.map(record => JSON.stringify(record)).join("\n") + "\n", { mode: 0o600 });
+  renameSync(temp, CONVERSATION_LOG);
+}
+
+// Reuse the same completed-prefix filter for live history and every log reader.
+// Canonical pipe records normally live only in the log; a held turn has no final
+// aggregate answer, so its surviving calls/results must enter history directly.
+function retainHeldConversation(state: RuntimeState, id: string, stage: import("./flag-hold").FlagStage, uncertain = false, keepUser = stage === "the agent's answer" && !uncertain): void {
+  const at = (state.history.find(m => (m as any).flag_turn === id) as any)?.flag_at ?? new Date().toISOString();
+  for (const message of state.history) if ((message as any).flag_turn === id) Object.assign(message, { flag_held: true });
+  logTurn({ role: "system", content: null, flag_action: "held", flag_turn: id,
+    flag_keep_completed: stage !== "first turn after a cut", flag_keep_user: keepUser });
+  const records = readFileSync(CONVERSATION_LOG, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+  for (const record of safeConversation(records)) if (record.flag_turn === id && ["user", "assistant", "tool"].includes(record.role)) {
+    state.history.push({ ...record, flag_at: record.flag_at ?? at });
   }
 }
 
@@ -1280,7 +1374,7 @@ const LOCAL_TOOL_NAMES = new Set([
 ]);
 
 const mailCalls = new WeakMap<object, any[]>();
-const pipeMails = new WeakMap<ClaudePipe, any[]>();
+const pipeMails = new WeakMap<HeadPipe, any[]>();
 const gatewayTexts = new WeakMap<Message, string>();
 const speechIds = new WeakMap<object, string>();
 
@@ -1288,7 +1382,10 @@ const speechIds = new WeakMap<object, string>();
 function contextSpeechText(message: Message): string {
   const content = (message.content ?? "").trim();
   const { texts, rooms, peers } = toolCallSpeech(message.tool_calls);
-  return [content && content !== "." ? content : texts.join("\n\n"), ...rooms, ...peers].filter(Boolean).join("\n\n").trim();
+  // ACP supplies no result body: carry its explicit completed-mail receipt into
+  // live rebirth context as well as the exported bridge, without changing Claude.
+  const agyMails = mailCalls.get(message)?.filter(call => call.mail_result?.agy_status === "completed");
+  return [content && content !== "." ? content : texts.join("\n\n"), ...rooms, ...peers, ...mailSpeech(agyMails), message.agy_tool_history].filter(Boolean).join("\n\n").trim();
 }
 
 function speechRecord(message: Message): Record<string, any> {
@@ -1334,7 +1431,7 @@ export function settleTurnSpeech(replied: boolean, delivered: string[], undelive
 
 /** Each reply counts on its own: an early "I'll check" that arrived does not
  * hide a later answer that did not. */
-export interface TurnSpeech { replied: boolean; prose: string; missing: string[]; silent?: boolean; message?: Message }
+export interface TurnSpeech { deniedTools?: string[]; replied: boolean; prose: string; missing: string[]; silent?: boolean; message?: Message }
 
 export function owedReplies(delivered: string[], undelivered: string[]): string[] {
   const arrived = new Set(delivered.map((text) => text.trim()));
@@ -1456,7 +1553,7 @@ function realAssistantSpeech(message: Message): string {
 }
 
 export function countRealTurns(history: Message[]): number {
-  return history.filter((message) => {
+  return safeConversation(history, true).filter((message) => {
     if (message.role === "assistant") return Boolean(realAssistantSpeech(message));
     const content = (message.content ?? "").trim();
     return message.role === "user" && !syntheticInputs.has(message) && Boolean(content) && !content.startsWith("[bridge ") && !systemLinePattern().test(content) && !SCHEDULED_LINE.test(content);
@@ -1486,6 +1583,7 @@ export function isHousePrompt(message: Message, content: string): boolean {
 }
 
 export function historyToMarkdown(history: Message[], header: { name: string; date: string }, style: "brain" | "house" = ARCHIVE_PARK_DIR ? "house" : "brain"): string {
+  history = safeConversation(history.filter(message => !isThinkingRecord(message)), true);
   const records = resolveOutreachRecords(history.map(speechRecord));
   const speech = new Map(history.map((message, index) => [message, records[index]]));
   const archiveSpeech = (message: Message): string => outreachSpeech(speech.get(message)!);
@@ -1543,7 +1641,7 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
 }
 
 export function extractBridge(history: Message[], turns = 40, speech = assistantSpeechText): string {
-  const visible = history.filter((message) => {
+  const visible = safeConversation(history.filter(message => !isThinkingRecord(message))).filter((message) => {
     if (message.role === "user") return Boolean((message.content ?? "").trim());
     if (message.role === "assistant") return Boolean(speech(message));
     return false;
@@ -1811,15 +1909,50 @@ async function listModelsCached(name: string, mode: CatalogReadMode = "cached"):
   }, mode);
 }
 
-function catalogKey(name: string): string | null {
-  return name === "claude" ? claudeCatalogKey(ACCOUNT.pipeEnv().name) : listCatalogTarget(name)?.key ?? null;
+function agyCatalogTarget(currentHeadName?: string) {
+  const env = headEnvironment();
+  if (!visibleHeadNames(env, currentHeadName).includes("agy")) return null;
+  const head = resolveHead("agy", env);
+  if (head.unavailable) return null;
+  const cwd = head.pipeCwd ?? HERE;
+  const geminiDir = env.BRAIN_AGY_GEMINI_DIR?.trim() || undefined;
+  const appDataDir = env.BRAIN_AGY_APP_DATA_DIR?.trim() || undefined;
+  const key = JSON.stringify(["agy", head.pipeBinary ?? "", cwd, geminiDir ?? "", appDataDir ?? ""]);
+  return { key, binary: head.pipeBinary, cwd, geminiDir, appDataDir };
 }
 
-function catalogStates(): CatalogStates {
+async function agyModelsCached(mode: CatalogReadMode = "cached", state?: RuntimeState): Promise<ModelInfo[] | null> {
+  const target = agyCatalogTarget(state ? currentHead(state).name : undefined);
+  if (!target) return null;
+  const liveModels = state && currentHead(state).pipeKind === "agy" ? state.pipe?.catalogModels?.() : undefined;
+  if (liveModels?.length && mode !== "refresh") {
+    return modelCatalogCache.get(target.key, async () => liveModels, mode);
+  }
+  return modelCatalogCache.get(target.key, async (fail) => {
+    let failure: CatalogFailure | null = null;
+    const onFailure = (value: CatalogFailure) => { failure = value; fail(value); };
+    const models = await probeAgyModels({
+      binary: target.binary, cwd: target.cwd, geminiDir: target.geminiDir, appDataDir: target.appDataDir, onFailure,
+    });
+    logEvent({ type: "head_models_probe", head: "agy", ok: Boolean(models?.length), count: models?.length ?? 0, ...(failure ? { failure } : {}) });
+    return models;
+  }, mode);
+}
+
+function catalogKey(name: string, currentHeadName?: string): string | null {
+  if (name === "claude") return claudeCatalogKey(ACCOUNT.pipeEnv().name);
+  if (name === "agy") return agyCatalogTarget(currentHeadName)?.key ?? null;
+  return listCatalogTarget(name)?.key ?? null;
+}
+
+function catalogStates(currentHeadName?: string): CatalogStates {
   const states: CatalogStates = {};
-  for (const name of ["claude", "gpt", "grok", "kimi"]) {
+  for (const name of ["claude", "gpt", "grok", "kimi", "agy"]) {
     if (name === "claude") {
       if (!resolveHead(name, headEnvironment()).unavailable) states[name] = modelCatalogCache.state(claudeCatalogKey(ACCOUNT.pipeEnv().name));
+    } else if (name === "agy") {
+      const target = agyCatalogTarget(currentHeadName);
+      if (target) states[name] = modelCatalogCache.state(target.key);
     } else {
       const target = listCatalogTarget(name);
       if (target?.available) states[name] = modelCatalogCache.state(target.key);
@@ -1828,19 +1961,27 @@ function catalogStates(): CatalogStates {
   return states;
 }
 
-async function probedCatalogs(refresh = false) {
+async function probedCatalogs(refresh = false, state?: RuntimeState) {
   const mode = modelCatalogCache.readMode(refresh);
-  const [claude, gpt, grok, kimi] = await Promise.all([claudeModelsCached(mode), listModelsCached("gpt", mode), listModelsCached("grok", mode), listModelsCached("kimi", mode)]);
+  const currentHeadName = state ? currentHead(state).name : undefined;
+  const [claude, gpt, grok, kimi, agy] = await Promise.all([
+    claudeModelsCached(mode),
+    listModelsCached("gpt", mode),
+    listModelsCached("grok", mode),
+    listModelsCached("kimi", mode),
+    agyModelsCached(mode, state),
+  ]);
   const probed: Partial<Record<string, ModelInfo[]>> = {};
   if (claude) probed.claude = claude;
   if (gpt) probed.gpt = gpt;
   if (grok) probed.grok = grok;
   if (kimi) probed.kimi = kimi;
-  return { claude, probed, catalogsUpdatedAt: modelCatalogCache.updatedAt, catalogs: catalogStates() };
+  if (agy) probed.agy = agy;
+  return { claude, probed, catalogsUpdatedAt: modelCatalogCache.updatedAt, catalogs: catalogStates(currentHeadName) };
 }
 
 function catalogEffortLevels(head: HeadSpec): string[] {
-  if (head.name !== "claude" || head.pipeEnv.ANTHROPIC_BASE_URL) return [];
+  if (!isNativeClaudePipe(head)) return [];
   const models = modelCatalogCache.peek(claudeCatalogKey(ACCOUNT.pipeEnv().name));
   return [...new Set((models ?? []).flatMap((m) => m.supportedEffortLevels ?? []))];
 }
@@ -1903,6 +2044,7 @@ async function runInletViaWorker(userText: string, recent: string): Promise<Inle
 }
 
 export function recentTurnsText(history: Message[], pairs = 3, maxChars = 280): string {
+  history = safeConversation(history);
   const lines: string[] = [];
   const push = (speaker: string, text: string) => {
     const flat = text.split(/\s+/).join(" ");
@@ -2227,6 +2369,12 @@ export async function maybeRollToRag(state: RuntimeState): Promise<void> {
     visible_tokens: visibleTokens, visible_tokens_after: messageTokens(state.history.slice(end)) });
 }
 
+// Diagnostics are optional: the helper's result is the file it edits, not stdout.
+// Missing or verbose diagnostics alone do not invalidate that result.
+async function headerHelperOutput(stream?: ReadableStream<Uint8Array> | null): Promise<string> {
+  return stream ? new Response(stream).text() : "";
+}
+
 /** A session is never held back for its header: anything short of a real
  * header keeps the archive as it was. */
 export async function enrichArchiveHeader(name: string, markdown: string, opts: { cmd?: string; timeoutMs?: number } = {}): Promise<string> {
@@ -2236,19 +2384,25 @@ export async function enrichArchiveHeader(name: string, markdown: string, opts: 
   const file = join(dir, `${name.replace(/[^\w.-]/g, "_")}.md`);
   try {
     writeFileSync(file, markdown, { encoding: "utf8", mode: 0o600 });
-    const proc = Bun.spawn([cmd, file], { cwd: dir, stdout: "ignore", stderr: "ignore", env: { ...process.env, EMBERVY_BRAIN_SUBTURN: "1" } });
+    const proc = Bun.spawn([cmd, file], { cwd: dir, stdout: "pipe", stderr: "pipe", env: { ...process.env, EMBERVY_BRAIN_SUBTURN: "1" } });
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const code = await Promise.race([
-      proc.exited,
-      new Promise<number>((done) => { timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} done(-1); }, opts.timeoutMs ?? HEADER_ENRICH_TIMEOUT_MS); }),
-    ]);
-    clearTimeout(timer);
+    const [code, stdout, stderr] = await Promise.race([
+      Promise.all([proc.exited, headerHelperOutput(proc.stdout), headerHelperOutput(proc.stderr)]),
+      new Promise<[number, string, string]>((done) => { timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} done([-1, "", ""]); }, opts.timeoutMs ?? HEADER_ENRICH_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(timer));
     if (code !== 0) {
       logEvent({ type: "archive_header_kept", name, reason: code === -1 ? "timeout" : `exit ${code}` });
       return markdown;
     }
     const enriched = readFileSync(file, "utf8");
     const header = enriched.split("\n---\n")[0] ?? "";
+    // Inspect generated header values, not the transcript: a quoted old error
+    // in a conversation must not invalidate a successful new summary.
+    const values = header.split("\n").map(line => line.replace(/^[A-Z_]+=/, "")).join("\n");
+    if (helperOutputHasStop(stdout) || helperOutputHasStop(stderr) || helperOutputHasStop(values)) {
+      logEvent({ type: "archive_header_kept", name, reason: "helper reported an error or stop" });
+      return markdown;
+    }
     if (!enriched.startsWith("# [") || !/^THEMES=(?!placeholder|—)\S/m.test(header)) {
       logEvent({ type: "archive_header_kept", name, reason: "no real header in the answer" });
       return markdown;
@@ -2495,9 +2649,9 @@ export function historyFromConversationLog(text: string): Message[] {
   const records = text.split("\n").flatMap((line) => {
     try { return [JSON.parse(line)]; } catch { return []; }
   });
-  for (const entry of resolveOutreachRecords(records)) {
+  for (const entry of resolveOutreachRecords(safeConversation(records.filter(entry => !isThinkingRecord(entry)), true))) {
     if (isCachePingRecord(entry) || entry.intermediate) continue;
-    if (entry.origin === "claude_pipe") {
+    if (entry.origin === "claude_pipe" && !entry.flag_retained) {
       // A killed pipe may have sent a reply before its aggregate answer was logged.
       if (entry.role === "assistant" && Array.isArray(entry.tool_calls)) {
         const message: Message = { role: "assistant", content: entry.content ?? null, tool_calls: entry.tool_calls };
@@ -2670,45 +2824,52 @@ export function currentVisibleMessages(state: RuntimeState, inletBlock: string |
   if (inletBlock && state.history[lastIndex]?.role === "user" && persist) {
     state.inletBlocks[lastIndex] = inletBlock;
   }
-  return visible.map((message, offset) => {
+  return safeConversation(visible.map((message, offset) => {
     const index = state.rolledIndex + offset;
     if (message.role !== "user") return message;
     const block = persist ? state.inletBlocks[index] : (index === lastIndex ? inletBlock : null);
     if (!block) return message;
-    return { role: "user", content: `${block}\n\n${message.content ?? ""}` };
-  });
+    return { ...message, role: "user", content: `${block}\n\n${message.content ?? ""}` };
+  }));
 }
 
 // The canonical history, the logs, the bridge and the archive are never
 // changed here: only what goes out to this model, this time.
 
 export function projectForHead<T extends { role: string; content?: unknown }>(messages: T[], model: string, substrateDrift: boolean): { messages: T[]; event: Record<string, number> | null } {
-  return PROJECTION.messages(messages, model, substrateDrift);
+  return PROJECTION.messages(safeConversation(messages.filter(message => !isThinkingRecord(message)).map(message => {
+    if (!(message as any).agy_tool_history) return message;
+    const { agy_tool_history, ...plain } = message as any;
+    return { ...plain, content: [plain.content === "." ? "" : plain.content, agy_tool_history].filter(Boolean).join("\n\n") } as T;
+  })), model, substrateDrift);
 }
 
 export function projectTextForHead(text: string, model: string, substrateDrift: boolean): string {
   return PROJECTION.text(text, model, substrateDrift);
 }
 
-async function approvalGate(name: string, args: Record<string, unknown>): Promise<string | null> {
+async function approvalGate(name: string, args: Record<string, unknown>, displayName = name, state?: RuntimeState): Promise<string | null> {
   const match = approvalMatch(approvalSettings?.() ?? APPROVAL_RULES, APPROVAL_MODE, name, args, { cwd: workspaceRoot() ?? process.cwd() });
   if (!match) return null;
   if (RESIDENT_TOOL_NAMES.has(name) && !residentToolOffered(name)) return null; // refuses on its own
   if (!APP_URL) {
-    logEvent({ type: "approval_decision", tool: name, decision: "error", outcome: "unreachable", wait_ms: 0, ...match });
+    logEvent({ type: "approval_decision", tool: displayName, decision: "error", outcome: "unreachable", wait_ms: 0, ...match });
     return "error: approval endpoint unreachable: BRAIN_APP_URL is not set — action not performed";
   }
-  const detail = JSON.stringify(toolRecords.input(name, undefined, args), null, 2).slice(0, 1500);
-  const title = tr("{0}: {1} — {2}", WORKER_NAME, name, tr(match.label));
+  const detail = JSON.stringify(toolRecords.input(displayName, undefined, args), null, 2).slice(0, 1500);
+  const title = tr("{0}: {1} — {2}", WORKER_NAME, displayName, tr(match.label));
+  const pipe = state?.pipe;
+  const settled = pipe && "waitForApproval" in pipe && typeof pipe.waitForApproval === "function"
+    ? pipe.waitForApproval(displayName) : () => {};
   const { decision, outcome } = await approvalWaits.ask({ baseUrl: APP_URL, token: APP_TOKEN,
-    onEnd: (event) => logEvent({ ...event, tool: name, ...match }),
-  }, title, detail, "brain");
+    onEnd: (event) => logEvent({ ...event, tool: displayName, ...match }),
+  }, title, detail, "brain").finally(settled);
   if (decision === "allow") return null;
-  return `error: ${outcome === "deny" ? `${USER_NAME} did not approve '${name}' (deny)` : approvalFailure(outcome)} — action not performed`;
+  return `error: ${outcome === "deny" ? `${USER_NAME} did not approve '${displayName}' (deny)` : approvalFailure(outcome)} — action not performed`;
 }
 
-export async function dispatchTool(name: string, args: Record<string, unknown>, state?: RuntimeState): Promise<string> {
-  const refusal = await approvalGate(name, args);
+export async function dispatchTool(name: string, args: Record<string, unknown>, state?: RuntimeState, displayName = name): Promise<string> {
+  const refusal = await approvalGate(name, args, displayName, state);
   if (refusal) return refusal;
   if (name === "effort" && state) return (await applyEffort(state, args?.level === undefined ? undefined : String(args.level), "agent")).text;
   if (LOCAL_TOOL_NAMES.has(name)) return dispatchLocalTool(name, args);
@@ -2770,7 +2931,7 @@ function writeContextState(state: RuntimeState, promptTokens: number, immediate 
     head: head.name, transport: head.transport, model: head.model, served_model: state.servedModel ?? null,
     effort: state.effort ?? null, applied_effort: effortLabel(state),
     tokens: promptTokens, window: head.contextWindow, warn_tokens: t.warn, cut_tokens: t.cut,
-    account: head.transport === "pipe" ? ACCOUNT.name() : null,
+    ...(head.pipeKind === "agy" ? {} : { account: head.transport === "pipe" ? ACCOUNT.name() : null }),
     ...(state.liveTurn ? turnFields(state.liveTurn) : {}),
     ...pendingTaskFields(pendingTasks),
   };
@@ -2796,7 +2957,7 @@ export interface WatchdogStateInput {
   head: string;
   model: string;
   effort?: string;
-  turn?: LiveTokensSnapshot | null;
+  turn?: LiveTokensSnapshot | AgyLiveActivity | null;
   pending?: ReadonlyMap<string, PendingTask> | null;
   tool?: string | null;
   queued?: number;
@@ -2829,7 +2990,14 @@ export function watchdogStateRecord(input: WatchdogStateInput): Record<string, u
   };
 }
 
-export function turnFields(turn: LiveTokensSnapshot): Record<string, unknown> {
+export function turnFields(turn: LiveTokensSnapshot | AgyLiveActivity): Record<string, unknown> {
+  if (!("main" in turn)) return {
+    turn_started_at: new Date(turn.startedAt).toISOString(),
+    last_event_ts: new Date(turn.lastEventAt).toISOString(),
+    tool: turn.tool,
+    ...(typeof turn.outputTokens === "number" ? { turn_output_tokens: turn.outputTokens, turn_output_estimated: turn.outputEstimated === true } : {}),
+    ...(typeof turn.windowTokens === "number" && turn.windowTokens > 0 ? { window_live_tokens: turn.windowTokens } : {}),
+  };
   return {
     turn_output_tokens: turn.main,
     turn_output_estimated: turn.estimated === true,
@@ -2889,7 +3057,7 @@ function flushWatchdogState(state: RuntimeState, tokens: number): void {
     pending: pendingTasks,
     tool: currentHead(state).transport === "pipe"
       ? (pipeTurnOpen(state) ? state.liveTurn?.tool : null) : (state.apiTool ?? null),
-    queued: queuedMessageCount(queue, steeringInFlight),
+    queued: queuedMessageCount(queue),
     last_event_ts: pipeTurnOpen(state) && state.liveTurn?.lastEventAt !== undefined
       ? new Date(state.liveTurn.lastEventAt).toISOString() : undefined,
   });
@@ -2932,6 +3100,14 @@ function notifyApp(text: string): void {
   void appBroadcast({ baseUrl: APP_URL, token: APP_TOKEN }, text, "reply").catch(() => undefined);
 }
 
+async function notifyAppBriefly(text: string, maxWaitMs = 1_500): Promise<void> {
+  if (!APP_URL || STERILE) return;
+  await Promise.race([
+    appBroadcast({ baseUrl: APP_URL, token: APP_TOKEN }, text, "reply").catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
+  ]);
+}
+
 export function mainHopPromptTokens(sample: Pick<PipeUsageSample, "helper_id" | "input" | "cache_read" | "cache_write">): number {
   if (sample.helper_id) return 0;
   return (sample.input ?? 0) + (sample.cache_read ?? 0) + (sample.cache_write ?? 0);
@@ -2949,7 +3125,8 @@ function noteLiveHop(state: RuntimeState, sample: PipeUsageSample): void {
 function afterModelAnswer(state: RuntimeState, head: HeadSpec, servedModel: string | undefined, promptTokens: number, rateLimit?: RateLimitInfo | null): void {
   state.lastModelCallAt = Date.now();
   state.servedModel = servedModel?.trim() || undefined; // blank = unknown, not the previous delivery
-  const observation = PROJECTION.drift.observe(state.drift ?? PROJECTION.drift.initial(), head.model, servedModel);
+  const observation = head.pipeKind === "agy" ? { state: PROJECTION.drift.initial(), marker: null }
+    : PROJECTION.drift.observe(state.drift ?? PROJECTION.drift.initial(), head.model, servedModel);
   state.drift = observation.state;
   if (observation.marker) {
     state.pendingDriftMarker = { marker: observation.marker, ordered: observation.state.ordered ?? head.model, served: observation.state.served ?? String(servedModel) };
@@ -2958,7 +3135,7 @@ function afterModelAnswer(state: RuntimeState, head: HeadSpec, servedModel: stri
   }
   if (rateLimit) {
     state.lastRateLimit = rateLimit;
-    if (head.transport === "pipe" && !head.pipeEnv.ANTHROPIC_BASE_URL) {
+    if (isNativeClaudePipe(head)) {
       const outcome = ACCOUNT.onRateLimit(rateLimit, Date.now(), STERILE);
       if (outcome.kind === "flipped") {
         logEvent({ type: "account_flip", from: outcome.from, to: outcome.to, why: outcome.why });
@@ -3042,7 +3219,7 @@ export async function buildContextBlock(state: RuntimeState, userText: string, i
   }
   if (inletEnabled) {
     const inlet = await runInlet(userText, recentTurnsText(state.history.slice(state.sessionStartIndex ?? 0)));
-    if (inlet) parts.push(inlet);
+    if (inlet) { parts.push(inlet); state.flagInletBlock = inlet; }
   }
   return parts.length ? parts.join("\n\n---\n\n") : null;
 }
@@ -3096,19 +3273,20 @@ export function gatewayPeerReply(peerTurn: boolean, toolName: string): boolean {
   return peerTurn && isPeerTool(toolName);
 }
 
-export function gatewayPlan(source: string, speech: TurnSpeech, prompt = "", file = REPLY_GATEWAY_OFF_FILE, replyExpected = false): { forward: string | null; owed: string | null } {
+export function gatewayPlan(source: string, speech: TurnSpeech, prompt = "", file = REPLY_GATEWAY_OFF_FILE, replyExpected = false, scheduled = isScheduledTurn(prompt)): { forward: string | null; owed: string | null } {
   if (existsSync(file) || speech.silent || isCliNoOutputPrompt(prompt)) return { forward: null, owed: null };
   // Startup greetings owe the person an answer without making other internal prose public.
   const replySource = replyExpected ? "app" : source;
-  if (isScheduledTurn(prompt)) return { forward: null, owed: gatewayOwed(replySource, speech.missing) };
+  if (scheduled) return { forward: null, owed: gatewayOwed(replySource, speech.missing) };
   return { forward: gatewayText(replySource, speech.replied, speech.prose), owed: gatewayOwed(replySource, speech.missing) };
 }
 
 async function stopPipe(state: RuntimeState, reason: string): Promise<void> {
-  if (!state.pipe) return;
+  const pipe = state.pipe;
+  if (!pipe) return;
   logEvent({ type: "claude_pipe_stop_requested", reason });
-  try { await state.pipe.stop(5000); } catch (error) { logEvent({ type: "claude_pipe_stop_error", reason, error: String(error) }); }
-  state.pipe = null;
+  try { await pipe.stop(5000); } catch (error) { logEvent({ type: "claude_pipe_stop_error", reason, error: String(error) }); }
+  if (state.pipe === pipe) state.pipe = null;
 }
 
 export function headWebPlan(head: HeadSpec): WebToolPlan {
@@ -3133,7 +3311,7 @@ export async function buildPipeSystemPrompt(state: RuntimeState, head: HeadSpec,
   ];
   if (HOUSE_MAP_ON) parts.push(houseMapText(state));
   const drift = Boolean(state.drift?.substrateDrift);
-  const own = state.history.slice(state.sessionStartIndex ?? 0);
+  const own = state.history.slice(state.sessionStartIndex ?? 0).filter(message => head.pipeKind !== "agy" || message !== state.agyPendingInput);
   // One ceiling for everything a start carries from before: switching to a
   // model with a smaller window never overflows, today's turns win, and only
   // whole turns are kept.
@@ -3151,7 +3329,7 @@ export async function buildPipeSystemPrompt(state: RuntimeState, head: HeadSpec,
     tr("## FACTS (refreshed at every pipe start)"),
     tr`- Time: ${new Date().toLocaleString(brainLocale(), { timeZone: brainTimezone() })} (${brainTimezone()}) · Brain session ${SESSION_ID}`,
     tr`- Head: ${head.name} · model ordered: ${head.model}${state.servedModel ? tr` · last served: ${state.servedModel}` : ""}${state.drift?.substrateDrift ? " · ⚠ DRIFT" : ""}`,
-    tr`- ${ACCOUNT.factsLead(head.pipeEnv.ANTHROPIC_BASE_URL)}Pipe start #${state.pipeBirths ?? 0} (${reason})`,
+    tr`- ${(head.pipeKind === "agy" ? "" : ACCOUNT.factsLead(head.pipeEnv.ANTHROPIC_BASE_URL))}Pipe start #${state.pipeBirths ?? 0} (${reason})`,
   ].join("\n"));
   return parts.filter(Boolean).join("\n\n");
 }
@@ -3198,7 +3376,31 @@ export function pipeBuiltinDisallowedTools(head: { name: string }, env: Record<s
   return mergeDisallowedTools(DEFAULT_DISALLOWED_BUILTINS.filter((name) => !enabled.has(name)), list("DISALLOWED_TOOLS"));
 }
 
-async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"): Promise<ClaudePipe> {
+let agyGlobalConfigWarned = false;
+export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<AgyPipeOptions, "mcpServers" | "logEvent" | "relay" | "onWindowUsage" | "onCompaction" | "onLiveActivity">): HeadPipe {
+  if (head.pipeKind === "agy") return new AgyPipe({
+    ...agy,
+    geminiDir: options.birthEnv?.BRAIN_AGY_GEMINI_DIR?.trim(), appDataDir: options.birthEnv?.BRAIN_AGY_APP_DATA_DIR?.trim(),
+    cwd: head.pipeCwd ?? HERE, binary: head.pipeBinary,
+    systemPrompt: options.systemPrompt, model: head.model || undefined, effort: options.effort,
+    mcpServers: agy?.mcpServers, logEvent: agy?.logEvent ?? options.logEvent,
+    onPermission: (name, _args, info) => {
+      if (info.knownServer) return "allow";
+      // An explicit deny list wins over the blanket allow (for example swarm, run_workflow).
+      const env = headEnvironment();
+      const denied = (env.BRAIN_AGY_DISALLOWED_TOOLS ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+      const decision = env.BRAIN_AGY_BUILTIN_TOOLS === "allow" && !denied.includes(name) ? "allow" : "deny";
+      logEvent({ type: "agy_builtin_permission", name, kind: info.kind, decision });
+      return decision;
+    },
+    onToolUse: options.onToolUse, onCanonicalEvent: options.onCanonicalEvent, toolRecords: options.toolRecords,
+    onTuiStep: options.onTuiStep, onUsage: options.onUsage,
+    onSuccessfulTurn: options.onSuccessfulTurn, onTurnBoundary: options.onTurnBoundary,
+  });
+  return new ClaudePipe(options);
+}
+
+async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"): Promise<HeadPipe> {
   if (state.pipe?.isAlive()) return state.pipe;
   if (state.pipe) { try { await state.pipe.stop(0); } catch { /* ignore */ } }
   if (cutInProgress) throw new Error("cut in progress — no new pipe; the message stays in the history and reaches the next head via the bridge");
@@ -3207,14 +3409,15 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
   state.pipeBirths = (state.pipeBirths ?? 0) + 1;
   startHouseCheck();
   const birthReason = state.pipeBirths === 1 ? "start" : reason;
-  const account = ACCOUNT.pipeEnv();
-  const accountVars = head.pipeEnv.ANTHROPIC_BASE_URL ? { set: {}, unset: [] as string[] } : account;
+  const agy = head.pipeKind === "agy";
+  const account: ReturnType<typeof ACCOUNT.pipeEnv> = agy ? { name: null, set: {}, unset: [] } : ACCOUNT.pipeEnv();
+  const accountVars = isNativeClaudePipe(head) ? account : { set: {}, unset: [] as string[] };
   const env = pipeEnvironment(state);
-  if (env.BRAIN_APPROVAL_SETTINGS && !CONTROL_TOKEN) throw new Error("Approval settings require BRAIN_CONTROL_TOKEN for pipe approval cards; head not started.");
+  if (!agy && env.BRAIN_APPROVAL_SETTINGS && !CONTROL_TOKEN) throw new Error("Approval settings require BRAIN_CONTROL_TOKEN for pipe approval cards; head not started.");
   const permissionMode = (env.BRAIN_PIPE_PERMISSION ?? "none").toLowerCase();
   const extraMcp = [env.BRAIN_PIPE_MCP_CONFIG ?? "", CONTROL_TOKEN ? brainMcpConfigPath() : ""].filter(Boolean);
-  const permission = pipePermissionArgs(permissionMode, Boolean(CONTROL_TOKEN), env);
-  if (permissionMode === "app" && !CONTROL_TOKEN) logEvent({ type: "pipe_permission_fallback", reason: "BRAIN_CONTROL_TOKEN missing — approval cards need the control endpoint; prompts are denied instead" });
+  const permission: ReturnType<typeof pipePermissionArgs> = agy ? {} : pipePermissionArgs(permissionMode, Boolean(CONTROL_TOKEN), env);
+  if (!agy && permissionMode === "app" && !CONTROL_TOKEN) logEvent({ type: "pipe_permission_fallback", reason: "BRAIN_CONTROL_TOKEN missing — approval cards need the control endpoint; prompts are denied instead" });
   // Claude Code's own web tools work on Anthropic and through the ChatGPT
   // adapter; on other engines Brain's pair comes in through brain-mcp.ts.
   const webPlan = headWebPlan(head);
@@ -3232,12 +3435,44 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
   }
   const pendingMails = new Map<string, any>();
   const completedMails: any[] = [];
-  const pipe = new ClaudePipe({
-    authProfile: head.name === "claude" && !head.pipeEnv.ANTHROPIC_BASE_URL ? { configDir: account.set.CLAUDE_CONFIG_DIR ?? null, account: account.name } : undefined,
+  const agyCwd = env.BRAIN_AGY_CWD?.trim() || env.BRAIN_CLAUDE_CWD?.trim() || head.pipeCwd || HERE;
+  const projectMcp = join(agyCwd, ".mcp.json");
+  let agyServers: AgyPipeOptions["mcpServers"];
+  if (agy) {
+    // House execution credentials must never be launched by the program itself.
+    if (env.BRAIN_AGY_HOUSE_TOOLS === "on" && (env.BRAIN_AGY_MCP_RELAY !== "on" || controlTokenUnusableReason(CONTROL_TOKEN) !== null)) {
+      throw new Error("agy house tools require BRAIN_AGY_MCP_RELAY=on and a usable BRAIN_CONTROL_TOKEN");
+    }
+    if (!env.BRAIN_AGY_GEMINI_DIR?.trim() && !agyGlobalConfigWarned) {
+      agyGlobalConfigWarned = true;
+      logEvent({ type: "agy_global_configuration", detail: "agy loads the user's global rules, MCP servers and hooks; set BRAIN_AGY_GEMINI_DIR for isolation" });
+    }
+    try {
+      agyServers = loadAgyMcpServers([
+        ...((env.BRAIN_CLAUDE_SETTING_SOURCES ?? "user,project,local").split(",").map(s => s.trim()).includes("project") && existsSync(projectMcp) ? [projectMcp] : []),
+        ...(env.BRAIN_PIPE_MCP_CONFIG ? [env.BRAIN_PIPE_MCP_CONFIG] : []),
+      ], agyCwd, logEvent, env, Boolean(CONTROL_TOKEN));
+      state.agyStartError = undefined;
+    } catch (error) { state.agyStartError = String(error); throw error; }
+    // Only the proxy's connection settings cross this boundary, not provider credentials.
+    if (CONTROL_TOKEN) agyServers.push({ name: "brain", command: process.execPath, args: [join(HERE, "agy-mcp.ts")],
+      env: Object.entries({ BRAIN_CONTROL_PORT: String(CONTROL_PORT), BRAIN_CONTROL_TOKEN: CONTROL_TOKEN,
+        BRAIN_LANG: env.BRAIN_LANG ?? "", BRAIN_TIMEZONE: env.BRAIN_TIMEZONE ?? "", ...web.env,
+        ...(env.BRAIN_AGY_HOUSE_TOOLS === "on" ? { BRAIN_AGY_HOUSE_TOOLS: "on",
+          BRAIN_AGY_HOUSE_TOOL_DEFS: JSON.stringify(localToolDefs().filter(def => HOUSE_TOOL_NAMES.has(def.function.name))) } : {}),
+      }).map(([name, value]) => ({ name, value })) });
+  }
+  let agyCutPending = false, agyNearCompactWarned = false;
+  const requestAgyActivityWrite = createStatusTrigger();
+  const pipe = createHeadPipe(agy ? { ...head, pipeCwd: agyCwd, pipeBinary: env.BRAIN_AGY_BIN?.trim() || head.pipeBinary } : head, {
+    providerNative: isNativeClaudePipe(head),
+    flagPolicy: nativeFlagHold(head, env) ? "hold" : "switch",
+    firstTurnAfterCut: state.flagFirstTurn,
+    authProfile: isNativeClaudePipe(head) ? { configDir: account.set.CLAUDE_CONFIG_DIR ?? null, account: account.name } : undefined,
     model: head.model,
     // Only a caller that asks for it (the builder) caps the Claude pipe; a resident keeps long turns.
     maxToolHops: head.name === "claude" ? Number(env.BRAIN_PIPE_MAX_TOOL_HOPS) : 0,
-    systemPrompt: await buildPipeSystemPrompt(state, head, birthReason, promptMode),
+    systemPrompt: await buildPipeSystemPrompt(state, agy ? { ...head, pipeCwd: agyCwd } : head, birthReason, promptMode),
     systemPromptMode: promptMode,
     settingsPath,
     settingSources: env.BRAIN_CLAUDE_SETTING_SOURCES ?? "user,project,local",
@@ -3253,11 +3488,15 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
     disallowedTools: mergeDisallowedTools(permission.disallowedTools, web.disallowedTools, pipeBuiltinDisallowedTools(head, env)),
     effort: birthEffort(head, state.effort, catalogEffortLevels(head)),
     logEvent,
-    onLimits: head.name === "claude" && !head.pipeEnv.ANTHROPIC_BASE_URL
+    onLimits: isNativeClaudePipe(head)
       ? (info, model) => LIMITS.observe(account.name, info, model) : undefined,
+    onSuccessfulTurn: agy ? () => logEvent({ type: "agy_successful_turn" }) : isNativeClaudePipe(head)
+      ? () => LIMITS.check(account.name) : undefined,
+    ...(agy ? { onTurnBoundary: (event: { turn: number; held: boolean }) => logEvent({ type: "agy_turn_boundary", ...event }) } : {}),
     toolRecords,
     onCanonicalEvent: (event) => {
-      logTurn({ ...(event as unknown as Record<string, unknown>), origin: "claude_pipe" });
+      const flagTurn = pipe.currentTurnIsSend() && activeRecordTurn ? activeRecordTurn.id : `${usagePipeId}:turn:${pipe.currentTurnNumber()}`;
+      logTurn({ ...(event as unknown as Record<string, unknown>), origin: agy ? "agy_pipe" : "claude_pipe", flag_turn: flagTurn });
       if (event.role === "assistant" && "tool_calls" in event) {
         for (const call of event.tool_calls) {
           if (isMailCall(call)) pendingMails.set(call.id, toolRecords.record({ tool_calls: [call] }).tool_calls[0]);
@@ -3265,10 +3504,16 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
       } else if (event.role === "tool") {
         const mail = pendingMails.get(event.tool_call_id);
         pendingMails.delete(event.tool_call_id);
-        if (mail && toolOutreachDelivered(event.content)) completedMails.push({ ...mail, mail_result: event.content });
+        const result = agy ? { agy_status: (event as any).agy_status } : event.content;
+        if (mail && toolOutreachDelivered(result)) completedMails.push({ ...mail, mail_result: result });
       }
     },
     onSelfTurn: (event) => onPipeSelfTurn(state, pipe, event),
+    ...(nativeFlagHold(head, env) ? {
+      onSteerEcho: (event: { uuid: string; turn: number; startsTurn: boolean }) => noteHoldSteerEcho(pipe, event),
+      onSteerExpired: (uuid: string) => holdSteers.get(pipe)?.waiting.delete(uuid),
+      onTurnBoundary: (event: { turn: number; held: boolean; uncertain?: boolean; stage?: import("./flag-hold").FlagStage }) => settleHoldSteers(state, pipe, event),
+    } : {}),
     onUsage: (sample) => {
       logEvent({ type: "usage", head: head.name, ...sample,
         id: JSON.stringify([usagePipeId, sample.helper_id ?? "main", sample.message_id]) });
@@ -3288,14 +3533,52 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
       if (step.kind === "term-out" && step.body?.trim()) state.modelAnswers = (state.modelAnswers ?? 0) + 1;
     },
     onHelperActivity: (event) => liveHelper(pipeLiveSource, event),
-  });
+  }, { mcpServers: agyServers,
+    onLiveActivity: snapshot => {
+      if (state.pipe !== pipe) return;
+      const boundary = !state.liveTurn || !snapshot || state.liveTurn.tool !== snapshot.tool;
+      state.liveTurn = snapshot;
+      // Track every event in memory, publish at most once per second between boundaries.
+      requestAgyActivityWrite(() => {
+        if (state.pipe === pipe) writeContextState(state, state.lastPromptTokens, boundary);
+      }, boundary);
+    },
+    ...(agy && env.BRAIN_AGY_MCP_RELAY === "on" ? { relay: {
+      directory: env.BRAIN_AGY_RELAY_DIR?.trim() || join(STATE_DIR, "agy-relay"),
+      runtime: env.BRAIN_AGY_RELAY_RUNTIME?.trim() || process.execPath,
+      group: env.BRAIN_AGY_RELAY_GROUP?.trim(), cwd: agyCwd, logEvent,
+    } } : {}),
+    onWindowUsage: used => {
+      state.lastPromptTokens = used; writeContextState(state, used);
+      if (used >= thresholds(state).cut && !agyCutPending) {
+        agyCutPending = true; state.cutoffRequested = true;
+        logEvent({ type: "agy_cut_pending", used, cut: thresholds(state).cut });
+      }
+      if (agyCutPending && used > head.contextWindow * 0.97 && !agyNearCompactWarned) {
+        agyNearCompactWarned = true;
+        const notice = tr("[Brain] agy is close to its own context compaction. The house will cut after this turn; the turn is not interrupted.");
+        console.warn(notice); notifyApp(notice);
+        logEvent({ type: "agy_compaction_near", used, window: head.contextWindow });
+      }
+    },
+    onCompaction: event => {
+      state.cutoffRequested = true;
+      logEvent({ type: "agy_compaction_cut", ...event });
+      const notice = tr("[Brain] agy compacted its own context. After this turn the house will be born again from its own complete bridge.");
+      console.warn(notice); notifyApp(notice);
+    },
+    logEvent: (event) => {
+    if (event.type === "agy_pipe_version") state.agyVersion = event.version;
+    logEvent(event);
+  } });
   pipeMails.set(pipe, completedMails);
+  pipeRecordPrefixes.set(pipe, usagePipeId);
   await pipe.start();
   state.pipe = pipe;
-  state.pipeProfile = readPipeProfile(env);
+  state.pipeProfile = readPipeProfile(env, head);
   state.pipeFirstSendPending = true;
   state.appliedEffort = undefined;
-  logEvent({ type: "claude_pipe_birth", births: state.pipeBirths, reason: birthReason, head: head.name, model: head.model, account: account.name, effort: state.effort ?? null, ...(birthReason === "reload" ? {} : { system_prompt_mode: promptMode }) });
+  logEvent({ type: agy ? "agy_pipe_birth" : "claude_pipe_birth", births: state.pipeBirths, reason: birthReason, head: head.name, model: head.model, ...(!agy ? { account: account.name } : {}), effort: state.effort ?? null, ...(birthReason === "reload" ? {} : { system_prompt_mode: promptMode }) });
   void pipe.appliedSettings().then((applied) => {
     if (applied.ok && state.pipe === pipe && state.appliedEffort === undefined) state.appliedEffort = applied.effort ?? null;
   });
@@ -3308,9 +3591,9 @@ export function pipeOutgoingText(model: string, text: string): string {
 
 /** The user message enters the history when the pipe writes it — after any
  * turn the CLI started by itself in the meantime, so the history keeps the
- * order the CLI saw. A send that never gets written (dead pipe, cut) still
- * leaves the message in the history: it reaches the next head via the bridge. */
-async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, block: string | null, userMessage: Message, usageSource: "turn" | "internal" = "turn"): Promise<string> {
+ * order the CLI saw. A send rejected as not sent stays out of history and
+ * is returned to the input queue. */
+async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, block: string | null, userMessage: Message, usageSource: "turn" | "internal" = "turn", delivery?: Pick<TurnOptions, "onWritten" | "messageId" | "appImages"> & { steerable?: boolean }): Promise<string> {
   let pushed = state.history.includes(userMessage);
   const pushUser = (): void => {
     if (pushed) return;
@@ -3318,7 +3601,7 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
     state.history.push(userMessage);
     logTurn(userMessage);
   };
-  let pipe: ClaudePipe;
+  let pipe: HeadPipe;
   const recovery: GptRecoveryBudget = { used: false, epoch: adapterGate.epoch() };
   // A live change the CLI refused (effort): rebirth now, at the turn boundary,
   // with --effort — the history rides along in "this session so far".
@@ -3329,13 +3612,17 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
     await stopPipe(state, birthReason);
   }
   try {
+    if (head.pipeKind === "agy") state.agyPendingInput = userMessage;
     pipe = await withGptRecovery(state, head, () => ensurePipe(state, head, birthReason), recovery);
   } catch (error) {
-    pushUser();
+    if (head.pipeKind === "agy") Object.assign(error, { retryText: userText, retryMessage: userMessage });
+    if (!(head.pipeKind === "agy" && (error instanceof AgyProcessEndedError || error instanceof PipeNotSentError))) pushUser();
     throw error;
-  }
+  } finally { state.agyPendingInput = undefined; }
   const outgoingText = pipeOutgoingText(head.model, userText);
   let payload = block ? `${block}\n\n${outgoingText}` : outgoingText;
+  const wakeWasSent = state.wakeSentToPipe;
+  if (state.previousTurnNotice && !state.pipeFirstSendPending) payload = `${state.previousTurnNotice}\n\n${payload}`;
   if (state.pipeFirstSendPending) {
     if (state.initialWakeContext && !state.wakeSentToPipe) {
       payload = `[wake context — current memory snapshot at session start]\n\n${state.initialWakeContext}\n\n---\n\n${payload}`;
@@ -3345,27 +3632,46 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
   }
   const check = takeHouseCheck();
   if (check) payload = `${check}\n\n---\n\n${payload}`;
+  if (state.flagPreviousHeld) payload = `${previousHeld(state.flagMissingTimes)}\n\n${payload}`;
   let result: SendResult;
   try {
-    result = await withGptRecovery(state, head, () => pipe.send(payload, { onWritten: pushUser, usageSource }), recovery, false);
+    result = await withGptRecovery(state, head, () => pipe.send(payload, { onWritten: () => { writtenPipeInputs.set(pipe, userMessage); delivery?.onWritten?.(); pushUser(); }, messageId: delivery?.messageId, usageSource, ...(head.pipeKind === "agy" ? { appImages: delivery?.appImages, steerable: delivery?.steerable } : {}) }), recovery, false);
   } catch (error) {
-    pushUser();
-    if (!pipe.isAlive()) state.pipe = null;
-    if (error instanceof ClaudeAuthExpiredError) Object.assign(error, { retryText: userText, retryMessage: userMessage });
+    if (error instanceof PipeNotSentError) {
+      // A failed stdin write must not be retried indefinitely on the same pipe.
+      if (state.pipe === pipe && pipe.isAlive()) await stopPipe(state, "not_sent");
+    } else pushUser();
+    if (head.pipeKind === "agy") {
+      state.wakeSentToPipe = wakeWasSent;
+      Object.assign(error as object, { completedMails: pipeMails.get(pipe)?.splice(0) ?? [] });
+    }
+    if (!pipe.isAlive() && state.pipe === pipe) state.pipe = null;
+    if (head.pipeKind === "agy" || error instanceof ClaudeAuthExpiredError || error instanceof PipeHeldInterjectionError) Object.assign(error, { retryText: userText, retryMessage: userMessage });
     throw error;
-  }
+  } finally { writtenPipeInputs.delete(pipe); }
   state.modelAnswers = (state.modelAnswers ?? 0) + 1;
   pushUser();
+  const denied = head.pipeKind === "agy" ? (result as { deniedTools?: string[] }).deniedTools : undefined;
   const { answer, ...speech } = pipeTurnSpeech(result, isRoomTurn(userText), isPeerTurn(userText));
-  const message: Message = { role: "assistant", content: answer || "." };
-  lastTurnSpeech = { ...speech, message };
+  const message: Message = { role: "assistant", content: answer || ".",
+    ...(head.pipeKind === "agy" ? { agy_tool_history: (result as import("./agy-pipe").AgySendResult).toolHistory } : {}) };
+  lastTurnSpeech = { ...speech, message, deniedTools: denied };
   mailCalls.set(message, pipeMails.get(pipe)?.splice(0) ?? []);
   outreachTexts.set(message, [...result.appReplyTexts, ...(result.roomTexts ?? []), ...(result.peerTexts ?? [])].filter(Boolean).join("\n\n").trim());
   state.history.push(message);
   logTurn(message, { via: "pipe", pipe_final_text: result.finalText ?? "" });
   state.totalPromptTokens += result.sumHopPromptTokens;
   state.totalCompletionTokens += result.resultUsage.output_tokens;
-  afterModelAnswer(state, head, result.servedModel, pipeWatchdogTokens(result, pipe, logEvent), result.rateLimitInfo ?? null);
+  afterModelAnswer(state, head, result.servedModel, head.pipeKind === "agy" ? pipe.brainVisibleTokens() : pipeWatchdogTokens(result, pipe, logEvent), result.rateLimitInfo ?? null);
+  if (head.pipeKind === "agy" && result.sawCompactBoundary) {
+    state.cutoffRequested = true;
+    logEvent({ type: "agy_compact_boundary_observed" });
+  }
+  if (head.pipeKind === "agy" && (result as import("./agy-pipe").AgySendResult).turnBleedDetected) {
+    logEvent({ type: "agy_turn_bleed_recycle", source: usageSource });
+    if (state.pipe === pipe && pipe.isAlive()) await stopPipe(state, "agy_turn_bleed");
+    state.pendingRebirth ??= "agy_turn_bleed";
+  }
   logEvent({ type: "assistant", via: "pipe", characters: answer.length, app_replies: result.appReplyTexts.length, app_replies_undelivered: result.undeliveredReplyTexts?.length ?? 0, last_hop: result.lastHopPromptTokens, result_index: result.resultIndex ?? null });
   return answer;
 }
@@ -3380,19 +3686,116 @@ export function selfTurnNotice(event: Pick<SelfTurnEvent, "kind" | "notices" | "
   return event.kind === "task" ? `${tag} background event (Monitor or task notification)` : `${tag} turn started by the CLI`;
 }
 
-const selfTurnStarts = new WeakMap<ClaudePipe, Map<number, number>>();
+// Input identity is recorded at ingestion, never inferred from rendered message text.
+// Only timestamps survive a discard; these maps are not conversation content.
+const personInputTimes = new WeakMap<Message, string[]>();
+const writtenPipeInputs = new WeakMap<HeadPipe, Message>();
+function personTime(ts?: string): string {
+  const date = ts && Number.isFinite(Date.parse(ts)) ? ts : new Date().toISOString();
+  return houseLocal(date).split(", ").at(-1)!.slice(0, 5);
+}
+export function personEntryTimes(entry: import("./app-channel").InboxEntry): string[] {
+  if (isForeignEntry(entry) || entry.source === "task" || ![undefined, "text", "voice", "image", "file"].includes(entry.type)
+    || !String(entry.text ?? "").trim()) return [];
+  return [personTime(entry.ts)];
+}
+
+function announceHeld(state: RuntimeState, stage: import("./flag-hold").FlagStage, uncertain: boolean,
+  fields: Record<string, unknown>, override?: string): void {
+  const eligible = uncertain && stage !== "first turn after a cut";
+  const times = eligible ? state.flagDiscardedTimes?.splice(0) ?? [] : [];
+  if (times.length) (state.flagMissingTimes ??= []).push(...times);
+  const now = Date.now();
+  const repeated = eligible && state.flagUncertainNoticeAt !== undefined && now - state.flagUncertainNoticeAt < 5 * 60_000;
+  // Anchor the window to the first notice, not to each suppressed failure.
+  if (eligible && !repeated) state.flagUncertainNoticeAt = now;
+  const notice = repeated ? (times.length ? missingMessagesLine(times) : null) : override ?? heldNotice(stage, uncertain, times);
+  if (notice) { notifyApp(notice); console.log(notice); }
+  logEvent({ type: "flag_hold_notice", stage, ...fields, ...(notice === null ? { suppressed: true } : {}) });
+}
+
+const selfTurnStarts = new WeakMap<HeadPipe, Map<number, number>>();
+const pipeRecordPrefixes = new WeakMap<HeadPipe, string>();
+
+interface HoldSteer {
+  order: number;
+  uuid: string;
+  item: QueueItem;
+  message: Message;
+  turn: number;
+  echoed: boolean;
+}
+let holdSteerOrder = 0;
+const holdSteers = new WeakMap<HeadPipe, { active: Map<string, HoldSteer>; waiting: Map<string, HoldSteer> }>();
+
+function pipeFlagTurn(pipe: HeadPipe, turn: number): string {
+  return pipe.currentTurnIsSend() && activeRecordTurn ? activeRecordTurn.id : `${pipeRecordPrefixes.get(pipe)}:turn:${turn}`;
+}
+
+function noteHoldSteerEcho(pipe: HeadPipe, event: { uuid: string; turn: number; startsTurn: boolean }): void {
+  const ledger = holdSteers.get(pipe);
+  const entry = ledger?.active.get(event.uuid) ?? ledger?.waiting.get(event.uuid);
+  if (!ledger || !entry) return;
+  ledger.waiting.delete(event.uuid);
+  entry.echoed = true;
+  entry.turn = event.turn;
+  const flagTurn = pipeFlagTurn(pipe, event.turn);
+  Object.assign(entry.message, { flag_turn: flagTurn });
+  // Ownership can arrive after the original turn completed. Correct every log
+  // reader too, not just live history; a spill is now a normal starting input.
+  logTurn({ role: "system", content: null, flag_action: "steer_owner", flag_steer_uuid: event.uuid, flag_turn: flagTurn });
+  if (event.startsTurn) ledger.active.delete(event.uuid);
+  else ledger.active.set(event.uuid, entry);
+}
+
+function settleHoldSteers(state: RuntimeState, pipe: HeadPipe, event: { turn: number; held: boolean; uncertain?: boolean; stage?: import("./flag-hold").FlagStage }): void {
+  const ledger = holdSteers.get(pipe);
+  const discard = event.held && event.uncertain === true && event.stage !== "first turn after a cut";
+  if (discard) {
+    const flagTurn = pipeFlagTurn(pipe, event.turn);
+    const messages = new Set(state.history.filter(m => (m as any).flag_turn === flagTurn && !(m as any).flag_held));
+    const written = writtenPipeInputs.get(pipe);
+    if (written) messages.add(written);
+    for (const entry of ledger?.active.values() ?? []) messages.add(entry.message);
+    state.flagDiscardedTimes = [...messages].flatMap(m => personInputTimes.get(m) ?? []);
+  }
+  if (!ledger) return;
+  if (!event.held) {
+    for (const [uuid, entry] of ledger.active) if (entry.turn === event.turn) {
+      ledger.active.delete(uuid);
+      // No retry liability after a regular result. Keep only bounded metadata
+      // for a late echo so that a separate CLI turn owns its starting message.
+      if (!entry.echoed) ledger.waiting.set(uuid, entry);
+    }
+    return;
+  }
+  for (const entry of [...ledger.active.values()].sort((a, b) => a.order - b.order)) {
+    // The pipe is being discarded, including writes whose echo never arrived.
+    // Remove the original input copy even when completed tool work is retained.
+    Object.assign(entry.message, { flag_held: true });
+    logTurn({ role: "system", content: null, flag_action: discard ? "steer_discarded" : "steer_requeued", flag_steer_uuid: entry.uuid });
+    if (!discard) (state.flagSteerRecovery ??= []).push({ ...entry.item, retryMessage: undefined, holdRedelivery: true });
+    logEvent({ type: discard ? "flag_steer_discarded" : "flag_steer_requeued", uuid: entry.uuid, turn: event.turn });
+  }
+  ledger.active.clear();
+  ledger.waiting.clear();
+  // Tombstones must precede the parent hold's completed-prefix reconstruction.
+  sanitizeStoppedConversation();
+}
 
 /** A turn the CLI started by itself is a full turn: Brain waits for it, logs it,
  * and its text goes through the reply gateway like any other. */
-function onPipeSelfTurn(state: RuntimeState, pipe: ClaudePipe, event: SelfTurnEvent): void {
+function onPipeSelfTurn(state: RuntimeState, pipe: HeadPipe, event: SelfTurnEvent): void {
   if (state.pipe !== pipe) { void processQueue(state); return; } // an old pipe's last words
+  const flagTurn = `${pipeRecordPrefixes.get(pipe)}:turn:${event.turn}`;
   let starts = selfTurnStarts.get(pipe);
   if (!starts) { starts = new Map(); selfTurnStarts.set(pipe, starts); }
   if (event.phase === "start") {
     starts.set(event.turn, state.history.length);
     // Where the notice belongs in the log's order (it is written at the end).
-    logTurn({ role: "system", content: null, self_turn_start: event.kind, turn: event.turn });
+    logTurn({ role: "system", content: null, self_turn_start: event.kind, turn: event.turn, flag_turn: flagTurn });
     logEvent({ type: "self_turn_start", turn: event.turn, kind: event.kind, notices: event.notices.length });
+    queueMicrotask(() => { void processQueue(state); });
     return;
   }
   const startIndex = starts.get(event.turn);
@@ -3407,6 +3810,15 @@ function onPipeSelfTurn(state: RuntimeState, pipe: ClaudePipe, event: SelfTurnEv
       return;
     }
     const result = event.result;
+    if (event.heldStage) {
+      retainHeldConversation(state, flagTurn, event.heldStage, event.heldUncertain);
+      state.flagPreviousHeld = true;
+      state.flagAwaitHuman = true;
+      announceHeld(state, event.heldStage, event.heldUncertain === true, { turn: flagTurn, omitted: null });
+      state.claudeTurnSteers = undefined;
+      queue.unshift(...(state.flagSteerRecovery?.splice(0) ?? []));
+      return;
+    }
     if (event.status !== "done" || !result) {
       if (event.authExpired) {
         expireClaudeAuth(state);
@@ -3423,12 +3835,12 @@ function onPipeSelfTurn(state: RuntimeState, pipe: ClaudePipe, event: SelfTurnEv
     const answer = speech.answer;
     const notice = selfTurnNotice(event);
     if (notice) {
-      const noticeMessage: Message = { role: "user", content: notice };
+      const noticeMessage: Message = Object.assign({ role: "user" as const, content: notice }, { flag_turn: flagTurn, flag_at: new Date().toISOString() });
       const at = startIndex === undefined ? state.history.length : Math.min(startIndex, state.history.length);
       state.history.splice(at, 0, noticeMessage);
       logTurn({ ...noticeMessage, self_turn: event.kind, turn: event.turn });
     }
-    const message: Message = { role: "assistant", content: answer || "." };
+    const message: Message = Object.assign({ role: "assistant" as const, content: answer || "." }, { flag_turn: flagTurn, flag_at: new Date().toISOString(), flag_complete: true });
     mailCalls.set(message, pipeMails.get(pipe)?.splice(0) ?? []);
     outreachTexts.set(message, [...result.appReplyTexts, ...(result.roomTexts ?? []), ...(result.peerTexts ?? [])].filter(Boolean).join("\n\n").trim());
     state.history.push(message);
@@ -3442,7 +3854,9 @@ function onPipeSelfTurn(state: RuntimeState, pipe: ClaudePipe, event: SelfTurnEv
   } catch (error) {
     logEvent({ type: "self_turn_handler_error", turn: event.turn, error: String(error) });
   } finally {
-    void processQueue(state);
+    // failAll emits a held self-turn before holdTurn stops the old pipe.
+    if (event.heldStage) queueMicrotask(() => { void processQueue(state); });
+    else void processQueue(state);
   }
 }
 
@@ -3637,10 +4051,10 @@ async function withGptRecovery<T>(state: RuntimeState, head: HeadSpec, call: () 
     budget.used = true;
     logEvent({ type: "gpt_adapter_recovery", model: head.model, epoch: budget.epoch });
     const repaired = await adapterGate.recover(budget.epoch, () => adapterOperation(head));
-    if (!repaired.ok) throw new Error(tr`${String(error)}; recovery failed: ${repaired.error}`);
-    if (sent && !replay) throw new Error(tr`${String(error)}; adapter checked/repaired, pipe turn not replayed (possible tool side effects)`);
+    if (!repaired.ok) throw withPipeErrorContext(error, tr`${String(error)}; recovery failed: ${repaired.error}`);
+    if (sent && !replay) throw withPipeErrorContext(error, tr`${String(error)}; adapter checked/repaired, pipe turn not replayed (possible tool side effects)`);
     try { await verifyGptAdapter(state, head); return await call(); }
-    catch (second) { state.gptAdapterVerified = undefined; throw new Error(tr`GPT still failing after one recovery: ${String(second)}`); }
+    catch (second) { state.gptAdapterVerified = undefined; throw withPipeErrorContext(second, tr`GPT still failing after one recovery: ${String(second)}`); }
   }
 }
 
@@ -3653,6 +4067,33 @@ function steerableAppMessages(): QueueItem[] {
   return taken;
 }
 
+/** Shared API/house invocation path. No request-disconnect cancellation: just as
+ * for API calls, an accepted action finishes under its own approval/tool limits. */
+async function executeToolCall(state: RuntimeState, toolCall: ToolCall, executionName = toolCall.function.name): Promise<string> {
+  let result: string;
+  let args: any;
+  try {
+    try { args = JSON.parse(toolCall.function.arguments || "{}"); }
+    finally { if (LIVE_VIEW_ON) liveLine(formatToolUse(toolCall.function.name, toolRecords.input(toolCall.function.name, toolCall.id, args))); }
+    result = await dispatchTool(executionName, args, state, toolCall.function.name);
+    logEvent({ type: "tool", name: toolCall.function.name, result: toolLogPreview(toolRecords.reference(toolCall.id, result, toolCall.function.name, args) ?? result) });
+    // A reply counts once the app took it, not when the head asked for it.
+    if (isReplyToolName(toolCall.function.name)) {
+      const text = appReplySpeech(toolCall.function.name, args);
+      if (replyToolDelivered(toolCall.function.name, result)) {
+        lastTurnSpeech.replied = true;
+        if (text) apiReplies.delivered.push(text);
+      } else if (text) apiReplies.undelivered.push(text);
+    }
+  } catch (error) {
+    result = `error: ${String(error)}`;
+    logEvent({ type: "tool_error", name: toolCall.function.name, error: toolLogPreview(toolRecords.reference(toolCall.id, String(error), toolCall.function.name, args) ?? String(error), Infinity) });
+    const speech = isReplyToolName(toolCall.function.name) ? appReplySpeech(toolCall.function.name, args) : "";
+    if (speech) apiReplies.undelivered.push(speech);
+  }
+  return result;
+}
+
 async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null, usageSource: "turn" | "internal" = "turn", images = new AppImageTurn(appImageConfig(), head.transport)): Promise<string> {
   if (head.unavailable) throw new Error(`head ${head.name} unavailable: ${head.unavailable}`);
   const recovery: GptRecoveryBudget = { used: false, epoch: adapterGate.epoch() };
@@ -3660,15 +4101,16 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null
   const check = takeHouseCheck();
   const initialVisible = currentVisibleMessages(state, block);
   const contextIndex = state.history.findLastIndex((message) => message.role === "user");
-  const contextMessage = initialVisible[contextIndex - state.rolledIndex];
+  const contextMessage = initialVisible.findLast(message => message.role === "user");
   // Snapshot this turn's context once, including non-persistent inlet and
   // one-shot repair instructions. Rolling must not rerun retrieval or promote
   // retrieved user-level content into system-level instructions.
   const turnContext = [check, state.inletBlocks[contextIndex] ?? block].filter(Boolean).join("\n\n---\n\n");
   const buildMessages = (visible: Message[]): Message[] => {
+    const originals = safeConversation(state.history.slice(state.rolledIndex));
     const outgoing = visible.map((message, offset) => {
-      const original = state.history[state.rolledIndex + offset];
-      const copy = state.rolledIndex + offset === contextIndex && contextMessage
+      const original = originals[offset];
+      const copy = original === state.history[contextIndex] && contextMessage
         ? (check ? { ...contextMessage, content: `${check}\n\n---\n\n${contextMessage.content ?? ""}` } : contextMessage) : message;
       images.alias(original, copy);
       return copy;
@@ -3722,9 +4164,12 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null
       const choice = response.choices?.[0];
       if (!choice?.message) throw new Error("model returned no message");
       state.modelAnswers = (state.modelAnswers ?? 0) + 1;
-      const promptTokens = response.usage?.prompt_tokens ?? estimatePromptTokens(requestMessages);
+      const projectedPromptTokens = estimatePromptTokens(requestMessages);
+      const promptTokens = response.usage?.prompt_tokens ?? projectedPromptTokens;
+      const completionTokens = response.usage?.completion_tokens ?? estimateTokens(choice.message);
       state.totalPromptTokens += response.usage?.prompt_tokens ?? promptTokens;
-      state.totalCompletionTokens += response.usage?.completion_tokens ?? estimateTokens(choice.message);
+      state.totalCompletionTokens += completionTokens;
+      if (state.liveTurn && "main" in state.liveTurn) state.liveTurn = apiLiveTurnSnapshot(state.liveTurn, response.usage, projectedPromptTokens, completionTokens);
       afterModelAnswer(state, head, response.model, promptTokens, null);
 
       messages.push(choice.message);
@@ -3743,27 +4188,7 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null
         if (gatewayRoomReply(roomTurn, toolCall.function.name) || gatewayPeerReply(peerTurn, toolCall.function.name)) lastTurnSpeech.replied = true;
         state.apiTool = toolCall.function.name;
         writeWatchdogState(state, state.lastPromptTokens);
-        let result: string;
-        let args: any;
-        try {
-          try { args = JSON.parse(toolCall.function.arguments || "{}"); }
-          finally { if (LIVE_VIEW_ON) liveLine(formatToolUse(toolCall.function.name, toolRecords.input(toolCall.function.name, toolCall.id, args))); }
-          result = await dispatchTool(toolCall.function.name, args, state);
-          logEvent({ type: "tool", name: toolCall.function.name, result: toolLogPreview(toolRecords.reference(toolCall.id, result, toolCall.function.name, args) ?? result) });
-          // A reply counts once the app took it, not when the head asked for it.
-          if (isReplyToolName(toolCall.function.name)) {
-            const text = appReplySpeech(toolCall.function.name, args);
-            if (replyToolDelivered(toolCall.function.name, result)) {
-              lastTurnSpeech.replied = true;
-              if (text) apiReplies.delivered.push(text);
-            } else if (text) apiReplies.undelivered.push(text);
-          }
-        } catch (error) {
-          result = `error: ${String(error)}`;
-          logEvent({ type: "tool_error", name: toolCall.function.name, error: toolLogPreview(toolRecords.reference(toolCall.id, String(error), toolCall.function.name, args) ?? String(error), Infinity) });
-          const speech = isReplyToolName(toolCall.function.name) ? appReplySpeech(toolCall.function.name, args) : "";
-          if (speech) apiReplies.undelivered.push(speech);
-        }
+        const result = await executeToolCall(state, toolCall);
         if (isMailCall(toolCall) && toolOutreachDelivered(result)) {
           const calls = mailCalls.get(choice.message) ?? [];
           calls.push({ ...toolRecords.record({ tool_calls: [toolCall] }).tool_calls[0], mail_result: result });
@@ -3822,7 +4247,7 @@ function houseMapText(state: RuntimeState): string {
   houseMapCache = renderHouseMap({
     userName: process.env.BRAIN_USER_NAME,
     root: HERE, stateDir: STATE_DIR, logDir: LOG_DIR, head: head.name, model: head.model,
-    commands: ["/status", "/heads", "/head", "/model", "/effort", ...ACCOUNT.commands, ...PROJECTION.commands, "/pins", "/unpin", "/inlet", tr("/ping"), ...JUMP.mapCommands, "/respawn", "/reload", "/stop", "/help", "/usage"],
+    commands: ["/status", "/heads", "/head", "/model", "/effort", ...(currentHead(state).pipeKind === "agy" ? [] : ACCOUNT.commands), ...PROJECTION.commands, "/pins", "/unpin", "/inlet", tr("/ping"), ...JUMP.mapCommands, "/respawn", "/reload", "/stop", "/help", "/usage"],
     extra,
     capabilities: houseCapabilities(HERE, process.env.BRAIN_CAPABILITIES_FILE),
   });
@@ -3830,16 +4255,86 @@ function houseMapText(state: RuntimeState): string {
 }
 
 export interface TurnOptions {
+  onWritten?: () => void;
+  messageId?: string;
+  deliveryItems?: QueueItem[];
+  notSentRetried?: boolean;
+  holdRedelivery?: boolean;
+  flagBlock?: string | null;
   /** Trusted inbox metadata, never extracted from userText. */
   appImages?: AppImageRef[];
   skipInlet?: boolean;
   retryMessage?: Message;
+  selfKind?: "scheduled" | "silent";
   kind?: "user" | "cache_ping" | "internal";
   source?: "terminal" | "app" | "internal";
 }
 
 export async function runTurn(state: RuntimeState, userText: string, inletEnabled = INLET_ENABLED, opts: TurnOptions = {}): Promise<string> {
   await loadWakeAndBridge(state);
+  if (opts.kind === "cache_ping") return runTurnAttempt(state, userText, inletEnabled, opts);
+  if ((opts.kind ?? "user") === "user") state.flagAwaitHuman = false;
+  const hold = nativeFlagHold(currentHead(state), pipeEnvironment(state));
+  const first = hold && opts.kind === "internal" && safeConversation(state.history.slice(state.sessionStartIndex ?? 0)).length === 0;
+  state.flagFirstTurn = first;
+  let retryOpts = opts;
+  for (;;) {
+    const turn = { id: randomUUID(), at: new Date().toISOString() };
+    activeRecordTurn = turn;
+    try {
+      const answer = await runTurnAttempt(state, userText, inletEnabled, retryOpts);
+      const last = state.history.at(-1) as any;
+      if (last?.flag_turn === turn.id) last.flag_complete = true;
+      logTurn({ role: "system", content: null, flag_action: "complete", flag_turn: turn.id });
+      state.flagPreviousHeld = false;
+      state.flagMissingTimes = undefined;
+      state.previousTurnNotice = undefined;
+      return answer;
+    } catch (error) {
+      if (error instanceof PipeHeldInterjectionError) {
+        // The self-turn callback owns the single hold notice. Remove this
+        // interjection's original record before its bounded queue redelivery.
+        retainHeldConversation(state, turn.id, error.stage, error.uncertain, false);
+        lastTurnSpeech = { replied: false, prose: "", missing: [] };
+        state.claudeTurnSteers = undefined;
+        state.wakeSentToPipe = false;
+        throw error;
+      }
+      if (!(error instanceof FlagHeldError)) throw error;
+      retainHeldConversation(state, turn.id, first ? "first turn after a cut" : error.stage, error.uncertain);
+      logEvent({ type: "turn_held", turn: turn.id, stage: first ? "first turn after a cut" : error.stage });
+      lastTurnSpeech = { replied: false, prose: "", missing: [] };
+      state.claudeTurnSteers = undefined;
+      await stopPipe(state, "provider_hold");
+      queue.unshift(...(state.flagSteerRecovery?.splice(0) ?? []));
+      state.flagPreviousHeld = true;
+      state.wakeSentToPipe = false;
+      const omission = first ? nextStartOmission(Boolean(state.flagInletBlock), Boolean(state.bridgeText)) : null;
+      let notice: string;
+      if (omission === "inlet") {
+        retryOpts = { ...opts, flagBlock: (state.flagContextBlock ?? "").replace(state.flagInletBlock!, "").replace(/(?:\n\n---\n\n)+$/, ""), skipInlet: true };
+        state.flagInletBlock = undefined;
+        notice = "Started without the inlet: the first turn after a cut was held with it.";
+      } else if (omission === "bridge") {
+        retryOpts = { ...retryOpts, flagBlock: state.flagContextBlock ?? null, skipInlet: true };
+        state.bridgeText = null;
+        for (const message of state.history) if (message.role === "user" && message.content?.startsWith(BRIDGE_PREFIX)) Object.assign(message, { flag_undone: true });
+        notice = "Started without the bridge: the first turn after a cut was held with it.";
+      } else notice = heldNotice(first ? "first turn after a cut" : error.stage, error.uncertain);
+      announceHeld(state, first ? "first turn after a cut" : error.stage, error.uncertain, { omitted: omission }, omission ? notice : undefined);
+      if (!omission) {
+        state.flagAwaitHuman = true;
+        state.flagFirstTurn = false;
+        // Birth a clean, idle pipe. The held starter is never resent;
+        // only proven holds recover interjections into the ordinary queue.
+        await ensurePipe(state, currentHead(state), "provider_hold");
+        throw error;
+      }
+    } finally { activeRecordTurn = null; }
+  }
+}
+
+async function runTurnAttempt(state: RuntimeState, userText: string, inletEnabled: boolean, opts: TurnOptions): Promise<string> {
   const head = currentHead(state);
   if (head.transport === "api") startHouseCheck();
   if ((opts.kind ?? "user") === "cache_ping") return runCachePing(state, head, userText);
@@ -3849,24 +4344,39 @@ export async function runTurn(state: RuntimeState, userText: string, inletEnable
   if (drift.recycle) await stopPipe(state, drift.recycle);
 
   if (head.transport === "api") await maybeRollToRag(state);
-  const block = await buildContextBlock(state, userText, inletEnabled && !opts.skipInlet);
+  if (opts.flagBlock === undefined) state.flagInletBlock = undefined;
+  const block = opts.flagBlock !== undefined ? opts.flagBlock : await buildContextBlock(state, userText, inletEnabled && !opts.skipInlet);
+  state.flagContextBlock = block;
   const refs = [...(opts.source === "app" ? opts.appImages ?? [] : [])];
-  if (drift.modelCall && !opts.retryMessage) {
-    const joined = joinLateAppMessages(queue, userText, opts);
+  const lateItems: QueueItem[] = [];
+  if (drift.modelCall && !opts.retryMessage && !(head.transport === "pipe" && state.pipe?.canSteer())) {
+    const joined = joinLateAppMessages(queue, userText, opts, head.pipeKind === "agy");
     userText = joined.text;
     refs.push(...joined.items.flatMap((item) => item.appImages ?? []));
     queue.splice(0, joined.items.length);
-    for (const item of joined.items) commitAppItem(item);
+    if (head.transport === "pipe") {
+      lateItems.push(...joined.items);
+      opts.deliveryItems?.push(...joined.items);
+    } else for (const item of joined.items) commitAppItem(item);
     if (joined.items.length) logEvent({ type: "app_messages_joined_late", count: joined.items.length });
   }
   const images = new AppImageTurn(appImageConfig(), drift.modelCall ? head.transport : "none");
   const prepared = images.prepare(userText, refs);
   const userMessage: Message = opts.retryMessage ?? { role: "user", content: prepared.text };
+  if (!opts.retryMessage) personInputTimes.set(userMessage, opts.deliveryItems
+    ? opts.deliveryItems.flatMap(item => item.personTimes ?? [])
+    : [...((opts.kind ?? "user") === "user" && opts.source !== "internal" ? [personTime()] : []),
+      ...lateItems.flatMap(item => item.personTimes ?? [])]);
   images.bind(userMessage, prepared.parts);
   if (opts.kind === "internal" || opts.source === "internal") syntheticInputs.add(userMessage);
   if (drift.modelCall && head.transport === "pipe") {
-    return pipeTurn(state, head, userText, block, userMessage, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn");
+    return pipeTurn(state, head, userText, block, userMessage, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn", {
+      // As on the Claude pipe, a person's interjection reaches every running turn, self-started ones included; only the cache ping stays closed.
+      messageId: opts.messageId, appImages: refs,
+      onWritten: () => { opts.onWritten?.(); for (const item of lateItems) commitAppItem(item); },
+    });
   }
+  opts.onWritten?.();
   state.history.push(userMessage);
   logTurn(userMessage);
   if (!drift.modelCall) {
@@ -3885,6 +4395,7 @@ export async function runTurn(state: RuntimeState, userText: string, inletEnable
  * never in the history, never exported. */
 async function runCachePing(state: RuntimeState, head: HeadSpec, text: string): Promise<string> {
   state.lastCachePingAt = Date.now();
+  if (state.flagAwaitHuman) return "(cache ping: waiting for a new human message)";
   if (head.transport === "pipe") {
     // Warming means refreshing an existing cache — never birth a pipe for it.
     if (!state.pipe?.isAlive()) { logEvent({ type: "cache_ping_skipped", reason: "no_live_pipe" }); return tr("(cache ping: no live pipe)"); }
@@ -3893,7 +4404,12 @@ async function runCachePing(state: RuntimeState, head: HeadSpec, text: string): 
     logTurn({ role: "user", content: text, origin: CACHE_PING_ORIGIN });
     const reply = (result.assistantText || result.finalContent || "").slice(0, CACHE_PING_REPLY_CHARS);
     logTurn({ role: "assistant", content: reply, origin: CACHE_PING_ORIGIN });
-    afterModelAnswer(state, head, result.servedModel, pipeWatchdogTokens(result, state.pipe, logEvent), result.rateLimitInfo ?? null);
+    afterModelAnswer(state, head, result.servedModel, head.pipeKind === "agy" ? state.pipe!.brainVisibleTokens() : pipeWatchdogTokens(result, state.pipe, logEvent), result.rateLimitInfo ?? null);
+    if (head.pipeKind === "agy" && (result as import("./agy-pipe").AgySendResult).turnBleedDetected) {
+      logEvent({ type: "agy_turn_bleed_recycle", source: "cache_ping" });
+      if (state.pipe?.isAlive()) await stopPipe(state, "agy_turn_bleed");
+      state.pendingRebirth ??= "agy_turn_bleed";
+    }
     logEvent({ type: "cache_ping", via: "pipe", last_hop: result.lastHopPromptTokens, reply: reply.slice(0, 160) });
     return reply;
   }
@@ -3936,9 +4452,10 @@ export function rateLimitBlocks(info: RateLimitInfo | null | undefined, nowMs: n
 
 /** auto: on for the Anthropic pipe (1 h cache TTL), off for engines and API heads. */
 export function cachePingEnabled(mode: string, head: HeadSpec): boolean {
+  if (head.pipeKind === "agy" && process.env.BRAIN_AGY_SELF_TURNS !== "on") return false;
   if (mode === "on") return true;
   if (mode === "off") return false;
-  return head.transport === "pipe" && !head.pipeEnv.ANTHROPIC_BASE_URL;
+  return isNativeClaudePipe(head);
 }
 
 export function makeInitialState(tools: OpenAIToolDef[]): RuntimeState {
@@ -3970,7 +4487,12 @@ export function makeInitialState(tools: OpenAIToolDef[]): RuntimeState {
 }
 
 interface QueueItem {
+  personTimes?: string[];
+  notSentRetried?: boolean;
+  appCommits?: Pick<QueueItem, "commitOffset" | "messageId">[];
+  holdRedelivery?: boolean;
   appImages?: AppImageRef[];
+  selfKind?: "scheduled" | "silent";
   kind: "user" | "cache_ping" | "internal" | "command";
   source: "terminal" | "app" | "internal";
   text: string;
@@ -3985,21 +4507,34 @@ interface QueueItem {
 
 /** App messages waiting next to each other go in as one turn, so a burst is
  * read as a whole. Only what is already queued is joined. */
-export function takeTurnItem(queue: QueueItem[]): QueueItem {
+function agySelfKind(item: { kind?: string; selfKind?: "scheduled" | "silent" }): string | null {
+  if (item.kind === "cache_ping" || item.kind === "internal") return item.kind;
+  return item.selfKind ?? null;
+}
+function skipAgySelfTurn(state: RuntimeState, item: { kind?: string; selfKind?: "scheduled" | "silent" }): boolean {
+  const kind = agySelfKind(item);
+  if (currentHead(state).pipeKind !== "agy" || process.env.BRAIN_AGY_SELF_TURNS === "on" || !kind) return false;
+  const seen = state.agySkippedKinds ??= new Set();
+  if (!seen.has(kind)) { seen.add(kind); logEvent({ type: "agy_self_turn_skipped", kind }); }
+  return true;
+}
+export function takeTurnItem(queue: QueueItem[], agy = false): QueueItem {
   const first = queue.shift()!;
-  if (first.kind !== "user" || first.source !== "app" || first.retryMessage) return first;
+  if (first.kind !== "user" || first.source !== "app" || first.retryMessage || first.holdRedelivery || (agy && agySelfKind(first))) return first;
   const joined = [first];
-  while (queue.length && queue[0].kind === "user" && queue[0].source === "app" && !queue[0].retryMessage) joined.push(queue.shift()!);
+  while (queue.length && queue[0].kind === "user" && queue[0].source === "app" && !queue[0].retryMessage && !queue[0].holdRedelivery
+    && !(agy && agySelfKind(queue[0])) && Boolean(queue[0].notSentRetried) === Boolean(first.notSentRetried)) joined.push(queue.shift()!);
   if (joined.length === 1) return first;
   const last = joined[joined.length - 1];
-  return { ...first, text: joined.map((item) => item.text).join("\n\n"), appImages: joined.flatMap((item) => item.appImages ?? []), commitOffset: last.commitOffset, messageId: last.messageId, mergedCount: joined.length };
+  return { ...first, text: joined.map((item) => item.text).join("\n\n"), personTimes: joined.flatMap(item => item.personTimes ?? []), appImages: joined.flatMap((item) => item.appImages ?? []), commitOffset: last.commitOffset, messageId: last.messageId, appCommits: joined.flatMap(item => item.appCommits ?? [{ commitOffset: item.commitOffset, messageId: item.messageId }]), mergedCount: joined.length };
 }
 
-export function joinLateAppMessages(queue: readonly QueueItem[], text: string, turn: TurnOptions): { text: string; items: QueueItem[] } {
+export function joinLateAppMessages(queue: readonly QueueItem[], text: string, turn: TurnOptions, agy = false): { text: string; items: QueueItem[] } {
   const items: QueueItem[] = [];
-  if ((turn.kind ?? "user") !== "user" || turn.source !== "app" || turn.retryMessage) return { text, items };
+  if ((turn.kind ?? "user") !== "user" || turn.source !== "app" || turn.retryMessage || turn.holdRedelivery || (agy && agySelfKind(turn))) return { text, items };
   for (const item of queue) {
-    if (item.kind !== "user" || item.source !== "app" || item.retryMessage) break;
+    if (item.kind !== "user" || item.source !== "app" || item.retryMessage || item.holdRedelivery
+      || (agy && agySelfKind(item)) || Boolean(item.notSentRetried) !== Boolean(turn.notSentRetried)) break;
     items.push(item);
   }
   return { text: [text, ...items.map((item) => item.text)].join("\n\n"), items };
@@ -4039,14 +4574,26 @@ let busy = false;
 let currentKind: QueueItem["kind"] | null = null;
 let shuttingDown = false;
 let committedCursor: InboxCursor | null = null;
+let awaitingPipeWrite = false;
+// A command may complete out of order. Keep its seen id, but never advance
+// the durable offset past an input that still exists only in memory.
+const pendingAppOffsets = new Set<number>();
+let appCommitHighWater = 0;
 
 function commitAppItem(item: QueueItem): void {
   if (item.source !== "app" || item.commitOffset === undefined || !committedCursor) return;
-  committedCursor = commitCursor(committedCursor, item.commitOffset, item.messageId);
+  for (const receipt of item.appCommits ?? [item]) {
+    if (receipt.commitOffset === undefined) continue;
+    pendingAppOffsets.delete(receipt.commitOffset);
+    appCommitHighWater = Math.max(appCommitHighWater, receipt.commitOffset);
+    const blocked = [...pendingAppOffsets].some(offset => offset <= appCommitHighWater);
+    committedCursor = commitCursor(committedCursor, blocked ? committedCursor.offset : appCommitHighWater, receipt.messageId);
+    logEvent({ type: "app_inbox_commit", offset: committedCursor.offset, message_id: receipt.messageId ?? null });
+  }
   try { saveCursor(APP_CURSOR_FILE, committedCursor); } catch { /* best effort */ }
 }
 
-export const APP_COMMANDS = new Set(["/status", "/usage", "/head", "/model", "/effort", ...ACCOUNT.commands, ...PROJECTION.commands, "/pins", "/unpin", "/inlet", "/ping", ...JUMP.commands, "/respawn", "/reload", "/move", "/exit", "/heads", "/help"]);
+export const APP_COMMANDS = new Set(["/undo", "/status", "/usage", "/head", "/model", "/effort", ...ACCOUNT.commands, ...PROJECTION.commands, "/pins", "/unpin", "/inlet", "/ping", ...JUMP.commands, "/respawn", "/reload", "/move", "/exit", "/heads", "/help"]);
 
 const LOCALIZED_COMMANDS = ["/move", "/ping"] as const;
 export function canonicalCommand(typed: string): string {
@@ -4055,21 +4602,51 @@ export function canonicalCommand(typed: string): string {
   return command;
 }
 
+/** Exit commands that must preempt a wedged or busy turn instead of sitting
+ * behind it in the FIFO queue. Respects APP_COMMANDS when coming from the app. */
+export function preemptiveExitCommand(line: string, source: "app" | "terminal"): "respawn" | "stop" | null {
+  const first = canonicalCommand((line.trim().split(/\s+/)[0] ?? "").toLowerCase());
+  if (!first) return null;
+  if (source === "app" && !APP_COMMANDS.has(first)) return null;
+  if (first === "/respawn" || first === "/exit" || first === "/quit") return "respawn";
+  if (first === "/stop") return "stop";
+  return null;
+}
+
+let preemptiveShutdownPending = false;
+function triggerPreemptiveExit(state: RuntimeState, exit: "respawn" | "stop", command: string, source: "app" | "terminal", item?: QueueItem): void {
+  if (shuttingDown || preemptiveShutdownPending) return;
+  preemptiveShutdownPending = true;
+  if (item && source === "app") commitAppItem(item);
+  if (exit === "stop") {
+    try { mkdirSync(STATE_DIR, { recursive: true }); writeFileSync(STOP_MARKER, new Date().toISOString()); } catch { /* best effort */ }
+  }
+  logEvent({ type: "preemptive_command_shutdown", command, source, busy, pipe_turn_open: pipeTurnOpen(state) });
+  const notice = exit === "stop" ? "archiving; the loop stops" : "Respawn.";
+  if (source === "app") {
+    void notifyAppBriefly(notice).finally(() => { void shutdown(state, "command"); });
+  } else {
+    console.log(notice);
+    void shutdown(state, "command");
+  }
+}
+
 /** Commands Brain runs itself; they never reach the model. */
 export function isAppCommand(text: string): boolean {
   const first = text.trim().split(/\s+/)[0] ?? "";
   return APP_COMMANDS.has(canonicalCommand(first));
 }
 
-const HELP = () => `commands:
+const HELP = (head?: string) => `commands:
   /heads             which heads are set up, their models, and why one is not available
   /heads refresh     fetch all model catalogs again
   /exit              archive and quit (the loop respawns with the bridge)
   /respawn           same as /exit
   /reload            Reload settings; restart at the next turn, no cut
 ${tr("  /move <head> [model] [bridge=N] [window=K] [effort=X]  archive, then restart on the selected head (target effort, bridge once, window persists)\n")}  /stop              archive and quit, the loop does NOT respawn
+  /undo              remove the last completed turn from the live window; keep the archive
   /reset             clear the conversation state
-  /head [name [model] [pipe|api] [effort=X]]  show or switch the head (claude, gpt, grok, kimi, glm, api)
+  /head [name [model] [pipe|api] [effort=X]]  show or switch the head (${visibleHeadNames(headEnvironment(), head).join(", ")})
   /model <name>      switch the model of the current head (claude pipe: live, no restart)
   /effort [low|medium|high|xhigh|max|default]  show or set the reasoning effort (claude pipe: live)
 ${ACCOUNT.helpLine}${PROJECTION.helpLines}  /status            head, model, window, ${ACCOUNT.helpStatusWord}drift, queue
@@ -4125,10 +4702,11 @@ function storedEffort(value: unknown): string | null | undefined {
 }
 
 export function loadEffort(file = EFFORT_FILE, env: Record<string, string | undefined> = process.env, head?: string, allowLegacy = true): string | null {
+  if (head === "agy") allowLegacy = false;
   try {
     const saved = JSON.parse(readFileSync(file, "utf8"));
     if (head && saved?.perHead && typeof saved.perHead === "object") {
-      const level = Object.hasOwn(saved.perHead, head) ? storedEffort(saved.perHead[head]) : undefined;
+      const level = Object.hasOwn(saved.perHead, head) ? (head === "agy" && typeof saved.perHead[head] === "string" ? saved.perHead[head] : storedEffort(saved.perHead[head])) : undefined;
       if (level !== undefined) return level;
     } else if (allowLegacy && saved && typeof saved === "object" && "effort" in saved) {
       if (saved.effort === null) return null;
@@ -4142,6 +4720,7 @@ export function loadEffort(file = EFFORT_FILE, env: Record<string, string | unde
   const defaults = head ? [env[`BRAIN_${head.toUpperCase()}_EFFORT`], ...(allowLegacy ? [env.BRAIN_EFFORT] : []), native]
     : [env.BRAIN_EFFORT, env.CLAUDE_CODE_EFFORT_LEVEL];
   for (const raw of defaults) {
+    if (head === "agy" && raw?.trim()) return raw === "default" ? null : raw;
     const parsed = parseEffort(raw);
     if (parsed === "default") return null;
     if (parsed) return parsed;
@@ -4156,7 +4735,7 @@ export function saveHeadEfforts(file: string, updates: Record<string, string | n
   try { saved = JSON.parse(readFileSync(file, "utf8")); } catch { /* first write/migration */ }
   const perHead: Record<string, string | null> = {};
   for (const name of HEAD_NAMES) {
-    const level = storedEffort(saved?.perHead?.[name]);
+    const level = name === "agy" && typeof saved?.perHead?.[name] === "string" ? saved.perHead[name] : storedEffort(saved?.perHead?.[name]);
     if (level !== undefined) perHead[name] = level;
     if (Object.hasOwn(updates, name)) perHead[name] = updates[name];
   }
@@ -4170,6 +4749,7 @@ export function saveHeadEfforts(file: string, updates: Record<string, string | n
 
 async function targetEffort(state: RuntimeState, head: HeadSpec, raw?: string): Promise<{ ok: true; level: string | null } | { ok: false; error: string }> {
   const level = raw ?? (head.name === currentHead(state).name ? state.effort ?? "default" : loadEffort(EFFORT_FILE, headEnvironment(), head.name, false) ?? "default");
+  if (head.pipeKind === "agy") return validateTargetEffort(head, level);
   if (level === "default") return { ok: true, level: null };
   const catalog = head.name === "claude" ? await claudeModelsCached() : await listModelsCached(head.name);
   const model = catalogModel(catalog, head.model);
@@ -4197,7 +4777,7 @@ function effortStatusText(state: RuntimeState): string {
   return [
     `effort: ${state.effort ?? "default"}${applied && applied !== state.effort ? ` (runs as ${applied})` : ""} · head ${head.name} (${head.transport}, ${head.model})${state.pendingRebirth ? ` · pipe restart pending (${state.pendingRebirth})` : ""}`,
     `  ${support.note}`,
-    "  /effort low|medium|high|xhigh|max|default",
+    head.pipeKind === "agy" ? "  /effort <thought_level>|default (program-validated)" : "  /effort low|medium|high|xhigh|max|default",
   ].join("\n");
 }
 
@@ -4206,6 +4786,25 @@ function effortStatusText(state: RuntimeState): string {
 export async function applyEffort(state: RuntimeState, raw: string | undefined, by: "terminal" | "app" | "agent" | "internal"): Promise<{ ok: boolean; text: string }> {
   if (raw === undefined || !String(raw).trim()) return { ok: true, text: effortStatusText(state) };
   if (pendingMove || pendingHeadChoices) return { ok: false, text: tr("Head switch in progress — effort unchanged; set again after commit") };
+  if (currentHead(state).pipeKind === "agy") {
+    const level = raw === "default" ? null : raw;
+    try {
+      const pipe = state.pipe;
+      if (!pipe?.isAlive() || level === null) {
+        saveHeadEfforts(EFFORT_FILE, { agy: level }, by);
+        state.effort = level;
+        state.appliedEffort = undefined;
+        if (pipe?.isAlive()) state.pendingRebirth = "effort";
+        return { ok: true, text: `effort = ${level ?? "default"} — saved for the next pipe birth` };
+      }
+      const result = await pipe.setEffort(level);
+      if (!result.ok) return { ok: false, text: `effort refused: ${result.error ?? "no answer"}` };
+      saveHeadEfforts(EFFORT_FILE, { agy: level }, by);
+      state.effort = level;
+      state.appliedEffort = result.effort ?? null;
+      return { ok: true, text: `effort = ${level ?? "default"} — thought_level applied` };
+    } catch (error) { return { ok: false, text: `effort refused: ${String(error)}` }; }
+  }
   const extra = catalogEffortLevels(currentHead(state));
   const parsed = parseEffort(raw, extra);
   if (!parsed) return { ok: false, text: `effort: unknown level '${String(raw).trim()}' — ${[...new Set(["low", "medium", "high", "xhigh", "max", ...extra])].join("|")}|default` };
@@ -4257,7 +4856,7 @@ export async function applyEffort(state: RuntimeState, raw: string | undefined, 
  * false (restart instead) when there is no idle pipe or the CLI refuses. */
 async function switchModelLive(state: RuntimeState, head: HeadSpec, model: string): Promise<boolean> {
   const pipe = state.pipe;
-  if (head.name === "gpt" || head.transport !== "pipe" || !pipe?.isAlive() || pipe.isBusy()) return false;
+  if (head.name === "gpt" || !isClaudeCliPipe(head) || !pipe?.isAlive() || pipe.isBusy()) return false;
   const live = await pipe.setModel(model);
   if (!live.ok) {
     logEvent({ type: "model_switch_live_refused", head: head.name, model, error: live.error ?? null });
@@ -4273,13 +4872,15 @@ async function switchModelLive(state: RuntimeState, head: HeadSpec, model: strin
   return true;
 }
 
-async function persistHeadChoice(state: RuntimeState, head: HeadSpec, move?: { target: HeadState; bridgeSessions?: number; effort?: string | null }, effort: string | null = state.effort ?? null): Promise<string | null> {
+async function persistHeadChoice(state: RuntimeState, head: HeadSpec, move?: { target: HeadState; bridgeSessions?: number; effort?: string | null }, effort: string | null = state.effort ?? null, capture?: () => void, lockHeld = false): Promise<string | null> {
   pendingHeadChoices++;
   try {
     const selected = headStateFor(head);
-    const result = await adapterGate.run(`choice:${JSON.stringify([selected, effort])}`,  async () => {
+    const run: typeof adapterGate.run = lockHeld ? async (_key, operation) => operation() : adapterGate.run;
+    const result = await run(`choice:${JSON.stringify([selected, effort])}`,  async () => {
       // Snapshot AFTER entering the lock: a preceding queued switch may have
       // committed another state while this command was waiting.
+      capture?.();
       const transaction = headStateCommit(HEAD_FILE, selected);
       const restoreEffort = snapshotFileBytes(EFFORT_FILE);
       const effortUpdates = { [currentHead(state).name]: state.effort ?? null, [head.name]: effort };
@@ -4321,26 +4922,30 @@ function statusText(state: RuntimeState): string {
   const head = currentHead(state);
   const t = thresholds(state);
   const pct = state.lastPromptTokens ? Math.round((100 * state.lastPromptTokens) / head.contextWindow) : 0;
-  const limits = head.name === "claude" && !head.pipeEnv.ANTHROPIC_BASE_URL
+  const limits = isNativeClaudePipe(head)
     ? formatLimitsStatus(LIMITS.snapshot(ACCOUNT.name()), brainTimezone()) : null;
-  const key = catalogKey(head.name);
+  const key = catalogKey(head.name, head.name);
   const missing = key && selectedModelMissing(head.model, modelCatalogCache.peek(key), modelCatalogCache.state(key));
   return [
     ...(missing ? [selectedModelWarning(head.name, head.model)] : []),
-    `head: ${head.name} (${head.transport}) · model: ${head.model}${state.servedModel ? ` · served: ${state.servedModel}` : ""}${head.unavailable ? ` · UNAVAILABLE: ${head.unavailable}` : ""}`,
+    `head: ${head.name} (${head.transport}) · model: ${head.model || "(default)"}${state.servedModel ? ` · served: ${state.servedModel}` : ""}${head.unavailable ? ` · UNAVAILABLE: ${head.unavailable}` : ""}`,
     `effort: ${state.effort ?? "default"} · runs as ${effortLabel(state) ?? "the model's default"} (${headEffortSupport(head).via})${state.pendingRebirth ? ` · restart pending (${state.pendingRebirth})` : ""}`,
-    `system prompt mode: ${systemPromptMode(head, process.env)}${head.transport === "api" ? " (API: Brain supplies the system message directly)" : ""}`,
+    head.pipeKind === "agy" ? "system prompt: ACP append (Brain supplies identity, rules, bridge and facts)" : `system prompt mode: ${systemPromptMode(head, process.env)}${head.transport === "api" ? " (API: Brain supplies the system message directly)" : ""}`,
     `head state: ${state.headStateActive ? `active (${HEAD_FILE}); overrides BRAIN_HEAD` : "environment (no persisted choice active)"}`,
     `window: ${state.lastPromptTokens}/${head.contextWindow} (${pct}%) · warn ${t.warn} · cut ${t.cut}${clampNote(t)}`,
-    `${ACCOUNT.statusField(head.transport === "pipe" && !head.pipeEnv.ANTHROPIC_BASE_URL)}drift: ${state.drift?.substrateDrift ? "YES" : "no"} · pipe: ${state.pipe?.isAlive() ? `alive (births ${state.pipeBirths})` : "none"}`,
-    `queue: ${queue.length} · busy: ${busy || pipeTurnOpen(state)}${!busy && pipeTurnOpen(state) ? " (self-started pipe turn)" : ""} · inlet: ${inletOn ? "on" : "off"} · ${tr("cache ping")}: ${cachePingEnabled(CACHE_PING_MODE, head) ? "on" : "off"} (${cachePingMinutes(head, process.env)} min)`,
+    `${head.pipeKind === "agy" ? "" : ACCOUNT.statusField(isNativeClaudePipe(head))}drift: ${state.drift?.substrateDrift ? "YES" : "no"} · pipe: ${state.pipe?.isAlive() ? `alive (births ${state.pipeBirths})` : "none"}`,
+    `queue: ${queue.length} · busy: ${busy || pipeTurnOpen(state)}${!busy && pipeTurnOpen(state) ? " (self-started pipe turn)" : ""} · inlet: ${inletOn ? "on" : "off"} · ${tr("cache ping")}: ${head.pipeKind === "agy" && process.env.BRAIN_AGY_SELF_TURNS !== "on" ? "off for agy (self turns disabled)" : cachePingEnabled(CACHE_PING_MODE, head) ? "on" : "off"} (${cachePingMinutes(head, process.env)} min)`,
     ...(APPROVAL_MODE === "app" ? [`approvals: app · rules ${APPROVAL_RULES.source === "off" ? "off" : "on"} (${APPROVAL_RULES.rules.length}) · always ask: ${[...APPROVAL_RULES.alwaysAsk].join(",") || "none"}`] : []),
     webStatusLine(headWebPlan(head)),
+    ...(head.pipeKind === "agy" ? [
+      `agy configuration: ${pipeEnvironment(state).BRAIN_AGY_GEMINI_DIR?.trim() || "global user configuration (rules, MCP servers, hooks)"}`,
+      `agy own compaction: approximately ${head.contextWindow} tokens (program threshold hint, not a guarantee); near-compaction warning > ${Math.floor(head.contextWindow * 0.97)}`,
+      `program version: ${state.agyVersion ?? "not reported"}`, ...(state.agyStartError ? [`last birth attempt start error: ${state.agyStartError}`] : [])] : []),
     ...(limits ? [limits] : []),
   ].join("\n");
 }
 
-export async function handleCommand(state: RuntimeState, line: string, source: "terminal" | "app" | "internal"): Promise<{ text: string; exit?: "respawn" | "stop" }> {
+export async function handleCommand(state: RuntimeState, line: string, source: "terminal" | "app" | "internal", headLockHeld = false): Promise<{ text: string; exit?: "respawn" | "stop" }> {
   const [commandRaw, ...rest] = line.trim().split(/\s+/);
   const command = canonicalCommand(commandRaw);
   const argument = rest.join(" ");
@@ -4351,7 +4956,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
     case "/stop":
       return { text: "archiving; the loop stops", exit: "stop" };
     case "/move": {
-      const prepared = prepareMove(argument, { ...headEnvironment(), BRAIN_RAG_URL: RAG_URL, BRAIN_RAG_AUTH_TOKEN: RAG_AUTH_TOKEN });
+      const prepared = prepareMove(argument, { ...headEnvironment(), BRAIN_RAG_URL: RAG_URL, BRAIN_RAG_AUTH_TOKEN: RAG_AUTH_TOKEN }, currentHead(state).name);
       if (!prepared.ok) {
         logEvent({ type: "move_refused", reason: prepared.error, source });
         return { text: tr`Move refused: ${prepared.error} — no cut` };
@@ -4387,7 +4992,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
         return { text: `reload: API head has no pipe; prompt files are reread at the next request; ${restart}.` };
       }
       let next: PipeProfile;
-      try { next = readPipeProfile(headEnvironment()); }
+      try { next = readPipeProfile(headEnvironment(), currentHead(state)); }
       catch {
         logEvent({ type: "pipe_reload_failed", source });
         return { text: "reload: could not read the profile; nothing changed" };
@@ -4399,8 +5004,17 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       logEvent({ type: "pipe_reload", keys: changed, source });
       return { text: `reload: changed ${changed.join(", ")}; the pipe restarts at the next turn boundary, history kept; ${restart}.` };
     }
-    case "/help": return { text: HELP() };
+    case "/help": return { text: HELP(currentHead(state).name) };
     case "/status": return { text: statusText(state) };
+    case "/undo": {
+      const undone = undoLastCompletedTurn(state.history);
+      if (!undone) return { text: "Nothing to undo: there is no completed turn in this conversation." };
+      logTurn({ role: "system", content: null, flag_action: "undo", flag_turn: undone.id });
+      logEvent({ type: "turn_undone", turn: undone.id, at: undone.at });
+      await stopPipe(state, "undo");
+      if (isClaudeCliPipe(currentHead(state))) await ensurePipe(state, currentHead(state), "undo");
+      return { text: `Undone: the turn at ${undone.at}. The conversation continues without it.` };
+    }
     case "/reset":
       await stopPipe(state, "reset");
       state.history = [];
@@ -4413,7 +5027,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       return { text: "conversation state cleared" };
     case "/effort": return { text: (await applyEffort(state, argument || undefined, source)).text };
     case "/heads": {
-      const { claude: claudeModels, probed, catalogs } = await probedCatalogs(argument === "refresh");
+      const { claude: claudeModels, probed, catalogs } = await probedCatalogs(argument === "refresh", state);
       const head = currentHead(state);
       const current = { name: head.name, model: head.model };
       return { text: headChoicesText(headChoices(headEnvironment(), probed, current, catalogs), current) + (claudeModels ? "" : "\n(claude did not report its catalog; configured list shown)") };
@@ -4424,14 +5038,39 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       if (parsed.error) return { text: parsed.error };
       if (!(HEAD_NAMES as readonly string[]).includes(parsed.name)) return { text: tr`Unknown target head: ${parsed.name}` };
       const current = currentHead(state);
+      if (!headLockHeld && (parsed.name === "agy" || current.pipeKind === "agy")) {
+        // Keep capture, durable selection, birth and any rollback in one lock.
+        // Re-resolve under the lock: an earlier queued switch may have changed heads.
+        let answer!: Awaited<ReturnType<typeof handleCommand>>;
+        pendingHeadChoices++;
+        try {
+          await adapterGate.run(`agy-choice:${randomUUID()}`, async () => {
+            answer = await handleCommand(state, line, source, true);
+            return { ok: true, value: { started: false } };
+          });
+          return answer;
+        } finally { pendingHeadChoices--; }
+      }
       const keepWindow = parsed.name === current.name && !(parsed.name === "claude" && !parsed.model && !parsed.transport);
       const next = resolveHeadChoice(parsed.name, headEnvironment(), { ...parsed, contextWindow: keepWindow ? current.contextWindow : undefined });
       if (next.unavailable) return { text: `head ${parsed.name}: ${next.unavailable} — not switched` };
       const chosenEffort = await targetEffort(state, next, parsed.effort);
       if (!chosenEffort.ok) return { text: chosenEffort.error };
       const previousEffort = state.effort ?? null;
+      const agyTransition = next.pipeKind === "agy" || current.pipeKind === "agy";
+      let restoreSelection: ReturnType<typeof snapshotFileBytes>[] = [];
+      let previousRuntime: Partial<RuntimeState> | null = null;
+      const capture = agyTransition ? () => {
+        restoreSelection = [snapshotFileBytes(HEAD_FILE), snapshotFileBytes(EFFORT_FILE)];
+        // Head selection only. Wake, bridge, history and monotonically increasing
+        // pipe births belong to the life, including a failed birth attempt.
+        previousRuntime = Object.fromEntries([
+          "head", "headStateActive", "effort", "appliedEffort", "pendingRebirth", "model", "watchdog",
+          "drift", "servedModel", "gptAdapterVerified", "pipeProfile", "agyVersion",
+        ].map(key => [key, (state as any)[key]]));
+      } : undefined;
       if (next.name === "gpt" && next.transport === "pipe") next.effort = chosenEffort.level;
-      const persistError = await persistHeadChoice(state, next, undefined, chosenEffort.level);
+      const persistError = await persistHeadChoice(state, next, undefined, chosenEffort.level, capture, headLockHeld);
       if (persistError) return { text: `head ${next.name}: ${persistError} — not switched` };
       state.effort = chosenEffort.level;
       if (chosenEffort.level === previousEffort && next.name !== "gpt" && next.name === current.name && next.transport === "pipe" && current.transport === "pipe" && next.endpoint === current.endpoint && next.contextWindow === current.contextWindow && state.pipe?.isAlive()) {
@@ -4447,6 +5086,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       await stopPipe(state, "head_switch");
       stopMcpClients(state);
       state.head = next;
+      if (agyTransition) { state.pipeProfile = readPipeProfile(headEnvironment(), next); state.liveTurn = undefined; }
       state.appliedEffort = undefined;
       state.pendingRebirth = null;
       state.model = next.model;
@@ -4455,7 +5095,28 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       state.servedModel = undefined;
       state.gptAdapterVerified = undefined;
       houseMapCache = null;
-      await startMcpClients(state, next);
+      try {
+        await startMcpClients(state, next);
+        if (agyTransition && next.transport === "pipe") {
+          await loadWakeAndBridge(state);
+          await ensurePipe(state, next, "head_switch");
+        }
+      } catch (error) {
+        if (!agyTransition) throw error;
+        await stopPipe(state, "head_switch_failed");
+        stopMcpClients(state);
+        if (previousRuntime) Object.assign(state, previousRuntime, { pipe: null });
+        for (const restore of restoreSelection) await restore();
+        await startMcpClients(state, current);
+        try {
+          if (current.transport === "pipe") { await loadWakeAndBridge(state); await ensurePipe(state, current, "head_switch_rollback"); state.pendingRebirth = null; }
+        }
+        catch (rollbackError) { logEvent({ type: "head_rollback_birth_failed", error: String(rollbackError) }); }
+        writeContextState(state, state.lastPromptTokens, true);
+        logEvent({ type: "head_switch_rolled_back", head: next.name, error: String(error) });
+        return { text: `head ${next.name}: birth failed (${error instanceof AgyAuthenticationError ? turnFailureNotice(error) : String(error)}) — restored ${current.name}` };
+      }
+      if (agyTransition) writeContextState(state, state.lastPromptTokens, true);
       logEvent({ type: "head_switch", head: next.name, transport: next.transport, model: next.model });
       return { text: `head = ${next.name} (${next.transport}, ${next.model}); history preserved; watchdog warn ${state.watchdog.warn} / cut ${state.watchdog.cut}` };
     }
@@ -4489,7 +5150,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       return { text: tr("cache ping queued") };
     case "/system": return { text: currentSystemPrompt(state) };
     case "/tools": return { text: state.tools.map((tool) => `  ${tool.function.name} — ${tool.function.description}`).join("\n") };
-    case "/history": return { text: state.history.map((m) => toolRecords.record(m)).map((m) => `[${m.role}] ${(m.content ?? "").slice(0, 300)}`).join("\n") };
+    case "/history": return { text: safeConversation(state.history).map((m) => toolRecords.record(m)).map((m) => `[${m.role}] ${(m.content ?? "").slice(0, 300)}`).join("\n") };
     case "/usage": {
       const scope = (argument || "session").toLowerCase();
       if (!["session", "today", "week"].includes(scope)) return { text: "/usage [session|today|week]" };
@@ -4501,13 +5162,13 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
     case "/save": {
       const path = argument || join(LOG_DIR, `session-${SESSION_ID}.json`);
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify({ model: currentHead(state).model, history: state.history.map((message) => toolRecords.record(message)) }, null, 2), "utf8");
+      writeFileSync(path, JSON.stringify({ model: currentHead(state).model, history: safeConversation(state.history).map((message) => toolRecords.record(message)) }, null, 2), "utf8");
       return { text: `saved to ${path}` };
     }
     default: {
       const jumped = JUMP.command(command, source);
       if (jumped) return { text: await jumped };
-      const own = ACCOUNT.command(command, argument, STERILE);
+      const own = currentHead(state).pipeKind === "agy" ? null : ACCOUNT.command(command, argument, STERILE);
       if (own) {
         if (own.switched) await stopPipe(state, "account_switch");
         return { text: own.text };
@@ -4522,7 +5183,14 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
   }
 }
 
-function pollApp(state: RuntimeState, readCursor: { current: InboxCursor }): void {
+function noteAgyQueuedHead(state: RuntimeState, text: string): void {
+  if (currentHead(state).pipeKind !== "agy" || !(busy || pipeTurnOpen(state)) || !/^\/head\s+\S/.test(text)) return;
+  const notice = tr("[Brain] Head switch queued until the current agy turn ends.");
+  console.log(notice); notifyApp(notice);
+  logEvent({ type: "agy_head_switch_queued" });
+}
+
+export function pollApp(state: RuntimeState, readCursor: { current: InboxCursor }): void {
   if (!APP_INBOX_FILE || shuttingDown) return;
   let read;
   try { read = readInbox(APP_INBOX_FILE, readCursor.current, APP_BATCH_BYTES); } catch (error) { logEvent({ type: "app_inbox_read_failed", error: String(error) }); return; }
@@ -4531,11 +5199,12 @@ function pollApp(state: RuntimeState, readCursor: { current: InboxCursor }): voi
     logEvent({ type: "app_inbox_repeats_collapsed", senders: read.collapsed });
     notifyApp(`[Brain] Collapsed exact repeats: ${read.collapsed.map(({ sender, count }) => `${count} from ${sender}`).join(", ")}.`);
   }
+  for (const offset of read.endOffsets) pendingAppOffsets.add(offset);
   read.entries.forEach((entry, index) => {
     const endOffset = read.endOffsets[index];
     const text = String(entry.text ?? "").trim();
     console.log(inboxConsoleLine(entry, APP_USER));
-    const item: QueueItem = { kind: "user", source: "app", text: channelTag(entry, APP_SOURCE, APP_USER), appImages: inboxImageRefs(entry), commitOffset: endOffset, messageId: entry.id };
+    const item: QueueItem = { kind: "user", source: "app", selfKind: entry.source === "scheduled" ? "scheduled" : undefined, text: channelTag(entry, APP_SOURCE, APP_USER), appImages: inboxImageRefs(entry), commitOffset: endOffset, messageId: entry.id, personTimes: personEntryTimes(entry) };
     // Foreign messages are never the user's commands or the user speaking.
     const command = !isForeignEntry(entry) && text.startsWith("/") && isAppCommand(text);
     if (!command && !isForeignEntry(entry)) personSpokeSinceStart = true;
@@ -4546,19 +5215,18 @@ function pollApp(state: RuntimeState, readCursor: { current: InboxCursor }): voi
         void JUMP.command(first, "app")?.then((reply) => notifyApp(reply));
         return;
       }
+      const preempt = (busy || pipeTurnOpen(state)) ? preemptiveExitCommand(text, "app") : null;
+      if (preempt) {
+        triggerPreemptiveExit(state, preempt, first, "app", item);
+        return;
+      }
+      noteAgyQueuedHead(state, text);
       queue.push({ ...item, kind: "command", text });
       return;
     }
-    // A message that arrives mid-turn goes in now, also into a turn the CLI
-    // started by itself, but never into a cache-ping turn.
-    if (!claudeAuthBlocked(state) && currentKind !== "cache_ping" && (steeringInFlight > 0 || state.pipe?.canSteer())) {
-      steeringInFlight += 1;
-      steerChain = steerChain
-        .then(() => steerWithContext(state, item))
-        .catch((error) => { logEvent({ type: "pipe_steering_error", error: String(error) }); queue.push(item); })
-        .finally(() => { steeringInFlight -= 1; void processQueue(state); });
-      return;
-    }
+    if (skipAgySelfTurn(state, item)) { commitAppItem(item); return; }
+    // All inputs share the FIFO, including those arriving during context
+    // construction or a parked write. processQueue drains steerable users.
     // The same silent nudge arriving again while one still waits adds nothing but length.
     if (text.startsWith("[gateway:silent]") && text.length > 80 && queue.some((queued) => queued.text.includes(text))) {
       commitAppItem(item);
@@ -4570,31 +5238,99 @@ function pollApp(state: RuntimeState, readCursor: { current: InboxCursor }): voi
   void processQueue(state);
 }
 
-let steerChain: Promise<void> = Promise.resolve();
 let steeringInFlight = 0;
 
-/** Steers one app message into the running turn with its context block; if
- * the turn ended meanwhile, the message takes the normal way (never lost). */
-async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<void> {
-  const block = state.pipe?.canSteer() ? await buildContextBlock(state, item.text, INLET_ENABLED) : null;
+const STEERING_READ_ONLY_COMMANDS = new Set(["/status", "/usage", "/pins", "/help", "/heads", "/history", "/system", "/tools", "/ping"]);
+
+function firstQueuedUser(): QueueItem | undefined {
+  // Internal work and explicitly read-only commands may wait behind steering.
+  // All other commands are barriers, including unknown commands.
+  for (const item of queue) {
+    if (item.kind === "user") return item;
+    if (item.kind === "command" && !STEERING_READ_ONLY_COMMANDS.has(canonicalCommand(item.text.trim().split(/\s+/)[0]))) return undefined;
+  }
+  return undefined;
+}
+
+function canDrainUser(state: RuntimeState): boolean {
+  const item = firstQueuedUser();
+  return !shuttingDown && !awaitingPipeWrite && !claudeAuthBlocked(state)
+    && currentKind !== "cache_ping" && currentKind !== "command" && !!item
+    // Recovery must use normal delivery and reuse any existing message record.
+    && !item.holdRedelivery && !item.notSentRetried && !item.retryMessage
+    && !(currentHead(state).pipeKind === "agy" && agySelfKind(item)) && Boolean(state.pipe?.canSteer());
+}
+
+/** The earliest user stays queued across context construction. No other
+ * dispatcher may take it (or a newer user) until this drain releases its lock. */
+async function drainQueuedUsers(state: RuntimeState): Promise<void> {
+  steeringInFlight = 1;
+  try {
+    while (canDrainUser(state)) {
+      const item = firstQueuedUser()!;
+      try {
+        if (!await steerWithContext(state, item)) break;
+      } catch (error) {
+        logEvent({ type: "pipe_steering_error", error: String(error) });
+        if (error instanceof PipeNotSentError) {
+          // The item never left the FIFO or acquired a receipt. Leave EOF to
+          // settle accepted steers through hold recovery, not local cancellation.
+          // Replace even a still-live pipe at the next turn boundary, before
+          // the ordinary send path spends this input's one retry.
+          state.pendingRebirth = "not_sent";
+          item.notSentRetried = true;
+          logEvent({ type: "pipe_send_requeued", message_id: item.messageId ?? null, count: 1 });
+        }
+        break;
+      }
+    }
+  } finally { steeringInFlight = 0; }
+}
+
+/** Every queued interjection uses the same write/receipt/echo/hold path. A
+ * closed or replaced turn leaves the item queued for normal delivery. */
+async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<boolean> {
+  const pipe = state.pipe;
+  const block = await buildContextBlock(state, item.text, inletOn && !item.skipInlet);
   const outgoing = pipeOutgoingText(currentHead(state).model, item.text);
-  if (!claudeAuthBlocked(state) && currentKind !== "cache_ping" && state.pipe?.canSteer() && state.pipe.steer(block ? `${block}\n\n${outgoing}` : outgoing)) {
+  const hold = nativeFlagHold(currentHead(state), pipeEnvironment(state));
+  const uuid = randomUUID();
+  if (state.pipe === pipe && firstQueuedUser() === item && canDrainUser(state) && pipe) {
+    const payload = block ? `${block}\n\n${outgoing}` : outgoing;
+    // Only the agy pipe takes images with an interjection; the seam keeps Brain off concrete pipe types.
+    const accepted = currentHead(state).pipeKind === "agy"
+      ? pipe.steer(payload, uuid, item.source === "app" ? item.appImages ?? [] : [])
+      : pipe.steer(payload, uuid);
+    if (!accepted) {
+      throw new PipeNotSentError(new Error("stdin write failed"));
+    }
+    // Remove and persist immediately after stdin acceptance, before any
+    // fallible observers. A later bookkeeping error must never resend it.
+    queue.splice(queue.indexOf(item), 1);
+    commitAppItem(item);
     const message: Message = { role: "user", content: item.text };
+    personInputTimes.set(message, item.personTimes ?? []);
+    if (hold) {
+      const turn = pipe.steeringTurnNumber();
+      Object.assign(message, { flag_steer_uuid: uuid, flag_turn: pipeFlagTurn(pipe, turn), flag_at: new Date().toISOString() });
+      let ledger = holdSteers.get(pipe);
+      if (!ledger) { ledger = { active: new Map(), waiting: new Map() }; holdSteers.set(pipe, ledger); }
+      ledger.active.set(uuid, { order: ++holdSteerOrder, uuid, item, message, turn, echoed: false });
+    }
     state.history.push(message);
     logTurn(message);
-    commitAppItem(item);
     if (claudeAuthProfile(state)) (state.claudeTurnSteers ??= []).push({ ...item, retryMessage: message });
-    logEvent({ type: "pipe_steering_sent", characters: item.text.length, context_characters: block?.length ?? 0 });
-    return;
+    logEvent({ type: "pipe_steering_sent", characters: item.text.length, context_characters: block?.length ?? 0, ...(hold ? { uuid } : {}) });
+    return true;
   }
-  queue.push(item);
+  return false;
 }
 
 let exitRequest: "respawn" | "stop" | null = null;
 
 function claudeAuthProfile(state: RuntimeState): ClaudeAuthProfile | null {
   const head = currentHead(state);
-  if (head.name !== "claude" || head.transport !== "pipe" || head.pipeEnv.ANTHROPIC_BASE_URL) return null;
+  if (!isNativeClaudePipe(head)) return null;
   const account = ACCOUNT.pipeEnv();
   return { configDir: account.set.CLAUDE_CONFIG_DIR ?? null, account: account.name };
 }
@@ -4654,6 +5390,7 @@ async function recoverClaudeAuth(state: RuntimeState): Promise<void> {
 
 let turnFailureNoticeSent = false;
 export function turnFailureNotice(error: unknown, rateLimit: RateLimitInfo | null, nowMs = Date.now(), timeZone = brainTimezone()): string {
+  if (error instanceof AgyAuthenticationError) return tr`[Brain] agy is not signed in. Run ${agyLoginCommand(headEnvironment())} as the operating-system user running agy, then send your message again. No automatic retry.`;
   const resetMs = typeof rateLimit?.resetsAt === "number" ? rateLimit.resetsAt * 1000 : NaN;
   if (rateLimit?.status === "rejected" && Number.isFinite(resetMs)) {
     const parts = (ms: number) => Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
@@ -4665,6 +5402,27 @@ export function turnFailureNotice(error: unknown, rateLimit: RateLimitInfo | nul
   }
   const reason = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim().slice(0, 160);
   return tr`[Brain] Your message arrived but got no answer: the head stopped with an error (${reason}). Please send it again; /status shows more.`;
+}
+
+export function agyRetryItem(item: QueueItem, deliveries: QueueItem[], retry: { retryText?: string; retryMessage?: Message }, written: boolean): QueueItem {
+  return { ...item, notSentRetried: true,
+    text: retry.retryText ?? deliveries.map(entry => entry.text).join("\n\n"), retryMessage: retry.retryMessage,
+    appImages: deliveries.flatMap(entry => entry.appImages ?? []),
+    appCommits: written ? [] : deliveries.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+  };
+}
+
+async function agyDenialNotice(state: RuntimeState, item: QueueItem, names?: string[]): Promise<void> {
+  if (!names?.length) return;
+  await settleGateway(); // The house notice follows any already-forwarded resident speech.
+  const notice = tr`[Brain] Permission denied for ${[...new Set(names)].join(", ")}; this ended the agy turn.`;
+  // House input uses the existing [self] user-line convention in every export.
+  // A live pipe needs a one-shot preface; a new pipe receives it in its history.
+  state.previousTurnNotice = `[self] ${notice}`;
+  const message: Message = { role: "user", content: state.previousTurnNotice };
+  state.history.push(message); logTurn(message);
+  if (item.source === "app") notifyApp(notice);
+  else console.log(notice);
 }
 
 async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
@@ -4686,6 +5444,7 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     if (result.exit) exitRequest = result.exit;
     return;
   }
+  if (skipAgySelfTurn(state, item)) { commitAppItem(item); return; }
   if (item.kind === "cache_ping") {
     if (claudeAuthBlocked(state)) return;
     terminalLine(item.text);
@@ -4702,11 +5461,22 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     }
     return;
   }
-  commitAppItem(item);
+  if (state.flagAwaitHuman && item.kind === "internal") return;
+  const deferredCommit = currentHead(state).transport === "pipe";
+  if (!deferredCommit) commitAppItem(item);
+  const deliveryItems = [item];
+  let written = false;
+  awaitingPipeWrite = deferredCommit;
   let turnStarted = false;
   let turnCompleted = false;
   let firstTurnClaimed = false;
   const modelAnswers = state.modelAnswers ?? 0;
+  const apiActivity = currentHead(state).transport === "api";
+  if (apiActivity) {
+    const startedAt = Date.now();
+    state.liveTurn = { main: 0, helpers: 0, startedAt, estimated: true, lastEventAt: startedAt };
+    writeContextState(state, state.lastPromptTokens);
+  }
   try {
     if (!item.retryMessage) {
       if (!commitFirstTurn(item)) return;
@@ -4714,18 +5484,103 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     }
     lastTurnSpeech = { replied: false, prose: "", missing: [] };
     turnStarted = true;
-    const answer = await runTurn(state, item.text, inletOn, { kind: item.kind === "internal" ? "internal" : "user", source: item.source, retryMessage: item.retryMessage, skipInlet: item.skipInlet, appImages: item.appImages });
+    const answer = await runTurn(state, item.text, inletOn, { kind: item.kind === "internal" ? "internal" : "user", source: item.source, selfKind: item.selfKind, retryMessage: item.retryMessage, skipInlet: item.skipInlet, appImages: item.appImages, holdRedelivery: item.holdRedelivery,
+      messageId: item.messageId, deliveryItems, notSentRetried: item.notSentRetried,
+      onWritten: () => {
+        written = true;
+        awaitingPipeWrite = false;
+        if (deferredCommit) commitAppItem(item);
+        // Finish the write's history/receipt bookkeeping before steering tails.
+        queueMicrotask(() => { void processQueue(state); });
+      },
+    });
     turnCompleted = true;
     console.log(`\n${WORKER_NAME}:\n${answer}\n`);
     state.claudeTurnSteers = undefined;
     turnFailureNoticeSent = false; // a turn that works ends a run of failures
-    gatewayAfterTurn(item);
+    gatewayAfterTurn(item, lastTurnSpeech, currentHead(state).pipeKind === "agy");
+    await agyDenialNotice(state, item, lastTurnSpeech.deniedTools);
   } catch (error) {
+    if (error instanceof PipeNotSentError && error.cause instanceof ClaudeAuthExpiredError) error = error.cause;
+    const effects = agyTurnEffects(error);
+    const sideEffects = !!(effects?.startedToolUses.length || effects?.appReplyTexts.length || effects?.roomTexts.length || effects?.peerTexts.length);
+    const workStarted = !!(effects?.startedToolUses.length || (effects?.replayUnsafe && !(error instanceof AgyProviderBannerError && !sideEffects)));
+    if (error instanceof AgyProviderBannerError) {
+      await stopPipe(state, "agy_provider_banner");
+      state.pendingRebirth ??= "agy_provider_banner";
+      if (!sideEffects && !item.notSentRetried) {
+        const retry = error as AgyProviderBannerError & { retryText?: string; retryMessage?: Message };
+        if (!effects?.replayUnsafe) {
+          queue.unshift(agyRetryItem(item, deliveryItems, retry, written));
+          logEvent({ type: "agy_provider_banner_requeued", message_id: item.messageId ?? null, steered: false });
+          return;
+        }
+        let lastUser: Message | undefined;
+        for (let i = state.history.length - 1; i >= 0; i--) {
+          if (state.history[i].role === "user") { lastUser = state.history[i]; break; }
+        }
+        if (lastUser) {
+          queue.unshift(agyRetryItem(item, deliveryItems, { retryText: lastUser.content ?? "", retryMessage: lastUser }, true));
+          logEvent({ type: "agy_provider_banner_requeued", message_id: item.messageId ?? null, steered: true });
+          return;
+        }
+      }
+    }
+    if (error instanceof AgyProcessEndedError && !workStarted && !item.notSentRetried) {
+      await stopPipe(state, "agy_process_ended");
+      const retry = error as AgyProcessEndedError & { retryText?: string; retryMessage?: Message };
+      queue.unshift(agyRetryItem(item, deliveryItems, retry, written));
+      logEvent({ type: "agy_process_death_requeued", message_id: item.messageId ?? null });
+      return;
+    }
+    if (error instanceof PipeNotSentError && !workStarted && !item.notSentRetried) {
+      if (firstTurnClaimed) releaseFirstTurn(item);
+      queue.unshift(...deliveryItems.map(entry => ({ ...entry, notSentRetried: true })));
+      logEvent({ type: "pipe_send_requeued", message_id: item.messageId ?? null, count: deliveryItems.length });
+      return;
+    }
+    if (currentHead(state).pipeKind === "agy") {
+      const retry = error as { retryMessage?: Message; retryText?: string };
+      const message = retry.retryMessage ?? item.retryMessage ?? { role: "user" as const, content: retry.retryText ?? deliveryItems.map(entry => entry.text).join("\n\n") };
+      if (!state.history.includes(message)) { state.history.push(message); logTurn(message); }
+      if (workStarted && effects) {
+        const delivered = [...effects.appReplyTexts, ...effects.roomTexts, ...effects.peerTexts].join("\n\n");
+        const message: Message = { role: "assistant", content: delivered || "." };
+        outreachTexts.set(message, delivered);
+        mailCalls.set(message, (error as { completedMails?: any[] }).completedMails ?? []);
+        state.history.push(message); logTurn(message, { via: "pipe", interrupted: true });
+        lastTurnSpeech = { ...pipeTurnSpeech({ ...effects, assistantText: "", finalContent: "" }, isRoomTurn(item.text), isPeerTurn(item.text)), message };
+        const notice = tr("[Brain] The agy turn ended after work had begun. It was not retried to avoid repeating effects.");
+        if (item.source === "app") notifyApp(notice);
+        else console.log(notice);
+      }
+    }
+    // Terminal failures before stdin acceptance still consume every receipt:
+    // the human is notified, so restart must not deliver the same input again.
+    if (deferredCommit && !written) for (const entry of deliveryItems) commitAppItem(entry);
+    if (error instanceof PipeHeldInterjectionError) {
+      if (!item.holdRedelivery && (!error.uncertain || error.stage === "first turn after a cut")) {
+        if (firstTurnClaimed) releaseFirstTurn(item);
+        const retry = error as PipeHeldInterjectionError & { retryText?: string };
+        queue.unshift({ ...item, text: retry.retryText ?? deliveryItems.map(entry => entry.text).join("\n\n"),
+          personTimes: deliveryItems.flatMap(entry => entry.personTimes ?? []),
+          appImages: deliveryItems.flatMap(entry => entry.appImages ?? []),
+          appCommits: deliveryItems.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+          retryMessage: undefined, holdRedelivery: true });
+        logEvent({ type: "pipe_held_interjection_requeued", message_id: item.messageId ?? null, count: deliveryItems.length });
+      }
+      return; // The held self-turn emitted the notice, including on a second hold.
+    }
+    if (error instanceof FlagHeldError) return; // Already notified; never retry or gateway a held turn.
     if (error instanceof ClaudeAuthExpiredError) {
       // The auth retry delivers the claimed first turn in this life once the sign-in is back.
       expireClaudeAuth(state);
       const retry = error as ClaudeAuthExpiredError & { retryText?: string; retryMessage?: Message };
-      queue.unshift({ ...item, text: retry.retryText ?? item.text, retryMessage: retry.retryMessage ?? item.retryMessage }, ...(state.claudeTurnSteers ?? []));
+      queue.unshift({ ...item, text: retry.retryText ?? deliveryItems.map(entry => entry.text).join("\n\n"),
+        personTimes: deliveryItems.flatMap(entry => entry.personTimes ?? []),
+        appImages: deliveryItems.flatMap(entry => entry.appImages ?? []),
+        appCommits: deliveryItems.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+        retryMessage: retry.retryMessage ?? item.retryMessage }, ...(state.claudeTurnSteers ?? []));
       state.claudeTurnSteers = undefined;
       return;
     }
@@ -4736,8 +5591,12 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     const rateLimit = (error as { rateLimitInfo?: RateLimitInfo | null })?.rateLimitInfo ?? null;
     if (rateLimit) state.lastRateLimit = rateLimit;
     // A reply that did not arrive before the error is still owed.
-    if (turnStarted) gatewayAfterTurn(item);
-    if (item.source === "app" && !(turnStarted && lastTurnSpeech.replied)) {
+    if (turnStarted) gatewayAfterTurn(item, lastTurnSpeech, currentHead(state).pipeKind === "agy");
+    // A runtime stop is not a head failure, regardless of why the pipe stopped.
+    if (error instanceof PipeStoppedError) logEvent({ type: "turn_error_notice_skipped", reason: "pipe_stopped" });
+    // Shutdown awaits approvals and archiving before stopPipe; other failures can arrive meanwhile.
+    else if (shuttingDown) logEvent({ type: "turn_error_notice_skipped", reason: "shutdown" });
+    else if (item.source === "app" && !workStarted && !effects?.deniedTools.length && !(turnStarted && lastTurnSpeech.replied)) {
       if (turnFailureNoticeSent) logEvent({ type: "turn_error_notice_suppressed" });
       else {
         turnFailureNoticeSent = true;
@@ -4750,6 +5609,14 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
       if (last.role === "user") break;
       if (last.role === "assistant" && !last.tool_calls?.length) break;
       state.history.pop();
+    }
+    await agyDenialNotice(state, item, effects?.deniedTools);
+  } finally {
+    awaitingPipeWrite = false;
+    if (apiActivity) {
+      state.apiTool = null;
+      state.liveTurn = null;
+      writeContextState(state, state.lastPromptTokens);
     }
   }
 }
@@ -4768,9 +5635,9 @@ async function settleGateway(): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-function gatewayAfterTurn(item: Pick<QueueItem, "source" | "text" | "replyExpected">, speech = lastTurnSpeech): void {
+function gatewayAfterTurn(item: Pick<QueueItem, "source" | "text" | "replyExpected" | "selfKind">, speech = lastTurnSpeech, agy = false): void {
   if (!APP_URL) return;
-  const { forward, owed } = gatewayPlan(item.source, speech, item.text, REPLY_GATEWAY_OFF_FILE, item.replyExpected);
+  const { forward, owed } = gatewayPlan(item.source, speech, item.text, REPLY_GATEWAY_OFF_FILE, item.replyExpected, agy ? item.selfKind === "scheduled" : undefined);
   // Classification stays off the queue, but exports wait for its delivery receipt.
   for (const job of [
     ...(forward ? [gatewayForward(forward, speech.prose.trim(), speech.message)] : []),
@@ -4815,12 +5682,14 @@ async function gatewaySend(forward: string, message?: Message): Promise<void> {
 
 async function processQueue(state: RuntimeState): Promise<void> {
   writeWatchdogState(state, state.lastPromptTokens);
-  // A turn the CLI started by itself keeps Brain busy; its end handler
-  // (onPipeSelfTurn) calls processQueue again.
+  // Steering must run even while handleItem awaits the current turn's result.
+  // The earliest user remains queued during asynchronous context construction.
+  if (shuttingDown || steeringInFlight) return;
+  if (canDrainUser(state)) await drainQueuedUsers(state);
   if (busy || shuttingDown || pipeTurnOpen(state)) return;
   busy = true;
   try {
-    while (queue.length && !shuttingDown && !exitRequest && !state.cutoffRequested && !pipeTurnOpen(state)) {
+    while (queue.length && !steeringInFlight && !shuttingDown && !exitRequest && !state.cutoffRequested && !pipeTurnOpen(state)) {
       if (claudeAuthBlocked(state) && queue[0].kind !== "command") {
         // Commands remain usable without letting waiting messages overtake each other.
         const command = queue.findIndex((item) => item.kind === "command");
@@ -4828,7 +5697,7 @@ async function processQueue(state: RuntimeState): Promise<void> {
         await handleItem(state, queue.splice(command, 1)[0]);
         continue;
       }
-      const item = takeTurnItem(queue);
+      const item = takeTurnItem(queue, currentHead(state).pipeKind === "agy");
       if (item.mergedCount) logEvent({ type: "app_messages_merged", count: item.mergedCount });
       writeWatchdogState(state, state.lastPromptTokens);
       currentKind = item.kind;
@@ -4893,13 +5762,13 @@ function idleTick(state: RuntimeState): void {
   if (REMINDERS_COLLECT) void collectReminders();
   const pipeBusy = Boolean(state.pipe?.isBusy());
   const late = lateReminders(readPendingReminders(REMINDERS_PENDING), new Date(), REMINDERS_ESCALATE_MIN);
-  if (late.length && !busy && !pipeBusy && queue.length === 0) {
+  if (late.length && !busy && !pipeBusy && queue.length === 0 && !skipAgySelfTurn(state, { kind: "internal" })) {
     markRemindersDelivered(REMINDERS_PENDING, late.map((row) => row.id), "brain", new Date());
     queue.push({ kind: "internal", source: "internal", text: reminderEscalationText(late, REMINDERS_ESCALATE_MIN) });
     logEvent({ type: "reminders_escalated", ids: late.map((row) => row.id) });
   }
   const head = currentHead(state);
-  if (head.name === "claude" && !head.pipeEnv.ANTHROPIC_BASE_URL) LIMITS.snapshot(ACCOUNT.name());
+  if (isNativeClaudePipe(head)) LIMITS.snapshot(ACCOUNT.name());
   const overage = rateLimitBlocks(state.lastRateLimit, Date.now());
   if (cachePingDue({
     nowMs: Date.now(), lastModelCallAt: state.lastModelCallAt ?? 0, idleMin: cachePingMinutes(head, process.env), busy: busy || pipeBusy, queued: queue.length,
@@ -4932,16 +5801,21 @@ async function collectReminders(): Promise<void> {
 }
 
 export async function loadHeadsSnapshot(state: RuntimeState, refresh = false) {
-  const { claude, probed, catalogsUpdatedAt, catalogs } = await probedCatalogs(refresh);
+  const { claude, probed, catalogsUpdatedAt, catalogs } = await probedCatalogs(refresh, state);
   return headsSnapshot(state, claude, probed, catalogsUpdatedAt, catalogs);
 }
 
 export function headsSnapshot(state: RuntimeState, claudeModels: ModelInfo[] | null, others: Partial<Record<string, ModelInfo[]>> = {}, catalogsUpdatedAt: number | null = null, catalogs: CatalogStates = {}) {
   const head = currentHead(state);
   const current = { name: head.name, model: head.model };
-  const heads = headChoices(headEnvironment(), { ...others, ...(claudeModels ? { claude: claudeModels } : {}) }, current, catalogs);
+  const liveAgyModels = head.pipeKind === "agy" ? state.pipe?.catalogModels?.() : undefined;
+  const heads = headChoices(headEnvironment(), { ...others, ...(liveAgyModels?.length && !others.agy?.length ? { agy: liveAgyModels } : {}), ...(claudeModels ? { claude: claudeModels } : {}) }, current, catalogs);
   const running = heads.find((h) => h.name === head.name)?.models.find((m) => modelMatches(m, head.model));
-  const effort = effortLevelsFor(head, running);
+  const pipeEffortLevels = head.pipeKind === "agy" ? state.pipe?.effortLevels?.() : undefined;
+  const effortModel = pipeEffortLevels?.length
+    ? { ...running, supportsEffort: true, supportedEffortLevels: pipeEffortLevels }
+    : running;
+  const effort = effortLevelsFor(head, effortModel);
   return {
     current: {
       head: head.name,
@@ -4960,7 +5834,20 @@ export function headsSnapshot(state: RuntimeState, claudeModels: ModelInfo[] | n
   };
 }
 
-export async function handleControlTool(state: RuntimeState, name: string, args: any, signal?: AbortSignal): Promise<{ ok: boolean; text?: string; error?: string }> {
+export async function handleControlTool(state: RuntimeState, name: string, args: any, signal?: AbortSignal): Promise<{ ok: boolean; text?: string; error?: string; isError?: boolean }> {
+  if (HOUSE_TOOL_NAMES.has(name)) {
+    const env = pipeEnvironment(state);
+    if (currentHead(state).pipeKind !== "agy" || env.BRAIN_AGY_HOUSE_TOOLS !== "on" || env.BRAIN_AGY_MCP_RELAY !== "on") {
+      return { ok: false, error: `unknown tool: ${name} (house tools are not enabled for the current head)` };
+    }
+    if (!localToolDefs().some(def => def.function.name === name)) return { ok: false, error: "house tool is not configured" };
+    const toolCall: ToolCall = { id: `house-${randomUUID()}`, type: "function",
+      function: { name: `mcp__brain__${name}`, arguments: JSON.stringify(args ?? {}) } };
+    // Deliberately ignore the HTTP request signal, as API tool dispatch does:
+    // steering or program death must not cancel an accepted house action.
+    const text = await executeToolCall(state, toolCall, name);
+    return { ok: true, text, isError: text.startsWith("error:") };
+  }
   if (name === "approval_settings_check") {
     approvalSettings?.();
     return { ok: true, text: "checked" };
@@ -4981,7 +5868,7 @@ export async function handleControlTool(state: RuntimeState, name: string, args:
     const toolName = String(args?.tool_name ?? "tool");
     const env = pipeEnvironment(state);
     // Pipe policy must not change direct control-tool calls on API heads.
-    if (currentHead(state).transport === "pipe" && !approvalSettings && !env.BRAIN_APPROVAL_SETTINGS
+    if (isClaudeCliPipe(currentHead(state)) && !approvalSettings && !env.BRAIN_APPROVAL_SETTINGS
       && (env.BRAIN_PIPE_PERMISSION ?? "none").toLowerCase() === "none") {
       const allow = ownSkillsWriteAllowed(toolName, args?.input, env, Boolean(CONTROL_TOKEN));
       logEvent({ type: "approval_decision", tool: toolName, decision: allow ? "allow" : "deny",
@@ -5101,7 +5988,7 @@ async function main(): Promise<void> {
       log: logEvent,
       tools: ["pins", "pin", "unpin", "status", "effort", "approve", "approval_settings_check", "web_search", "web_fetch"],
       heads: (refresh) => loadHeadsSnapshot(state, refresh),
-      limits: () => LIMITS.snapshot(ACCOUNT.name()),
+      limits: () => currentHead(state).pipeKind === "agy" ? null : LIMITS.snapshot(ACCOUNT.name()),
     });
   }
 
@@ -5155,10 +6042,24 @@ async function main(): Promise<void> {
     if (!line) { rl.prompt(); return; }
     if (isTerminalReply(raw)) { logEvent({ type: "terminal_reply_dropped" }); console.log(tr("(a reply from the terminal, not from you — not sent)")); rl.prompt(); return; }
     if (isBrainEcho(line)) { console.log(brainEcho()); rl.prompt(); return; }
-    if (line.startsWith("/")) queue.push({ kind: "command", source: "terminal", text: line });
-    else { personSpokeSinceStart = true; queue.push({ kind: "user", source: "terminal", text: line }); }
-    if (busy || pipeTurnOpen(state)) console.log(`(queued — ${queue.length} waiting)`);
-    void processQueue(state).then(() => { if (!shuttingDown) rl.prompt(); });
+    const item: QueueItem = { kind: line.startsWith("/") ? "command" : "user", source: "terminal", text: line, personTimes: [personTime()], selfKind: line.startsWith("[gateway:silent]") ? "silent" : undefined };
+    if (item.kind === "user") personSpokeSinceStart = true;
+    if (item.kind === "command") {
+      const preempt = (busy || pipeTurnOpen(state)) ? preemptiveExitCommand(item.text, "terminal") : null;
+      if (preempt) {
+        triggerPreemptiveExit(state, preempt, canonicalCommand(item.text.trim().split(/\s+/)[0] ?? ""), "terminal");
+        return;
+      }
+      noteAgyQueuedHead(state, item.text);
+    }
+    queue.push(item);
+    const wasBusy = busy || pipeTurnOpen(state);
+    void processQueue(state).then(() => {
+      if (wasBusy && item.kind === "user" && queue.includes(item) && !steeringInFlight && !canDrainUser(state)) {
+        console.log(`(queued — ${queuedMessageCount(queue)} waiting)`);
+      }
+      if (!shuttingDown) rl.prompt();
+    });
   });
   rl.on("close", () => {
     liveReadline = null;

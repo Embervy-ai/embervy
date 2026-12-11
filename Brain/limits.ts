@@ -18,9 +18,11 @@ export interface LimitOverage {
   disabled_reason?: string;
   reported_at: number;
 }
-interface AccountLimits { windows: LimitWindow[]; overage?: LimitOverage }
+interface AccountLimits { windows: LimitWindow[]; overage?: LimitOverage; checked_at?: number }
 export interface LimitsSnapshot {
   account: string | null;
+  checked_at: number | null;
+  checked_age_seconds: number | null;
   windows: (LimitWindow & { age_seconds: number })[];
   overage?: LimitOverage & { age_seconds: number };
 }
@@ -62,6 +64,7 @@ export class LimitsStore {
   private accounts: Record<string, AccountLimits> = Object.create(null);
   private loaded = false;
   private announced = new Map<string, number>();
+  private savedChecks = new Map<string, number>();
   constructor(private readonly file: string, private readonly options: {
     now?: () => number;
     log?: (event: Record<string, unknown>) => void;
@@ -89,7 +92,11 @@ export class LimitsStore {
           this.announced.set(`${key}:${w.name}`, w.utilization);
         }
         const overage = this.readOverage(raw.overage);
-        if (windows.length || overage) this.accounts[key] = { windows, ...(overage ? { overage } : {}) };
+        const checked_at = epoch(raw.checked_at) ? raw.checked_at : undefined;
+        if (windows.length || overage || checked_at !== undefined) {
+          this.accounts[key] = { windows, ...(overage ? { overage } : {}), ...(checked_at !== undefined ? { checked_at } : {}) };
+          if (checked_at !== undefined) this.savedChecks.set(key, checked_at);
+        }
       }
     } catch { /* Optional telemetry must not prevent a turn or startup. */ }
   }
@@ -104,8 +111,13 @@ export class LimitsStore {
   }
 
   private save(): void {
-    try { writeLimitsFile(this.file, JSON.stringify({ version: 1, accounts: this.accounts }) + "\n"); }
-    catch { /* Keep the in-memory observation when storage is unavailable. */ }
+    try {
+      writeLimitsFile(this.file, JSON.stringify({ version: 1, accounts: this.accounts }) + "\n");
+      // Every replacement persists all accounts, including checks coalesced in memory.
+      for (const [key, current] of Object.entries(this.accounts)) {
+        if (current.checked_at !== undefined) this.savedChecks.set(key, current.checked_at);
+      }
+    } catch { /* Keep the in-memory observation when storage is unavailable. */ }
   }
 
   private emit(account: string | null, windows: LimitWindow[]): void {
@@ -128,11 +140,24 @@ export class LimitsStore {
     if (changed.length) { this.save(); this.emit(account, changed); }
   }
 
+  /** Called only for a successful, uninterrupted official Claude CLI turn. */
+  check(account: string | null): void {
+    this.load();
+    const key = keyOf(account), now = this.now();
+    if (!validName(key) || !epoch(now)) return;
+    const current = this.accounts[key] ??= { windows: [] };
+    current.checked_at = now;
+    this.expire(account, now);
+    const saved = this.savedChecks.get(key);
+    if (saved === undefined || now - saved >= 60) this.save();
+  }
+
   observe(account: string | null, info: unknown, model: string): void {
     this.load();
     const key = keyOf(account);
     if (!validName(key) || !label(model)) return;
     const now = this.now();
+    if (!epoch(now)) return;
     this.expire(account, now);
     if (!object(info)) return;
     const current = this.accounts[key] ?? { windows: [] };
@@ -159,7 +184,7 @@ export class LimitsStore {
       current.overage = { ...current.overage, ...overage };
       accepted = true;
     }
-    if (accepted) { this.accounts[key] = current; this.save(); this.emit(account, changed); }
+    if (accepted) { current.checked_at = now; this.accounts[key] = current; this.save(); this.emit(account, changed); }
   }
 
   snapshot(account: string | null): LimitsSnapshot | null {
@@ -169,7 +194,9 @@ export class LimitsStore {
     const current = this.accounts[keyOf(account)];
     if (!current) return null;
     const age = (time: number) => Math.max(0, Math.floor(now - time));
-    return { account, windows: current.windows.map((w) => ({ ...w, age_seconds: age(w.reported_at) })),
+    return { account, checked_at: current.checked_at ?? null,
+      checked_age_seconds: current.checked_at === undefined ? null : age(current.checked_at),
+      windows: current.windows.map((w) => ({ ...w, age_seconds: age(w.reported_at) })),
       ...(current.overage ? { overage: { ...current.overage, age_seconds: age(current.overage.reported_at) } } : {}) };
   }
 }
@@ -182,21 +209,26 @@ function ageText(seconds: number): string {
 
 export function formatLimitsStatus(snapshot: LimitsSnapshot | null, timeZone?: string): string | null {
   if (!snapshot) return null;
+  const freshness = (reported: number, age: number) => snapshot.checked_at != null && snapshot.checked_age_seconds != null && snapshot.checked_at > reported
+    ? `checked ${ageText(snapshot.checked_age_seconds)}` : ageText(age);
   if (!snapshot.windows.length) {
     const overage = snapshot.overage;
     if (!overage) return null;
     const active = overage.is_using_overage === undefined ? "unknown" : overage.is_using_overage ? "active" : "inactive";
-    return `limits: overage ${active}${overage.status ? ` · ${overage.status}` : ""}${overage.is_using_overage === false && overage.disabled_reason ? ` · ${overage.disabled_reason}` : ""} (${ageText(overage.age_seconds)})`;
+    return `limits: overage ${active}${overage.status ? ` · ${overage.status}` : ""}${overage.is_using_overage === false && overage.disabled_reason ? ` · ${overage.disabled_reason}` : ""} (${freshness(overage.reported_at, overage.age_seconds)})`;
   }
   const resetTime = new Intl.DateTimeFormat("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone });
-  const groups = new Map<string, { labels: string[]; reset: string; age: number }>();
+  const groups = new Map<string, { labels: string[]; reset: string; age: string }>();
   for (const w of snapshot.windows) {
     const name = w.name === "seven_day" ? "week" : w.name === "five_hour" ? "5h" : w.name;
-    const key = `${w.resets_at}:${w.age_seconds}`;
-    const group = groups.get(key) ?? { labels: [], reset: resetTime.format(new Date(w.resets_at * 1000)).replace(",", ""), age: w.age_seconds };
+    const age = freshness(w.reported_at, w.age_seconds);
+    const seconds = snapshot.checked_at != null && snapshot.checked_at > w.reported_at
+      ? snapshot.checked_age_seconds : w.age_seconds;
+    const key = `${w.resets_at}:${seconds}:${age}`;
+    const group = groups.get(key) ?? { labels: [], reset: resetTime.format(new Date(w.resets_at * 1000)).replace(",", ""), age };
     group.labels.push(`${name} ${Math.round(w.utilization * 100)}%${w.exceeded ? " (exceeded)" : ""}${w.reset ? " (reset)" : ""}`);
     groups.set(key, group);
   }
-  // Shared timestamps can be compacted, but an older window must keep its own age.
-  return "limits: " + [...groups.values()].map((g) => `${g.labels.join(" · ")} · resets ${g.reset} (${ageText(g.age)})`).join(" · ");
+  // Compact matching freshness labels without losing a newer window report.
+  return "limits: " + [...groups.values()].map((g) => `${g.labels.join(" · ")} · resets ${g.reset} (${g.age})`).join(" · ");
 }

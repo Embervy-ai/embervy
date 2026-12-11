@@ -108,8 +108,9 @@ export function shapeBrainHeads(raw: unknown, labels: { otherFamily?: string; no
   const r = raw as Record<string, any>;
   const cur = r.current && typeof r.current === "object" ? r.current : null;
   const curHead = str(cur?.head, 20);
-  const curModel = str(cur?.model, 90);
-  if (!curHead || !curModel || !Array.isArray(r.heads)) return null;
+  if (!curHead || !Array.isArray(r.heads)) return null;
+  if (cur?.model !== undefined && cur?.model !== null && typeof cur.model !== "string") return null;
+  const curModel = str(cur?.model, 90) ?? "";
   const otherFamily = labels.otherFamily ?? OTHER_FAMILY;
 
   const heads: MenuHead[] = [];
@@ -134,7 +135,7 @@ export function shapeBrainHeads(raw: unknown, labels: { otherFamily?: string; no
       const aliases = idList(m?.aliases);
       const rank = (value: string): number => id === value ? 0 : m?.resolvedModel === value ? 1 : aliases.includes(value) ? 2 : Infinity;
       // Exact matches outrank window fallback; equal ranks keep catalog order.
-      const matchRank = isCurrentHead ? Math.min(rank(curModel), bareModel === null ? Infinity : 3 + rank(bareModel)) : Infinity;
+      const matchRank = isCurrentHead && curModel ? Math.min(rank(curModel), bareModel === null ? Infinity : 3 + rank(bareModel)) : Infinity;
       if (matchRank < currentRank) {
         currentIndex = models.length;
         currentRank = matchRank;
@@ -169,7 +170,7 @@ export function shapeBrainHeads(raw: unknown, labels: { otherFamily?: string; no
   }
 
   const head = heads.find((h) => h.current);
-  let modelLabel = curModel;
+  let modelLabel = curModel || "default";
   let family: string | null = null;
   for (const f of head?.families ?? []) {
     const hit = f.models.find((m) => m.current);

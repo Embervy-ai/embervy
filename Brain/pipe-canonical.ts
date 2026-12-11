@@ -76,6 +76,15 @@ export class ToolRecordPolicy {
   }
 
   record<T extends Record<string, any>>(message: T): T {
+    if (isThinkingRecord(message) && typeof message.thinking === "string") {
+      // Keep numeric omission notices, but never trust a marker in provider text as proof of sanitation.
+      const notice = message.thinking.match(/\n?\[\d+ characters omitted(?: after turn thought limit)?\.\]$/)?.[0] ?? "";
+      const body = notice ? message.thinking.slice(0, -notice.length) : message.thinking;
+      let thinking = sanitizeLogText(String(this.diagnostic(body)));
+      // ACP budgets were applied before this disk policy. A replacement must not expand them.
+      if (message.origin === "agy_pipe") thinking = characterPrefix(thinking, characterCount(body));
+      return { ...message, thinking: thinking + notice };
+    }
     if (!this.rules.length) return message;
     let out = message;
     if (Array.isArray(message.tool_calls)) {
@@ -99,7 +108,11 @@ export class ToolRecordPolicy {
   }
 }
 
+import { stoppedTool } from "./flag-hold";
+import { characterCount, characterPrefix, sanitizeLogText } from "./live-view";
+
 export interface CanonicalAssistantEvent {
+  provider_message?: string;
   role: "assistant";
   content: string | null;
   tool_calls: Array<{
@@ -110,6 +123,8 @@ export interface CanonicalAssistantEvent {
 }
 
 export interface CanonicalToolEvent {
+  is_error?: boolean;
+  provider_stopped?: boolean;
   role: "tool";
   tool_call_id: string;
   content: unknown;
@@ -123,7 +138,20 @@ export interface CanonicalProsaEvent {
   intermediate: true;
 }
 
-export type CanonicalPipeRecord = CanonicalPipeEvent | CanonicalProsaEvent;
+/** Display-only thoughts: never speech, model history, bridge or archive material. */
+export interface CanonicalThinkingEvent {
+  role: "assistant";
+  content: null;
+  thinking: string;
+  non_spoken: true;
+  intermediate: true;
+}
+
+export function isThinkingRecord(record: unknown): boolean {
+  return !!record && typeof record === "object" && (record as any).non_spoken === true;
+}
+
+export type CanonicalPipeRecord = CanonicalPipeEvent | CanonicalProsaEvent | CanonicalThinkingEvent;
 
 function contentBlocks(event: any): any[] {
   const content = event?.message?.content ?? event?.content;
@@ -160,6 +188,8 @@ function toolEventsForResults(blocks: any[]): CanonicalToolEvent[] {
       role: "tool" as const,
       tool_call_id: String(block.tool_use_id ?? ""),
       content: block.content,
+      ...(block.is_error === true ? { is_error: true } : {}),
+      ...(stoppedTool(block.content, block.is_error === true) ? { provider_stopped: true } : {}),
     }));
 }
 
@@ -168,7 +198,7 @@ export function pipeEventToCanonicalEvents(event: any): CanonicalPipeEvent[] {
 
   if (event.type === "assistant") {
     const assistant = assistantEventForToolUses(contentBlocks(event));
-    return assistant ? [assistant] : [];
+    return assistant ? [{ ...assistant, ...(event.message?.id ? { provider_message: event.message.id } : {}) }] : [];
   }
 
   if (event.type === "user") {
@@ -203,9 +233,10 @@ export function createCanonicalPipeForwarder(
   sink: (evt: CanonicalPipeRecord) => void,
 ): { observe(event: any): void } {
   let pendingProsa: string | null = null;
+  let pendingMessage: string | undefined;
   const flush = (): void => {
     if (pendingProsa !== null) {
-      sink({ role: "assistant", content: pendingProsa, intermediate: true });
+      sink({ role: "assistant", content: pendingProsa, intermediate: true, ...(pendingMessage ? { provider_message: pendingMessage } : {}) });
       pendingProsa = null;
     }
   };
@@ -221,7 +252,7 @@ export function createCanonicalPipeForwarder(
       }
       if (event.type === "assistant") {
         const text = assistantTextOnly(event);
-        if (text) { flush(); pendingProsa = text; }
+        if (text) { flush(); pendingProsa = text; pendingMessage = event.message?.id; }
       }
     },
   };

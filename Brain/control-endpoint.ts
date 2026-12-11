@@ -4,7 +4,7 @@ import { tr } from "./texts";
 export interface ControlEndpointDeps {
   token?: string;
   port: number;
-  handle: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text?: string; error?: string }>;
+  handle: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text?: string; error?: string; isError?: boolean }>;
   serve: (options: {
     port: number;
     hostname: string;

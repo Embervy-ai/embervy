@@ -12,7 +12,7 @@ export function houseSources(root: string): string[] {
   const tracked = git.exitCode === 0 ? git.stdout.toString().split("\0").filter(Boolean) : [];
   // An untracked copy inside some other repository lists nothing; it is walked as well.
   if (tracked.length) return tracked;
-  const skip = new Set(["node_modules", "logs", "state", "data", ".git"]);
+  const skip = new Set(["node_modules", "logs", "state", "data", ".git", ".runtime", "extensions"]);
   const walk = (dir: string): string[] => readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) return skip.has(entry.name) ? [] : walk(path);

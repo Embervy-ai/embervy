@@ -21,12 +21,46 @@ export function redactPreview(text: string, env: Record<string, string | undefin
     (line, prefix: string, name: string) => SECRET_NAME.test(name) ? prefix + REDACTED : line);
 }
 
+/** Count and clip Unicode code points without allocating an array for an unbounded input. */
+export function characterCount(text: string): number {
+  let count = 0;
+  for (const _char of text) count++;
+  return count;
+}
+export function characterPrefix(text: string, max: number): string {
+  let end = 0, count = 0;
+  for (const char of text) {
+    if (count++ >= max) break;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
+/** Shared disk/display policy. A bounded source prefix must also hide partial secret suffixes. */
+export function sanitizeLogText(text: string, sourceClipped = false): string {
+  // Normalize first: controls between secret characters must not defeat redaction.
+  text = text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+  if (sourceClipped) {
+    for (const [name, value] of Object.entries(process.env)) {
+      if (!SECRET_NAME.test(name) || !value || value.length < 8) continue;
+      for (const secret of [value, JSON.stringify(value).slice(1, -1)]) {
+        for (let n = Math.min(secret.length - 1, text.length); n >= 4; n--) {
+          if (text.endsWith(secret.slice(0, n))) { text = text.slice(0, -n) + REDACTED; break; }
+        }
+      }
+    }
+  }
+  return redactPreview(text);
+}
+
 export function toolLogPreview(value: unknown, max = 500, space?: number): string {
   // Redact string leaves before JSON escaping so assignment lines and escaped secrets still match.
   const text = typeof value === "string" ? value
     : JSON.stringify(value, (_key, item) => typeof item === "string" ? redactPreview(item) : item, space) ?? "";
   // Always redact before clipping: a boundary must not expose the start of a secret.
-  return redactPreview(text).slice(0, max);
+  return characterPrefix(redactPreview(text), max);
 }
 
 function clean(value: unknown): string {
