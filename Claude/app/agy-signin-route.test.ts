@@ -144,3 +144,37 @@ test("Gemini login installs, accepts a callback, prepares missing settings, and 
     for (const secret of [CODE, CALLBACK, "fake-oauth-token-private", "4/throw-secret-test"]) expect(captured).not.toContain(secret);
   }
 }, 20_000);
+
+
+test("Gemini sign-in start failure returns HTTP 424 with JSON error body instead of 502", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-route-fail-"));
+  const file = join(dir, "fake-fail.ts");
+  writeFileSync(file, `
+import { localRunner } from ${JSON.stringify(join(import.meta.dir, "../../shared/scripts/claude-signin.ts"))};
+localRunner.userServices = false;
+localRunner.run = async () => ({ code: 1, out: "failed" });
+`);
+  let app: Awaited<ReturnType<typeof startTestApp>> | undefined;
+  try {
+    app = await startTestApp({
+      cmd: [process.execPath, `--preload=${file}`, join(import.meta.dir, "server.ts")], cwd: dir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, EMBERVY_HOME: dir,
+        EMBERVY_HARNESS: "brain", EMBERVY_APP_DATA_DIR: join(dir, "data"),
+        BRAIN_ENV_FILE: join(dir, "brain.env"), EMBERVY_TERMINAL_PANEL: "0",
+        EMBERVY_TMUX_SESSION: "agy-route-fail-no-session",
+        APP_SESSION_SECRET: "agy-route-fail-session", INTERNAL_API_TOKEN: "agent-fail-token",
+      },
+    });
+    const res = await fetch(`${app.base}/api/brain/agy-signin/start`, {
+      method: "POST",
+      headers: { cookie: app.cookie, origin: app.base },
+    });
+    expect(res.status).toBe(424);
+    const body = await res.json() as { error?: string };
+    expect(body.error).toContain("Antigravity CLI");
+  } finally {
+    if (app) { app.proc.kill(); await app.proc.exited; }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -172,7 +172,8 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       const key = pick(env, "BRAIN_KIMI_API_KEY", "KIMI_CODE_KEY");
       const base = pick(env, "BRAIN_KIMI_BASE", "EMBERVY_KIMI_BASE") || "https://api.kimi.com/coding";
       const model = pick(env, "BRAIN_KIMI_MODEL", "EMBERVY_KIMI_MODEL") || "kimi-for-coding";
-      const window = num(env, "BRAIN_KIMI_CONTEXT", model === "kimi-for-coding" ? 1_048_576 : 262_144);
+      const kimi1m = model === "kimi-for-coding" || model === "k3" || /^k3\.1(?:-|$)/i.test(model);
+      const window = num(env, "BRAIN_KIMI_CONTEXT", kimi1m ? 1_048_576 : 262_144);
       return {
         name, transport: "pipe", pipeKind: "claude-cli", endpoint: base, apiKey: key, model, contextWindow: window,
         pipeEnv: { ...engineEnv(base, key, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },

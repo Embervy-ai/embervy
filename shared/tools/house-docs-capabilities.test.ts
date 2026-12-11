@@ -230,3 +230,38 @@ test("sense and fetch disable switches override configured inputs", () => {
   for (const name of ["Calendar in senses", "Weather", "Web fetch"]) expect(state(text, name)).toBe("off");
   expect(state(render(house()), "Web fetch")).toBe("on");
 });
+
+test("agy head with BRAIN_AGY_BUILTIN_TOOLS=allow reports Web search on unless search_web is disallowed", () => {
+  const on = render(house("brain", "", "BRAIN_HEAD=agy\nBRAIN_AGY_BIN=/bin/true\nBRAIN_AGY_BUILTIN_TOOLS=allow\nBRAIN_AGY_DISALLOWED_TOOLS=swarm,run_workflow\nBRAIN_CONTROL_TOKEN=fixture"));
+  expect(state(on, "Web search")).toBe("on");
+  const denied = render(house("brain", "", "BRAIN_HEAD=agy\nBRAIN_AGY_BIN=/bin/true\nBRAIN_AGY_BUILTIN_TOOLS=allow\nBRAIN_AGY_DISALLOWED_TOOLS=search_web\nBRAIN_CONTROL_TOKEN=fixture"));
+  expect(state(denied, "Web search")).toBe("off");
+});
+
+test("head-switch away from default head does not trigger false Cache ping or Web search CAPABILITIES warnings", () => {
+  const home = house("brain", "", "BRAIN_HEAD=claude\nBRAIN_CONTROL_TOKEN=fixture\nGLM_CODE_KEY=glm-fixture");
+  const claudeDoc = render(home);
+  expect(state(claudeDoc, "Cache ping")).toBe("on");
+  expect(state(claudeDoc, "Web search")).toBe("on");
+  writeFileSync(join(home, "CAPABILITIES.md"), claudeDoc);
+  mkdirSync(join(home, "Brain/state"), { recursive: true });
+
+  // Switch to Kimi (no Cache ping under auto): checkCapabilities stays clean.
+  writeFileSync(join(home, "Brain/state/brain-head.json"), JSON.stringify({ version: 1, head: "kimi", model: "k3.1-pro", window: 1_048_576, transport: "pipe" }));
+  expect(docs.checkCapabilitiesFile(home)).toEqual([]);
+
+  // Switch to GLM without any search key (Cache ping off, Web search off): still no false alarm.
+  writeFileSync(join(home, "Brain/brain.env"), "BRAIN_HEAD=claude\nBRAIN_CONTROL_TOKEN=fixture\n");
+  writeFileSync(join(home, "Brain/state/brain-head.json"), JSON.stringify({ version: 1, head: "glm", model: "glm-5.2[1m]", window: 1_000_000, transport: "pipe" }));
+  expect(docs.checkCapabilitiesFile(home)).toEqual([]);
+
+  // Explicitly turning Cache ping off in brain.env MUST still warn against the stale "on" document.
+  writeFileSync(join(home, "Brain/brain.env"), "BRAIN_HEAD=claude\nBRAIN_CONTROL_TOKEN=fixture\nBRAIN_CACHE_PING=off\n");
+  expect(docs.checkCapabilitiesFile(home)).toContain("Cache ping: document says on, now off");
+});
+
+test("agy head without BRAIN_AGY_SELF_TURNS=on reports Cache ping off", () => {
+  const text = render(house("brain", "", "BRAIN_HEAD=agy\nBRAIN_AGY_BIN=/bin/true\nBRAIN_AGY_BUILTIN_TOOLS=allow\nBRAIN_CONTROL_TOKEN=fixture"));
+  expect(state(text, "Cache ping")).toBe("off");
+  expect(state(text, "Web search")).toBe("on");
+});

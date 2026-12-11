@@ -1630,12 +1630,13 @@ app.post("/api/brain/claude-signin/start", async (c) => {
     if (!needsClaudeLogin(expired, already.signedIn)) return c.json({ ok: true, already: true });
     claudeAttempt = null;
     const started = await startClaudeSignIn(localRunner, { configDir });
-    if (!started.ok) return c.json({ error: claudeSignInError(started.error) }, 502);
+    // 424 instead of 502 so Cloudflare Tunnel preserves the JSON error body.
+    if (!started.ok) return c.json({ error: claudeSignInError(started.error) }, 424);
     // Pin the profile to this login; a later head change cannot redirect the code.
     claudeAttempt = { configDir, at: Date.now() };
     return c.json({ ok: true, url: started.url });
   } catch {
-    return c.json({ error: S("claudeAuth.error.startFailed") }, 502);
+    return c.json({ error: S("claudeAuth.error.startFailed") }, 424);
   } finally { claudeSignInBusy = false; }
 });
 app.post("/api/brain/claude-signin/code", async (c) => {
@@ -1653,7 +1654,7 @@ app.post("/api/brain/claude-signin/code", async (c) => {
   } catch {
     // Never forward exception text: a spawn error can include the pasted code.
     claudeAttempt = null;
-    return c.json({ error: S("claudeAuth.error.finishFailed") }, 502);
+    return c.json({ error: S("claudeAuth.error.finishFailed") }, 424);
   } finally { claudeSignInBusy = false; }
 });
 
@@ -1662,7 +1663,8 @@ function headKeyError(c: any, error: unknown) {
   switch (code) {
     case "invalid": return c.json({ ok: false, error: S("brainMenu.key.error.invalid") }, 400);
     case "rejected": return c.json({ ok: false, error: S("brainMenu.key.error.rejected") }, 400);
-    case "unchecked": return c.json({ ok: false, error: S("brainMenu.key.error.unchecked") }, 502);
+    // 424 instead of 502 so Cloudflare Tunnel preserves the JSON error body.
+    case "unchecked": return c.json({ ok: false, error: S("brainMenu.key.error.unchecked") }, 424);
     default: return c.json({ ok: false, error: S("brainMenu.key.error.storage") }, 500);
   }
 }
@@ -1716,10 +1718,16 @@ app.post("/api/brain/agy-signin/start", async (c) => {
       return c.json({ ok: true, already: true });
     }
     const started = await startAgySignIn(localRunner, { ...settings, installIfMissing: true });
-    if (!started.ok) return c.json({ error: "Could not start Gemini sign-in. Request a new link." }, 502);
+    // 424 instead of 502 so Cloudflare Tunnel preserves the JSON error body.
+    if (!started.ok) {
+      const msg = started.error === "installFailed"
+        ? "Could not install Antigravity CLI on this server."
+        : "Could not start Gemini sign-in. Request a new link.";
+      return c.json({ error: msg }, 424);
+    }
     agyAttempt = { bin: started.bin, geminiDir: settings.geminiDir, appDataDir: settings.appDataDir, at: Date.now() };
     return c.json({ ok: true, url: started.url });
-  } catch { return c.json({ error: "Could not prepare Gemini sign-in" }, 502); }
+  } catch { return c.json({ error: "Could not prepare Gemini sign-in" }, 424); }
   finally { agySignInBusy = false; }
 });
 app.post("/api/brain/agy-signin/code", async (c) => {
@@ -1742,7 +1750,7 @@ app.post("/api/brain/agy-signin/code", async (c) => {
   } catch {
     // Neither runner exceptions nor submitted credentials belong in responses or logs.
     agyAttempt = null;
-    return c.json({ error: "Could not complete Gemini sign-in" }, 502);
+    return c.json({ error: "Could not complete Gemini sign-in" }, 424);
   } finally { agySignInBusy = false; }
 });
 
@@ -1784,7 +1792,7 @@ app.post("/api/brain/chatgpt-signin/code", async (c) => {
     const authFile = waiting.authFile || currentAuthFile;
     const model = env.BRAIN_GPT_MODEL?.trim() || "gpt-5.6-sol";
     const probe = await probeChatGpt(tokens, model);
-    if (!probe.ok && !(tokens.client_id && !tokens.plan_usage_enabled)) return c.json({ error: probe.detail }, 502);
+    if (!probe.ok && !(tokens.client_id && !tokens.plan_usage_enabled)) return c.json({ error: probe.detail }, 424);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     await withCredentialLock(authFile, () => writePrivateText(authFile, chatgptAuthJson(tokens)));
     if (!probe.ok) {

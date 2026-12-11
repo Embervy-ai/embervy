@@ -94,7 +94,7 @@ import {
   birthRebuildNeeded, bridgeCapBytes, CACHE_PING_ORIGIN, captureJumpIfForeign, clipBridge, finishWakeBridge, fitBirthMaterial, isCachePingRecord, markOwnBridge, numberLine, SCHEDULED_SPEAKER, tailWholeTurns, writeWakeBridgeSync,
   type BridgeMode, type CutInfo, type WakeBridgeConfig, type WakeBuilt,
 } from "./wake-bridge";
-import { mergeDisallowedTools, pipeWebWiring, runWebTool, WEB_TOOL_NAMES, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type WebToolPlan } from "./web-tools";
+import { mergeDisallowedTools, pipeWebWiring, runWebTool, WEB_TOOL_NAMES, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type WebConfig, type WebToolPlan } from "./web-tools";
 import { adapterCacheKey, adapterKnobMismatches, adapterPlanFromUnit, adapterUnitArgs, adapterUnitName, assessAdapter, createAdapterGate, ensureGptAdapterReady, gptAdapterContract, headStateCommit, snapshotFileBytes, headStateFor, isGptConnectionFailure, LEGACY_ADAPTER, loadHeadState, prepareMove, type AdapterContract, type AdapterPaths, type AdapterProbe, type AdapterStartPlan, type AdapterUnitSnapshot, type HeadState, type HeadStateCommit } from "./move";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -186,6 +186,7 @@ const WRITE_BACKUP_DIR = process.env.BRAIN_WORKSPACE_BACKUP_DIR ?? join(HERE, "b
 const SELF_FILE = process.env.BRAIN_SELF_FILE ?? join(HERE, "self.md");
 const USER_FILE = process.env.BRAIN_USER_FILE ?? join(HERE, "user.md");
 export const WEB = webConfigFromEnv(process.env, HERE);
+export function webConfigForHead(headName?: string): WebConfig { return webConfigFromEnv(headEnvironment(), HERE, headName); }
 const BRIDGE_FILE = process.env.BRAIN_BRIDGE_FILE ?? join(LOG_DIR, "bridge.md");
 // Fresh tool context is opt-in so the normal bridge contains only cleaned turns.
 export const FRESH_CHARS_DEFAULT = 0;
@@ -3290,7 +3291,7 @@ async function stopPipe(state: RuntimeState, reason: string): Promise<void> {
 }
 
 export function headWebPlan(head: HeadSpec): WebToolPlan {
-  return webToolPlan(head, WEB, Boolean(CONTROL_TOKEN));
+  return webToolPlan(head, webConfigForHead(head.name), Boolean(CONTROL_TOKEN));
 }
 
 function brainMcpConfigPath(): string {
@@ -3420,8 +3421,9 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
   if (!agy && permissionMode === "app" && !CONTROL_TOKEN) logEvent({ type: "pipe_permission_fallback", reason: "BRAIN_CONTROL_TOKEN missing — approval cards need the control endpoint; prompts are denied instead" });
   // Claude Code's own web tools work on Anthropic and through the ChatGPT
   // adapter; on other engines Brain's pair comes in through brain-mcp.ts.
-  const webPlan = headWebPlan(head);
-  const web = pipeWebWiring(webPlan, WEB);
+  const webCfg = webConfigForHead(head.name);
+  const webPlan = webToolPlan(head, webCfg, Boolean(CONTROL_TOKEN));
+  const web = pipeWebWiring(webPlan, webCfg);
   logEvent({ type: "web_tools_plan", head: head.name, via: webPlan.via, tools: webPlan.tools, disallowed: webPlan.disallowNative, note: webPlan.note });
   const pipeLiveSource = `pipe:${state.pipeBirths}`;
   forgetPendingTasks("pipe:");
@@ -5857,7 +5859,7 @@ export async function handleControlTool(state: RuntimeState, name: string, args:
   }
   if (name === "status") return { ok: true, text: statusText(state) };
   if (WEB_TOOL_NAMES.has(name)) {
-    const text = await runWebTool(WEB, name, args ?? {}, { fetch: deadlineFetch });
+    const text = await runWebTool(webConfigForHead(currentHead(state).name), name, args ?? {}, { fetch: deadlineFetch });
     return text.startsWith("error:") ? { ok: false, error: text.slice("error:".length).trim() } : { ok: true, text };
   }
   if (name === "effort") {

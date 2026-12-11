@@ -92,3 +92,16 @@ test("Kimi is the Anthropic-compatible coding pipe, not the OpenAI API transport
   expect(head.pipeEnv.ANTHROPIC_AUTH_TOKEN === head.apiKey).toBe(true);
   expect(pipeUnsetEnv(head)).toContain("ANTHROPIC_API_KEY");
 });
+
+test("Kimi k3.1-pro, k3.1-pro-highspeed and k3 default to 1M context while 256k models stay at 262144", () => {
+  for (const model of ["kimi-for-coding", "k3", "k3.1-pro", "k3.1-pro-highspeed"]) {
+    const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: model });
+    expect(head.contextWindow).toBe(1_048_576);
+    expect(head.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1048576");
+  }
+  for (const model of ["k3-256k", "kimi-for-coding-highspeed"]) {
+    const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: model });
+    expect(head.contextWindow).toBe(262_144);
+    expect(head.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
+  }
+});

@@ -81,7 +81,7 @@ describe("Gemini route callbacks without server dependencies", () => {
     const failed = routeHarness({ finishError: true });
     await failed.call("start");
     const response = await failed.call("code", { code: CODE });
-    expect(response.status).toBe(502);
+    expect(response.status).toBe(424);
     expect(JSON.stringify(response)).not.toContain(CODE);
     expect(failed.text()).not.toContain("BRAIN_AGY_BIN");
   });
@@ -204,7 +204,12 @@ describe("binary discovery and installation", () => {
     const { t, calls } = runner({ bin: null });
     expect(await ensureAgyInstalled(t)).toEqual({ ok: true, bin: BIN });
     const install = calls.find(c => c.cmd.join(" ").includes("curl -fsSL"))!;
-    expect(install.cmd).toEqual(["bash", "-o", "pipefail", "-c", `curl -fsSL ${AGY_INSTALL_URL} | sh`]);
+    expect(install.cmd[0]).toBe("bash");
+  expect(install.cmd[1]).toBe("-o");
+  expect(install.cmd[2]).toBe("pipefail");
+  expect(install.cmd[3]).toBe("-c");
+  expect(install.cmd[4]).toContain('HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"');
+  expect(install.cmd[4]).toContain(`curl -fsSL ${AGY_INSTALL_URL} | sh`);
     expect(install.opts?.timeoutMs).toBe(120_000);
     expect(calls.at(-1)!.cmd.join(" ")).toContain("test -x");
   });
@@ -232,7 +237,7 @@ describe("private login session", () => {
     expect(login[2]).toMatch(/^embervy-login/);
     expect(login).toContain(AGY_LOGIN_SESSION);
     expect(login.join(" ")).toContain("-x 400 -y 50");
-    expect(login.at(-1)).toBe(`'${BIN}' acp --gemini-dir '.custom' --app-data-dir 'data' --login; sleep 900`);
+    expect(login.at(-1)).toContain(`'${BIN}' acp --gemini-dir '.custom' --app-data-dir 'data' --login; sleep 900`);
   });
   test("sandbox user manager launch doubles dollars at the second expansion boundary", async () => {
     const { t, calls } = runner({ userServices: true, bin: "/home/test/$bin/agy" });

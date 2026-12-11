@@ -8,8 +8,8 @@ import { ownerHandbookTemplate, sandboxSection, sandboxEmergencyAccess } from ".
 import { parseEnv } from "../scripts/env-file";
 import { roomConfigsFromEnv } from "../../Claude/app/room-door";
 import { peerConfigsFromEnv } from "../../Claude/app/peer-door";
-import { webConfigFromEnv, webToolPlan } from "../../Brain/web-tools";
-import { resolveHeadChoice } from "../../Brain/heads";
+import { agyBuiltinSearchEnabled, webConfigFromEnv, webToolPlan } from "../../Brain/web-tools";
+import { isNativeClaudePipe, resolveHeadChoice } from "../../Brain/heads";
 import { validateHeadState } from "../../Brain/move";
 import HANDBOOK_TEMPLATE from "./house-docs/HANDBOOK.md" with { type: "text" };
 import { HOME_DIR, VAR_DIR } from "../scripts/legacy-names";
@@ -171,6 +171,7 @@ export interface Capability {
   enabled: boolean;
   switch: string;
   runtime?: Harness;
+  headDependent?: boolean;
 }
 export const CAPABILITIES_HEADER = "# What this house can do\n\nThis list shows what this house can do and where each ability is switched on or off. You can read and change the code and the settings; changes to the approval settings ask your person first. When you add, change or switch off an ability, update this list.";
 
@@ -199,8 +200,8 @@ export function capabilityFacts(config: CapabilityConfig): Capability[] {
   };
   const app = (keys: string) => inFiles(keys, [".env", "Claude/app/.env"]);
   const own = (keys: string) => inFiles(keys, ["Brain/brain.env"]);
-  const add = (name: string, description: string, enabled: boolean, location: string, runtime?: Harness) =>
-    entries.push({ name, description, enabled, switch: location, ...(runtime ? { runtime } : {}) });
+  const add = (name: string, description: string, enabled: boolean, location: string, runtime?: Harness, headDependent?: boolean) =>
+    entries.push({ name, description, enabled, switch: location, ...(runtime ? { runtime } : {}), ...(headDependent ? { headDependent: true } : {}) });
   add("Browser", "Browse interactive web pages", env.EMBERVY_BROWSER === "1" || (b && !!brain.BRAIN_BROWSER_COMMAND),
     app("EMBERVY_BROWSER") + (b ? "; " + own("BRAIN_BROWSER_COMMAND") : ""));
   add("Hearing", "Hear words and sounds", !!env.EMBERVY_HEAR_URL, app("EMBERVY_HEAR_URL"));
@@ -216,28 +217,52 @@ export function capabilityFacts(config: CapabilityConfig): Capability[] {
   add("House doctor", "Check house configuration health", true, "always on");
   if (b) {
     const checked = validateHeadState(config.headState);
+    const defaultHead = resolveHeadChoice(brain.BRAIN_HEAD ?? "api", { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0" });
     const head = checked.ok ? resolveHeadChoice(checked.value.head, { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0" }, {
       model: checked.value.model, contextWindow: checked.value.window, transport: checked.value.transport,
-    }) : resolveHeadChoice(brain.BRAIN_HEAD ?? "api", { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0" });
+    }) : defaultHead;
+    const switchedHead = checked.ok && checked.value.head !== defaultHead.name;
     const sense = (brain.BRAIN_SENSE ?? "on").toLowerCase() !== "off";
     const control = !!brain.BRAIN_CONTROL_TOKEN;
-    const web = webToolPlan(head, webConfigFromEnv({ ...brain, BRAIN_WEB_BROWSER: "off" }, ""), control);
+    const searchForHead = (target: typeof head) => {
+      const plan = webToolPlan(target, webConfigFromEnv({ ...brain, BRAIN_WEB_BROWSER: "off" }, "", target.name), control, brain);
+      const targetDenyKey = `BRAIN_${target.name.toUpperCase()}_DISALLOWED_TOOLS`;
+      const targetDenied = new Set((brain[targetDenyKey]?.trim() || brain.BRAIN_DISALLOWED_TOOLS?.trim() || "").split(",").map(tool => tool.trim()));
+      const targetAgySearch = agyBuiltinSearchEnabled(target, brain);
+      return {
+        plan,
+        denyKey: targetDenyKey,
+        denied: targetDenied,
+        agySearch: targetAgySearch,
+        enabled: (plan.via === "native" && !targetDenied.has("WebSearch")) || targetAgySearch || plan.tools.includes("web_search"),
+      };
+    };
+    const activeSearch = searchForHead(head);
+    const web = activeSearch.plan;
     const native = web.via === "native";
+    const agySearch = activeSearch.agySearch;
     const pipe = head.transport === "pipe";
-    const denyKey = `BRAIN_${head.name.toUpperCase()}_DISALLOWED_TOOLS`;
-    const denied = new Set((brain[denyKey]?.trim() || brain.BRAIN_DISALLOWED_TOOLS?.trim() || "").split(",").map(tool => tool.trim()));
+    const denyKey = activeSearch.denyKey;
+    const denied = activeSearch.denied;
     const nativeSwitch = own(`BRAIN_DISALLOWED_TOOLS, ${denyKey}`) + "; native head tools";
     const cache = (brain.BRAIN_CACHE_PING ?? "auto").toLowerCase();
+    const agySelfTurns = brain.BRAIN_AGY_SELF_TURNS === "on";
+    const cacheForHead = (target: typeof head) => target.pipeKind === "agy" && !agySelfTurns
+      ? false
+      : cache === "on" || (cache !== "off" && isNativeClaudePipe(target));
+    const cacheEnabled = cacheForHead(head);
+    const searchHeadDependent = switchedHead && activeSearch.enabled !== searchForHead(defaultHead).enabled;
+    const cacheHeadDependent = switchedHead && cacheEnabled !== cacheForHead(defaultHead);
     add("Pins", "Keep important context visible", true, "always on", harness);
     add("Timed reminder", "Wake for due reminders", brain.BRAIN_REMINDERS_COLLECT === "1" && !!(brain.BRAIN_MEMORY_URL && brain.BRAIN_MEMORY_API_KEY) && brain.BRAIN_REMINDERS_PENDING !== "",
       own("BRAIN_REMINDERS_COLLECT, BRAIN_MEMORY_URL, BRAIN_MEMORY_API_KEY, BRAIN_REMINDERS_PENDING, BRAIN_REMINDERS_ESCALATE_MIN"), harness);
     add("Calendar in senses", "Notice upcoming calendar entries", sense && !!(brain.BRAIN_CALENDAR_FILE || brain.BRAIN_CALENDAR_EXTERNAL_FILE), own("BRAIN_SENSE, BRAIN_CALENDAR_FILE, BRAIN_CALENDAR_EXTERNAL_FILE"), harness);
     add("Weather", "Sense local weather conditions", sense && !!brain.BRAIN_WEATHER_URL, own("BRAIN_SENSE, BRAIN_WEATHER_URL"), harness);
-    add("Web search", "Search public web pages", (native && !denied.has("WebSearch")) || web.tools.includes("web_search"),
-      native ? nativeSwitch : own("BRAIN_WEB_SEARCH_BACKEND, BRAIN_WEB_SEARCH_API_KEY, BRAIN_WEB_SEARCH_ENDPOINT, BRAIN_CONTROL_TOKEN"), harness);
+    add("Web search", "Search public web pages", activeSearch.enabled,
+      native ? nativeSwitch : agySearch ? own("BRAIN_AGY_BUILTIN_TOOLS, BRAIN_AGY_DISALLOWED_TOOLS") + "; native head tools" : own("BRAIN_WEB_SEARCH_BACKEND, BRAIN_WEB_SEARCH_API_KEY, BRAIN_WEB_SEARCH_ENDPOINT, BRAIN_CONTROL_TOKEN"), harness, searchHeadDependent);
     add("Web fetch", "Read public web pages", web.tools.includes("web_fetch") || (pipe && !denied.has("WebFetch")),
       native ? nativeSwitch : own("BRAIN_WEB_FETCH, BRAIN_CONTROL_TOKEN") + (pipe ? "; " + nativeSwitch : ""), harness);
-    add("Cache ping", "Keep prompt cache warm", cache === "on" || (cache !== "off" && pipe && !head.pipeEnv.ANTHROPIC_BASE_URL), own("BRAIN_CACHE_PING, BRAIN_CACHE_PING_MINUTES, BRAIN_HEAD, BRAIN_HEAD_FILE") + (config.headFile && config.settingsFiles?.includes(config.headFile) ? `; saved head in ${config.headFile}` : ""), harness);
+    add("Cache ping", "Keep prompt cache warm", cacheEnabled, own("BRAIN_CACHE_PING, BRAIN_CACHE_PING_MINUTES, BRAIN_HEAD, BRAIN_HEAD_FILE") + (config.headFile && config.settingsFiles?.includes(config.headFile) ? `; saved head in ${config.headFile}` : ""), harness, cacheHeadDependent);
     add("Head and model switching", "Change head and model", true, "always on", harness);
     add("Effort", "Adjust model reasoning effort", true, "always on", harness);
     const cards = brain.BRAIN_APPROVAL_SETTINGS ? config.approvalLevel !== "none"
@@ -282,6 +307,7 @@ export function checkCapabilities(text: string, f: Pick<HouseFacts, "capabilitie
     const states = named.get(c.name.toLowerCase());
     const now = c.enabled ? "on" : "off", opposite = c.enabled ? "off" : "on";
     if (!states) return [`${c.name}: missing ability`];
+    if (c.headDependent) return [];
     return states.has(opposite) ? [`${c.name}: document says ${opposite}, now ${now}`] : [];
   });
 }

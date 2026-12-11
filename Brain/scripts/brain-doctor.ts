@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { gptAdapterPort, validAdapterCacheKey } from "../heads";
 import { loadHeadState } from "../move";
-import { webConfigFromEnv, webToolPlan } from "../web-tools";
+import { agyBuiltinSearchEnabled, webConfigFromEnv, webToolPlan } from "../web-tools";
 import { tr } from "../texts";
 import { readPendingUploads } from "../pending-uploads";
 
@@ -54,13 +54,11 @@ export function doctor(env: Env, busProbe: (env: Env) => boolean = systemBusAvai
   let bus = false;
   try { bus = busProbe(env); } catch { /* missing executable/system bus */ }
   check("system-bus", bus, ["systemctl", ...systemBusArgs(env)].join(" "));
-  const web = webConfigFromEnv(env, ROOT);
-  const plan = webToolPlan(head, web, Boolean(env.BRAIN_CONTROL_TOKEN));
-  const agyDisallowed = (env.BRAIN_AGY_DISALLOWED_TOOLS || "").split(",").map((x) => x.trim()).filter(Boolean);
-  const agyBuiltInSearch = head.pipeKind === "agy" && env.BRAIN_AGY_BUILTIN_TOOLS === "allow" && !agyDisallowed.includes("search_web");
+  const web = webConfigFromEnv(env, ROOT, head.name);
+  const plan = webToolPlan(head, web, Boolean(env.BRAIN_CONTROL_TOKEN), env);
+  const agyBuiltInSearch = agyBuiltinSearchEnabled(head, env);
   const search = plan.via === "native" || plan.tools.includes("web_search") || agyBuiltInSearch;
-  const webDetail = agyBuiltInSearch && !plan.tools.includes("web_search") ? `agy built-in search_web · ${plan.note}` : plan.note;
-  check("web-backend", true, search ? webDetail : tr`Warning: no usable search backend for this head — ${plan.note}`);
+  check("web-backend", true, search ? plan.note : tr`Warning: no usable search backend for this head — ${plan.note}`);
   return { ok: checks.every((c) => c.ok), checks };
 }
 

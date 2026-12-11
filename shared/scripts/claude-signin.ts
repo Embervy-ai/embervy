@@ -3,6 +3,7 @@
 
 import { tmuxCommand } from "./house-runtime";
 import { accessSync, constants, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { parseEnv } from "./env-file";
 
 export type ClaudeAuthState = { state: "expired" | "ok"; config_dir: string | null };
@@ -39,10 +40,22 @@ export function hasUserManager(env: NodeJS.ProcessEnv = process.env): boolean {
   } catch { return false; }
 }
 
+// System services without User= omit HOME; provide the account home so CLI installers and lookups work.
+export function localRunnerEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> | undefined {
+  if (baseEnv.HOME?.trim()) return undefined;
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value !== undefined) env[key] = value;
+  }
+  env.HOME = homedir();
+  return env;
+}
+
 export const localRunner: Runner = {
   userServices: typeof process.getuid === "function" && process.getuid() !== 0 && hasUserManager(),
   async run(cmd, opts) {
-    const p = Bun.spawn(cmd, { stdin: opts?.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin), stdout: "pipe", stderr: "pipe" });
+    const env = localRunnerEnv();
+    const p = Bun.spawn(cmd, { ...(env ? { env } : {}), stdin: opts?.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin), stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => p.kill(), opts?.timeoutMs ?? 60_000);
     const out = (await new Response(p.stdout).text()) + (await new Response(p.stderr).text());
     const code = await p.exited;

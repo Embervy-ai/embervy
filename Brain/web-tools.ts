@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "node:path";
 
 type Env = Record<string, string | undefined>;
 
-export const SEARCH_BACKENDS = ["brave", "tavily", "searxng", "kimi"] as const;
+export const SEARCH_BACKENDS = ["brave", "tavily", "searxng", "kimi", "glm"] as const;
 export type SearchBackend = typeof SEARCH_BACKENDS[number];
 export type WebToolName = "web_search" | "web_fetch";
 export const WEB_TOOL_NAMES: ReadonlySet<string> = new Set<WebToolName>(["web_search", "web_fetch"]);
@@ -31,6 +31,7 @@ export const DEFAULT_SEARCH_ENDPOINTS: Record<Exclude<SearchBackend, "searxng">,
   brave: "https://api.search.brave.com/res/v1/web/search",
   tavily: "https://api.tavily.com/search",
   kimi: "https://api.kimi.com/coding/v1/search",
+  glm: "https://api.z.ai/api/mcp/web_search_prime/mcp",
 };
 
 export const MAX_REDIRECTS = 5;
@@ -121,19 +122,22 @@ export function resolveBrowser(env: Env, brainDir: string, timeoutMs: number): {
   return { browser: { script, python, env: browserEnv(env), timeoutMs }, off: null };
 }
 
-export function webConfigFromEnv(env: Env, brainDir: string): WebConfig {
+export function webConfigFromEnv(env: Env, brainDir: string, preferredHead?: string): WebConfig {
   const searchKey = pick(env, "BRAIN_WEB_SEARCH_API_KEY");
   const kimiKey = pick(env, "KIMI_CODE_KEY", "BRAIN_KIMI_API_KEY");
+  const glmKey = pick(env, "GLM_CODE_KEY", "BRAIN_GLM_API_KEY", "ZAI_MCP_KEY");
   const endpoint = pick(env, "BRAIN_WEB_SEARCH_ENDPOINT");
-  // A search key alone still selects Brave; only the Kimi-only case selects Kimi.
-  const backend = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase() || (searchKey ? "brave" : kimiKey ? "kimi" : "");
-  const key = searchKey || (backend === "kimi" ? kimiKey : "");
+  const preferGlm = (preferredHead ?? "").trim().toLowerCase() === "glm";
+  // A search key alone still selects Brave; otherwise match the active GLM head when its key is present, else Kimi, else GLM.
+  const autoBackend = searchKey ? "brave" : (preferGlm && glmKey) ? "glm" : kimiKey ? "kimi" : glmKey ? "glm" : "";
+  const backend = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase() || autoBackend;
+  const key = searchKey || (backend === "kimi" ? kimiKey : backend === "glm" ? glmKey : "");
   let search: SearchConfig | null = null;
   let searchOff: string | null = null;
   if (!backend) {
     searchOff = endpoint
       ? "BRAIN_WEB_SEARCH_ENDPOINT is set, but neither BRAIN_WEB_SEARCH_BACKEND nor BRAIN_WEB_SEARCH_API_KEY"
-      : "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng|kimi)";
+      : "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng|kimi|glm)";
   } else if (OFF_WORDS.has(backend)) {
     searchOff = "switched off (BRAIN_WEB_SEARCH_BACKEND=off)";
   } else if (!(SEARCH_BACKENDS as readonly string[]).includes(backend)) {
@@ -142,6 +146,8 @@ export function webConfigFromEnv(env: Env, brainDir: string): WebConfig {
     searchOff = "searxng needs BRAIN_WEB_SEARCH_ENDPOINT (the instance URL, e.g. http://127.0.0.1:8888)";
   } else if (backend === "kimi" && !key) {
     searchOff = "kimi needs BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY";
+  } else if (backend === "glm" && !key) {
+    searchOff = "glm needs BRAIN_WEB_SEARCH_API_KEY or GLM_CODE_KEY";
   } else if (backend !== "searxng" && !key) {
     searchOff = `${backend} needs BRAIN_WEB_SEARCH_API_KEY`;
   } else {
@@ -149,7 +155,7 @@ export function webConfigFromEnv(env: Env, brainDir: string): WebConfig {
     let valid = false;
     try { valid = /^https?:$/.test(new URL(url).protocol); } catch { valid = false; }
     if (valid) search = { backend: backend as SearchBackend, endpoint: url, apiKey: key };
-    else searchOff = backend === "kimi"
+    else searchOff = (backend === "kimi" || backend === "glm")
       ? "BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL"
       : `BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL: ${url}`;
   }
@@ -187,7 +193,14 @@ interface PlanHead {
  * adapter runs the server tool, both work. Any other engine runs nobody's
  * server tool, so WebSearch and WebFetch go off and Brain's pair comes in
  * through brain-mcp.ts. */
-export function webToolPlan(head: PlanHead, config: WebConfig, controlEndpoint: boolean): WebToolPlan {
+export function agyBuiltinSearchEnabled(head: Pick<PlanHead, "pipeKind">, env: Record<string, string | undefined> = process.env): boolean {
+  if (head.pipeKind !== "agy") return false;
+  if ((env.BRAIN_AGY_BUILTIN_TOOLS ?? "").trim().toLowerCase() !== "allow") return false;
+  const denied = (env.BRAIN_AGY_DISALLOWED_TOOLS ?? "").split(",").map(x => x.trim()).filter(Boolean);
+  return !denied.includes("search_web");
+}
+
+export function webToolPlan(head: PlanHead, config: WebConfig, controlEndpoint: boolean, env: Record<string, string | undefined> = process.env): WebToolPlan {
   const own: WebToolName[] = [];
   if (config.search) own.push("web_search");
   if (config.fetch) own.push("web_fetch");
@@ -196,10 +209,13 @@ export function webToolPlan(head: PlanHead, config: WebConfig, controlEndpoint: 
   if (head.transport === "api") {
     return { via: "resident", tools: own, disallowNative: [], note: `${searchWord} · ${fetchWord}` };
   }
-  if (head.pipeKind === "agy") return {
-    via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative: [],
-    note: controlEndpoint ? `mcp__brain__ ${searchWord} · ${fetchWord}` : "Brain web tools require BRAIN_CONTROL_TOKEN",
-  };
+  if (head.pipeKind === "agy") {
+    const builtInSearch = agyBuiltinSearchEnabled(head, env);
+    const note = controlEndpoint
+      ? (builtInSearch && !config.search ? `agy built-in search_web · mcp__brain__ ${fetchWord}` : `mcp__brain__ ${searchWord} · ${fetchWord}`)
+      : (builtInSearch ? "agy built-in search_web (Brain web_fetch requires BRAIN_CONTROL_TOKEN)" : "Brain web tools require BRAIN_CONTROL_TOKEN");
+    return { via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative: [], note };
+  }
   if (isNativeClaudePipe(head)) {
     return { via: "native", tools: [], disallowNative: [], note: "Claude Code's own WebSearch/WebFetch (Anthropic runs the search)" };
   }
@@ -855,6 +871,7 @@ function searchError(config: SearchConfig, status: number, retryAfter: string | 
   const who = `web search (${config.backend})`;
   if (config.backend === "searxng" && status === 403) return `error: ${who} HTTP 403 — is the json format enabled in the instance's settings.yml (search: formats: [html, json])?`;
   if (config.backend === "kimi" && (status === 401 || status === 403)) return `error: ${who} rejected the Kimi key (HTTP ${status}) — check BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY`;
+  if (config.backend === "glm" && (status === 401 || status === 403)) return `error: ${who} rejected the GLM key (HTTP ${status}) — check BRAIN_WEB_SEARCH_API_KEY or GLM_CODE_KEY`;
   if (status === 401 || status === 403) return `error: ${who} rejected the key (HTTP ${status}) — check BRAIN_WEB_SEARCH_API_KEY`;
   if (status === 429) return `error: ${who} rate limit reached (HTTP 429${retryAfter ? `, retry after ${retryAfter} s` : ""})`;
   if (status === 432 || status === 433) return `error: ${who} plan or credit limit reached (HTTP ${status})`;
@@ -909,14 +926,102 @@ function searchHits(config: SearchConfig, data: any): SearchHit[] {
 }
 
 export async function webSearch(config: WebConfig, args: Record<string, unknown>, deps: WebDeps = {}): Promise<string> {
-  if (config.search?.backend !== "kimi") return executeWebSearch(config, args, deps);
+  const backend = config.search?.backend;
+  if (backend !== "kimi" && backend !== "glm") return executeWebSearch(config, args, deps);
   // Providers and transport errors can echo credentials; keep them out of tool output.
   try {
     const output = await executeWebSearch(config, args, deps);
-    return config.search.apiKey ? output.split(config.search.apiKey).join("[redacted]") : output;
+    return config.search?.apiKey ? output.split(config.search.apiKey).join("[redacted]") : output;
   } catch {
-    return "error: web search (kimi) failed";
+    return `error: web search (${backend}) failed`;
   }
+}
+
+function parseMcpJsonRpc(raw: string): any {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) return JSON.parse(trimmed);
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    const parsed = JSON.parse(payload);
+    if (parsed && typeof parsed === "object" && ("result" in parsed || "error" in parsed)) return parsed;
+  }
+  return null;
+}
+
+function parseGlmHits(rpc: any): SearchHit[] | null {
+  const content = rpc?.result?.content;
+  const text = Array.isArray(content)
+    ? content.find((entry: any) => entry?.type === "text" && typeof entry.text === "string")?.text
+    : undefined;
+  if (typeof text !== "string") return null;
+  let parsed: any = text;
+  for (let depth = 0; depth < 2 && typeof parsed === "string"; depth++) parsed = JSON.parse(parsed);
+  const list: any[] = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.results) ? parsed.results : [];
+  return list.map((item) => ({
+    title: inlineText(item?.title ?? "").slice(0, 200),
+    url: String(item?.link ?? item?.url ?? "").trim(),
+    snippet: inlineText(item?.content ?? item?.snippet ?? "").slice(0, 500),
+  })).filter((hit) => /^https?:\/\//i.test(hit.url));
+}
+
+async function executeGlmWebSearch(config: WebConfig, search: SearchConfig, query: string, limit: number, deps: WebDeps): Promise<string> {
+  const fetchImpl = deps.fetch ?? fetch;
+  const signal = AbortSignal.timeout(config.searchTimeoutMs);
+  const baseHeaders: Record<string, string> = {
+    Authorization: `Bearer ${search.apiKey}`,
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+  const postRpc = async (payload: unknown, sessionId?: string | null): Promise<Response | string> => {
+    try {
+      const headers = sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : baseHeaders;
+      return await fetchImpl(search.endpoint, { method: "POST", headers, body: JSON.stringify(payload), signal });
+    } catch (error: any) {
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError" || signal.aborted;
+      return `error: web search (glm) ${timedOut ? `timed out after ${config.searchTimeoutMs} ms` : `failed: ${error?.code ?? error?.message ?? error}`}`;
+    }
+  };
+  const initRes = await postRpc({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "embervy-brain", version: "1.0" } },
+  });
+  if (typeof initRes === "string") return initRes;
+  if (!initRes.ok) {
+    initRes.body?.cancel().catch(() => { /* not needed */ });
+    return searchError(search, initRes.status, initRes.headers.get("retry-after"));
+  }
+  const sessionId = initRes.headers.get("mcp-session-id");
+  initRes.body?.cancel().catch(() => { /* not needed */ });
+  const callRes = await postRpc({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "web_search_prime", arguments: { search_query: query.slice(0, 200), content_size: "medium" } },
+  }, sessionId);
+  if (typeof callRes === "string") return callRes;
+  if (!callRes.ok) {
+    callRes.body?.cancel().catch(() => { /* not needed */ });
+    return searchError(search, callRes.status, callRes.headers.get("retry-after"));
+  }
+  let rpc: any;
+  try {
+    const { data: bytes } = await readCapped(callRes, 4_000_000, signal);
+    rpc = parseMcpJsonRpc(new TextDecoder().decode(bytes));
+  } catch {
+    return "error: web search (glm) answered with something that is not JSON";
+  }
+  if (!rpc) return "error: web search (glm) answered with something that is not JSON";
+  if (rpc.error) return `error: web search (glm) returned an error: ${inlineText(rpc.error?.message ?? String(rpc.error)).slice(0, 200)}`;
+  if (rpc.result?.isError) return "error: web search (glm) failed";
+  let hits: SearchHit[] | null;
+  try { hits = parseGlmHits(rpc); } catch { hits = null; }
+  if (!hits) return "error: web search (glm) answered with something that is not JSON";
+  const top = hits.slice(0, limit);
+  const hint = `Open a result with web_fetch${config.browser ? " (render: true for pages that need JavaScript)" : ""}; for logins, clicks or forms use the interactive browser, if you have one.`;
+  if (!top.length) return `web_search (glm): no results for "${query}".`;
+  const body = top.map((hit, index) => `${index + 1}. ${hit.title || "(no title)"}\n   ${hit.url}${hit.snippet ? `\n   ${hit.snippet}` : ""}`).join("\n\n");
+  return [`web_search (glm): ${top.length} result${top.length === 1 ? "" : "s"} for "${query}".`, untrustedBlock(body), hint].join("\n");
 }
 
 async function executeWebSearch(config: WebConfig, args: Record<string, unknown>, deps: WebDeps): Promise<string> {
@@ -925,6 +1030,7 @@ async function executeWebSearch(config: WebConfig, args: Record<string, unknown>
   const query = String(args.query ?? "").trim();
   if (!query) return "error: query is required";
   const limit = Math.max(1, Math.min(20, Math.floor(Number(args.limit) || 10)));
+  if (search.backend === "glm") return executeGlmWebSearch(config, search, query, limit, deps);
   const request = await searchRequest(search, query, limit);
   let response: Response;
   try {

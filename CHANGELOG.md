@@ -6,14 +6,14 @@ Embervy uses [semantic versioning](https://semver.org/). The current version is 
 
 ### New
 
-- **Five Brain heads in the house and installer.** Brain and the guided installer now support five full heads side by side: **Claude**, **ChatGPT**, **Gemini (Antigravity CLI / `agy`)**, **Kimi** (graduated from beta, including built-in web search), and **GLM** (`glm-5.2[1m]` via Z.ai API key). New houses can start on any of the five heads, and existing Brain houses can switch between them from the app's Brain menu or chat without moving their memory, skills, or history.
+- **Five Brain heads in the house and installer.** Brain and the guided installer now support five full heads side by side: **Claude**, **ChatGPT**, **Gemini (Antigravity CLI / `agy`)**, **Kimi** (graduated from beta, including built-in web search), and **GLM** (`glm-5.2[1m]` via Z.ai API key, including built-in Z.ai web search). New houses can start on any of the five heads, and existing Brain houses can switch between them from the app's Brain menu or chat without moving their memory, skills, or history.
 - **Google sign-in helper for Gemini.** Houses and the installer include a shared sign-in flow (`shared/scripts/agy-signin.ts`) for Antigravity CLI with an isolated `.gemini-brain` profile, plus `/usage` and `agy usage` guidance in `Brain/README.md`.
 
 ### Repairs
 
 - **Windows installer SSH host-pinning.** Replaced Unix-only path splitting on local paths with `path.dirname`/`path.join` so host-key pinning no longer fails with `ENOENT` on Windows.
 - **Antigravity CLI `>= 1.5.26` compatibility.** Brain requests `_meta.antigravity.eagerMcpServers` on `session/new` and maps lazy `call_mcp_tool` calls strictly for the house's own MCP servers so house tools stay available on current `agy` builds (1.5.26–1.5.28), alongside 429 banner protection, turn-boundary bleed guards, and flag-hold handling.
-- **App Brain menu and doctor fixes.** The Brain menu no longer returns HTTP 502 when a CLI head has no fixed default model configured, `brain-doctor` recognises Gemini's built-in `search_web` when built-in tools are allowed, and `CAPABILITIES.md` is written only after `brain-doctor` passes.
+- **App Brain menu, sign-in, and doctor fixes.** The Brain menu no longer returns HTTP 502 when a CLI head has no fixed default model configured; sign-in and key-setup helpers now provide a `HOME` fallback for systemd units without `HOME` and return HTTP 424 so reverse proxies preserve JSON error details; Kimi `k3`/`k3.1-pro`/`k3.1-pro-highspeed` default to the full 1M context window; `brain-doctor`, `house-docs`, and `mcp__brain__status` recognise Gemini's built-in `search_web`; `CAPABILITIES.md` is written only after `brain-doctor` passes and head switches no longer trigger false `Cache ping`/`Web search` warnings.
 - **Test isolation.** Isolated `BRAIN_STATE_DIR` in the `brain-doctor` test suite and excluded `.runtime`/`extensions` from the house-installer boundary test.
 
 ### What you need to do

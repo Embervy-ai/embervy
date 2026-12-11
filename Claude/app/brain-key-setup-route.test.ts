@@ -98,7 +98,7 @@ startAuthenticatedControlEndpoint({ port: ${controlPort}, token: ${JSON.stringif
       const before = requests;
       const started = performance.now();
       const result = await call("save", firstKey);
-      expect(result.status).toBe(mode === "bad" ? 400 : 502);
+      expect(result.status).toBe(mode === "bad" ? 400 : 424);
       const text = await result.text();
       expect(text.includes(firstKey)).toBe(false);
       expect(text.includes("Nothing was saved")).toBe(true);
@@ -153,7 +153,7 @@ startAuthenticatedControlEndpoint({ port: ${controlPort}, token: ${JSON.stringif
     }
     provider.stop(true);
     const offline = await call("save", firstKey);
-    expect(offline.status).toBe(502);
+    expect(offline.status).toBe(424);
     expect((await offline.text()).includes(firstKey)).toBe(false);
     expect(readFileSync(envFile, "utf8") === initial).toBe(true);
     const files = (path: string): string[] => readdirSync(path, { withFileTypes: true }).flatMap(e => e.isDirectory() ? files(join(path, e.name)) : [join(path, e.name)]);

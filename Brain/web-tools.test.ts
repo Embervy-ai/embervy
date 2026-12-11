@@ -684,3 +684,73 @@ describe("which head gets what", () => {
     expect((fetch.function.parameters as any).required).toEqual(["url"]);
   });
 });
+
+test("webToolPlan reports agy built-in search_web when BRAIN_AGY_BUILTIN_TOOLS=allow", () => {
+  const agyHead = { name: "agy", transport: "pipe" as const, pipeKind: "agy" as const, pipeEnv: {} };
+  const allowed = webToolPlan(agyHead, config(), true, { BRAIN_AGY_BUILTIN_TOOLS: "allow", BRAIN_AGY_DISALLOWED_TOOLS: "swarm,run_workflow" });
+  expect(allowed.note).toContain("agy built-in search_web");
+  expect(allowed.note).not.toContain("no web_search");
+  const blocked = webToolPlan(agyHead, config(), true, { BRAIN_AGY_BUILTIN_TOOLS: "allow", BRAIN_AGY_DISALLOWED_TOOLS: "search_web" });
+  expect(blocked.note).toContain("no web_search");
+});
+
+describe("GLM web search (Z.ai web_search_prime MCP)", () => {
+  test("auto-selects glm when only GLM_CODE_KEY is present, and prefers glm for the glm head when both Kimi and GLM keys exist", () => {
+    const glmOnly = webConfigFromEnv({ GLM_CODE_KEY: "glm-fixture-key", BRAIN_WEB_BROWSER: "off" }, ".");
+    expect(glmOnly.search).toEqual({
+      backend: "glm",
+      endpoint: "https://api.z.ai/api/mcp/web_search_prime/mcp",
+      apiKey: "glm-fixture-key",
+    });
+    const bothOnKimi = webConfigFromEnv({ KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "kimi");
+    expect(bothOnKimi.search?.backend).toBe("kimi");
+    const bothOnGlm = webConfigFromEnv({ KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "glm");
+    expect(bothOnGlm.search?.backend).toBe("glm");
+    const explicit = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: "kimi", KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "glm");
+    expect(explicit.search?.backend).toBe("kimi");
+    const missing = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: "glm", BRAIN_WEB_BROWSER: "off" }, ".");
+    expect(missing.search).toBeNull();
+    expect(missing.searchOff).toContain("GLM_CODE_KEY");
+  });
+
+  test("runs MCP initialize + tools/call, parses double-encoded SSE results, and redacts the GLM key", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+    const secret = "glm-secret-token-fixture";
+    const cfg = webConfigFromEnv({ GLM_CODE_KEY: secret, BRAIN_WEB_BROWSER: "off" }, ".", "glm");
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string>, body });
+      if (body.method === "initialize") {
+        return new Response('id:1\nevent:message\ndata:{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "mcp-session-id": "sess-42" },
+        });
+      }
+      const items = JSON.stringify([
+        { title: "Embervy", link: "https://embervy.ai", content: "A persistent house for agents." },
+        { title: "Bad", link: "javascript:alert(1)", content: "skip" },
+      ]);
+      const rpc = { jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: JSON.stringify(items) }] } };
+      return new Response(`id:1\nevent:message\ndata:${JSON.stringify(rpc)}\n\n`, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    const out = await runWebTool(cfg, "web_search", { query: "Embervy", limit: 5 }, { fetch: fakeFetch });
+    expect(calls.length).toBe(2);
+    expect(calls[0].body.method).toBe("initialize");
+    expect(calls[1].body.method).toBe("tools/call");
+    expect(calls[1].headers["Mcp-Session-Id"]).toBe("sess-42");
+    expect(calls[1].headers.Authorization).toBe(`Bearer ${secret}`);
+    expect(out).toContain("web_search (glm): 1 result");
+    expect(out).toContain("https://embervy.ai");
+    expect(out).not.toContain("javascript:");
+    expect(out).not.toContain(secret);
+
+    const errFetch = (async () => new Response("bad", { status: 401 })) as typeof fetch;
+    const err = await runWebTool(cfg, "web_search", { query: "Embervy" }, { fetch: errFetch });
+    expect(err).toContain("rejected the GLM key (HTTP 401)");
+    expect(err).not.toContain(secret);
+  });
+});

@@ -183,7 +183,7 @@ test("pasted code never reaches captured logs, errors or response bodies", async
     const h = routeHarness();
     await h.call("POST /api/brain/claude-signin/start");
     const response = await h.call("POST /api/brain/claude-signin/code", { code: pasted });
-    expect(response.status).toBe(502);
+    expect(response.status).toBe(424);
     expect(response.body).not.toContain(pasted);
     expect(h.finishes).toEqual([{ configDir: "/head/profile" }]);
     expect(lines.join("\n")).not.toContain(pasted);
@@ -272,4 +272,22 @@ test("cache: app script versions match and recovery polling is independent of te
   const part = clientSource.slice(clientSource.indexOf("  const claudeAuthEl = id =>"));
   expect(part).toContain("setInterval(pollClaudeAuth, 3000)");
   expect(part).not.toContain("terminalPanelEnabled");
+});
+
+
+test("localRunner provides HOME from os.homedir() when the service environment omits it", async () => {
+  const { homedir } = await import("node:os");
+  const { localRunner, localRunnerEnv } = await import("./claude-signin");
+  const patched = localRunnerEnv({ PATH: "/usr/bin:/bin" });
+  expect(patched?.HOME).toBe(homedir());
+  expect(localRunnerEnv({ HOME: "/custom/home", PATH: "/usr/bin:/bin" })).toBeUndefined();
+  const prevHome = process.env.HOME;
+  delete process.env.HOME;
+  try {
+    const res = await localRunner.run(["bash", "-euo", "pipefail", "-c", 'printf "%s" "$HOME"']);
+    expect(res.code).toBe(0);
+    expect(res.out).toBe(homedir());
+  } finally {
+    if (prevHome !== undefined) process.env.HOME = prevHome;
+  }
 });

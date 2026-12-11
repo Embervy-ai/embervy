@@ -28,6 +28,7 @@ export function agyHeadEnvLines(existing: Record<string, string | undefined>, op
 }
 
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const ENSURE_HOME = 'HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"; export HOME; ';
 const HOUSE_SOCKET = process.env.EMBERVY_TMUX_SOCKET || process.env.BRAIN_TMUX_SOCKET || "";
 const TMUX = tmuxCommand([], HOUSE_SOCKET ? `embervy-login-${HOUSE_SOCKET}` : "embervy-login");
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -70,7 +71,7 @@ export async function agyBinaryPath(t: Runner, configured?: string): Promise<str
     'p="$HOME/.local/bin/agy"', 'p=$(command -v agy)',
   ];
   for (const candidate of candidates) {
-    const result = await t.run(["bash", "-c", `${candidate}; if test -n "$p" && test -x "$p"; then printf '%s' "$p"; else exit 1; fi`], { timeoutMs: 15_000 });
+    const result = await t.run(["bash", "-c", `${ENSURE_HOME}${candidate}; if test -n "$p" && test -x "$p"; then printf '%s' "$p"; else exit 1; fi`], { timeoutMs: 15_000 });
     if (result.code === 0 && result.out.trim() && !/[\r\n\0]/.test(result.out.trim())) return result.out.trim();
   }
   return null;
@@ -80,7 +81,7 @@ export async function ensureAgyInstalled(t: Runner, configured?: string): Promis
   try {
     const present = await agyBinaryPath(t, configured);
     if (present) return { ok: true, bin: present };
-    const installed = await t.run(["bash", "-o", "pipefail", "-c", `curl -fsSL ${AGY_INSTALL_URL} | sh`], { timeoutMs: 120_000 });
+    const installed = await t.run(["bash", "-o", "pipefail", "-c", `${ENSURE_HOME}curl -fsSL ${AGY_INSTALL_URL} | sh`], { timeoutMs: 120_000 });
     if (installed.code !== 0) return { ok: false, error: "installFailed" };
     const bin = await agyBinaryPath(t, configured);
     return bin ? { ok: true, bin } : { ok: false, error: "installFailed" };
@@ -90,7 +91,7 @@ export async function ensureAgyInstalled(t: Runner, configured?: string): Promis
 export async function agySignedIn(t: Runner, opts: { bin?: string; geminiDir?: string; appDataDir?: string } = {}): Promise<{ signedIn: boolean; bin: string | null }> {
   const bin = await agyBinaryPath(t, opts.bin);
   if (!bin) return { signedIn: false, bin: null };
-  const token = await t.run(["bash", "-c", `test -s ${agyTokenPathExpr(opts.geminiDir, opts.appDataDir)}`], { timeoutMs: 15_000 });
+  const token = await t.run(["bash", "-c", `${ENSURE_HOME}test -s ${agyTokenPathExpr(opts.geminiDir, opts.appDataDir)}`], { timeoutMs: 15_000 });
   return { signedIn: token.code === 0, bin };
 }
 
@@ -100,7 +101,7 @@ async function screen(t: Runner): Promise<string> {
 }
 async function tokenStamp(t: Runner, wait: AgyWait): Promise<string> {
   // Only metadata and a digest are returned, never the token contents.
-  const result = await t.run(["bash", "-c", `f=${agyTokenPathExpr(wait.geminiDir, wait.appDataDir)}; if test -s "$f"; then stat -c "%i:%s:%y:%z" -- "$f" && sha256sum < "$f"; else printf missing; fi`], { timeoutMs: 15_000 });
+  const result = await t.run(["bash", "-c", `${ENSURE_HOME}f=${agyTokenPathExpr(wait.geminiDir, wait.appDataDir)}; if test -s "$f"; then stat -c "%i:%s:%y:%z" -- "$f" && sha256sum < "$f"; else printf missing; fi`], { timeoutMs: 15_000 });
   if (result.code !== 0 || !result.out.trim()) throw new Error("Token status unavailable");
   return result.out.trim();
 }
@@ -116,7 +117,7 @@ export async function startAgySignIn(t: Runner, wait: AgyWait = {}): Promise<{ o
     const bin = installed?.ok ? installed.bin : await agyBinaryPath(t, wait.bin);
     if (!bin) return { ok: false, error: "notInstalled" };
     await t.run([...TMUX, "kill-session", "-t", AGY_LOGIN_SESSION], { timeoutMs: 15_000 });
-    const command = `${quote(bin)} acp --gemini-dir ${quote(wait.geminiDir?.trim() || AGY_DEFAULT_GEMINI_DIR)}${wait.appDataDir?.trim() ? ` --app-data-dir ${quote(wait.appDataDir.trim())}` : ""} --login; sleep 900`;
+    const command = `${ENSURE_HOME}${quote(bin)} acp --gemini-dir ${quote(wait.geminiDir?.trim() || AGY_DEFAULT_GEMINI_DIR)}${wait.appDataDir?.trim() ? ` --app-data-dir ${quote(wait.appDataDir.trim())}` : ""} --login; sleep 900`;
     const login = [...TMUX, "new-session", "-d", "-s", AGY_LOGIN_SESSION, "-x", "400", "-y", "50", "bash", "-c", command];
     // systemd performs another dollar expansion even inside shell quotes.
     const started = await t.run(t.userServices
