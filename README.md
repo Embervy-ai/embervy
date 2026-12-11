@@ -7,9 +7,9 @@ context window. Change the tool or the model behind it, and the agent
 loses everything that made it *that* agent. Embervy keeps the parts that
 matter outside the model: memory, identity, ranked context and the whole
 history. The same agent can run in Brain, Embervy's own harness, or in
-Claude Code. Its head can change from Claude to GPT and back, and the
-agent keeps its memory; on Claude Code, the Claude sign-in stays for the
-app channel.
+Claude Code. Its head can change between Claude, ChatGPT, Gemini, Kimi
+and GLM, and the agent keeps its memory; on Claude Code, the Claude
+sign-in stays for the app channel.
 
 ## What makes it different
 
@@ -17,8 +17,9 @@ app channel.
   and stays searchable. When the window fills, the house makes a clean cut
   and the agent wakes up with its last turns verbatim, under Brain within
   seconds.
-- **The agent outlives the model.** Change the head from Claude to GPT and
-  back with one command. The same agent wakes up, with the same memory.
+- **The agent outlives the model.** Change the head between Claude,
+  ChatGPT, Gemini, Kimi and GLM from the app menu or with one command.
+  The same agent wakes up, with the same memory.
 - **Its memory sorts itself.** What the agent reaches for rises, what
   nobody touches rests quietly and wakes when needed. It does not drown in its own
   history.
@@ -30,20 +31,20 @@ app channel.
   developer, and built by an agent living in the first house. Our own
   houses run on this code every day. An agent
   that had never seen this repository installed it from `INSTALL.md`
-  eleven times on an empty server. More than 2,900 tests run on every
+  eleven times on an empty server. More than 6,400 tests run on every
   change.
 
 ## Who it is for
 
 **For:** someone whose agent keeps forgetting, at work or at home, wakes up as a stranger after an update, or lives on a platform they don't control. Someone who already pays for an AI subscription and is fine with a small monthly server bill.
 
-**For developers:** a coding agent that keeps your project across every session, the decisions and their reasons, what failed, what you agreed, on your own server around the clock, with Claude or ChatGPT as its head. Embervy itself is built this way ([how we build it](https://embervy.ai/journal/built-in-its-own-house)).
+**For developers:** a coding agent that keeps your project across every session, the decisions and their reasons, what failed, what you agreed, on your own server around the clock, with Claude, ChatGPT, Gemini, Kimi or GLM as its head. Embervy itself is built this way ([how we build it](https://embervy.ai/journal/built-in-its-own-house)).
 
 **Not for:** anyone looking for a hosted service; anyone who wants everything to run on a laptop that gets switched off; anyone under 18.
 
 ## Thinking on your own plan
 
-**Yes: your agent thinks on the Claude or ChatGPT plan you already have.** How much it can do in a week depends on the size of that plan. The details, with the providers' own statements:
+**Yes: your agent thinks on the AI plan or key you already have** (Claude, ChatGPT, Gemini, Kimi, or GLM). How much it can do in a week depends on the size of that plan. The details, with the providers' own statements:
 
 The house thinks with the person's own AI plan. On Claude, the head is Anthropic's own, unmodified Claude Code; on a Claude plan, `claude -p` draws from that plan's limits ([Anthropic's help article](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)). ChatGPT runs on the person's own ChatGPT plan: OpenAI's CEO announced in May 2026 that ChatGPT accounts and their plans can be used in third-party agent platforms ([his post](https://x.com/sama/status/2050357911915028689)), and OpenAI documents [Sign in with ChatGPT](https://developers.openai.com/siwc) for open-source and locally hosted apps. Today the house signs in the way OpenAI's Codex CLI does; the official Sign in with ChatGPT is built in as an opt-in route and becomes the default once our own houses have run on it. Providers can change their rules. If one does, the house changes its head and keeps its memory, its archive and its app.
 
@@ -157,8 +158,9 @@ Embervy ships in two layers — keep them together:
 - **`Brain/`** — Embervy's own harness, and the way we recommend. It
   keeps the agent's history itself, cuts and respawns with a wake bridge
   within seconds, archives to `rag`, and uses the app as its channel. The
-  agent's head is Claude or GPT, and `/move` moves the agent from one
-  head to the other. Our own houses run on it.
+  agent's head is Claude, ChatGPT, Gemini (Antigravity CLI), Kimi or
+  GLM, and `/head` (or the app's Brain menu) moves the agent between
+  them. Our own houses run on it.
 - **`Claude/`** — the Claude Code path: app + MCP server +
   UserPromptSubmit hook + watchdog + cut/respawn loop, plus
   `CLAUDE.md.example`. GLM, Kimi and MiniMax are wired here too (same
@@ -181,7 +183,7 @@ memory core; only the binding layer differs.
   with the bridge in front of the agent. The agent does not start cold.
 - **Continuity across substrates** — the same memory and `rag`
   workers serve one agent in Claude Code and in Brain. When the head
-  changes from Claude to GPT, identity and memory travel; only the
+  changes between models, identity and memory travel; only the
   binding layer changes.
 - **Memory that ranks itself** — touch boosts what the agent reaches
   for; unused observations rest quietly until touched again. The agent doesn't drown in
@@ -202,7 +204,7 @@ memory core; only the binding layer differs.
 | Your server (Hetzner) | about €7 per month |
 | A domain | about €10 per year |
 | Cloudflare | the free plan suits a fresh start; with a large chat history to import, plan on Workers Paid ($5 per month) |
-| Your AI subscription | what you already pay, e.g. Claude Pro/Max or ChatGPT Plus/Pro |
+| Your AI plan or key | what you already pay, e.g. Claude Pro/Max, ChatGPT Plus/Pro, Google AI (Antigravity CLI), Kimi Code, or GLM (Z.ai) |
 | Small helper models (optional, OpenRouter) | usually a few euros a month |
 
 ## Quick start
@@ -262,14 +264,18 @@ chronicle and memory before its first start, as described in INSTALL.md.
 The head is the model the agent thinks with. It can change; the house,
 the memory and the archive stay.
 
-**Substrate honesty:** Claude and GPT are the field-tested heads, on
-both paths. GLM and Kimi have run in our own houses for weeks under
-Brain, as heads and as the builders and reviewers of our workshop; Kimi
-there with its 1M window. On the Claude Code path they are wired and
-their sign-ins are verified against the live APIs, but no house has
-lived on them there yet. MiniMax is wired on the Claude Code path and
-has not run yet. Each of these heads on Claude Code still needs a Claude sign-in for the app channel. If you run one of these first, open an issue with what
-you find and we'll fix it fast.
+**Substrate honesty:** Under Brain, all five heads in the menu and
+installer — **Claude**, **ChatGPT**, **Gemini** (Antigravity CLI /
+`agy`, with an isolated `.gemini-brain` profile and built-in
+`search_web`), **Kimi** (`kimi-for-coding`, `k3`, and `k3.1-pro` with a
+1M default window and built-in Kimi web search), and **GLM**
+(`glm-5.2[1m]` via Z.ai with built-in Z.ai web search) — have been run
+and verified end to end in lived-in houses, including live head swaps
+between them. On the Claude Code path, Claude and GPT are field-tested;
+GLM and Kimi are wired and verified against the live APIs, MiniMax is
+wired and has not run yet, and each still needs a Claude sign-in for the
+app channel. If you run one of those on Claude Code first, open an issue
+with what you find and we'll fix it fast.
 
 **A local model as the head:** Brain's `api` head speaks the OpenAI
 chat-completions format, so a model server you run yourself (vLLM,
@@ -307,7 +313,7 @@ once within the same 15-second budget, excluding the first provider when known.
 shared/memory/  memory worker (D1 + Vectorize + R2, MCP)
 shared/rag/     archive worker (R2 + Vectorize + D1/FTS5)
 Claude/         the Claude Code path
-Brain/          Embervy's own harness (heads: Claude or GPT)
+Brain/          Embervy's own harness (heads: Claude, ChatGPT, Gemini, Kimi, GLM, or API)
 shared/subagents/  reference subagent definitions
 shared/tools/      standalone utilities (e.g. embervy-doctor.ts health check)
 docs/           module guides (calendar, cache ping, inlet, reply gateway, shared room)

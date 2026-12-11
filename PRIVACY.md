@@ -37,7 +37,7 @@ config:
 
 | Service | What it sees | When |
 |---|---|---|
-| Your AI provider (Anthropic for Claude, OpenAI for ChatGPT, or the GLM / Kimi / MiniMax / xAI endpoint you choose) | The whole context window: the conversation, the memories and chronicle passages the inlet adds, tool results. | Every turn. |
+| Your AI provider (Anthropic for Claude, OpenAI for ChatGPT, Google for Gemini via Antigravity CLI, or the GLM / Kimi / MiniMax / xAI endpoint you choose) | The whole context window: the conversation, the memories and chronicle passages the inlet adds, tool results. | Every turn. |
 | Your server host (Hetzner, when you use the installer) | Everything on the app server: message stream, images, voice messages, mail, calendar, the runtime's session files, and `.env` with every key. The server is yours, but it runs in their data centre. | Always. |
 | Cloudflare Tunnel | Every request to the app passes through Cloudflare's network on its way to your server. | Whenever the app is used. |
 | OpenRouter (`OPENROUTER_API_KEY`) | Last-7-days observation summaries; a few passages from the chronicle for the dream note; the current user prompt at classification time. | Nightly daemon run (~01 UTC); nightly dream worker; every UserPromptSubmit hook fire. |
