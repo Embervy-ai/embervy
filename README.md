@@ -336,8 +336,9 @@ Top-level docs:
 ## Privacy note
 
 Embervy stores the full conversational history of an agent — by design.
-That data is sensitive. The default deployment routes it through a small
-set of external services:
+That data is sensitive. The default deployment routes it through a set of
+external services; the main ones are below, and [`PRIVACY.md`](./PRIVACY.md)
+lists every recipient with its default and how to switch it off:
 
 - **Your AI provider** (Anthropic for Claude, OpenAI for ChatGPT, the
   GLM, Kimi, MiniMax or xAI endpoint you choose, or the API endpoint you
@@ -351,16 +352,20 @@ set of external services:
 - **Cloudflare** (Workers, D1, Vectorize, R2, Tunnel) — hosts the memory
   worker and `rag`. All your stored content lives here, and every app
   request passes through Cloudflare's network.
-- **OpenRouter** — the nightly daemon, the dream note and the inlet
-  classifier send short prompts (last-7-days summaries, a few passages
-  from the chronicle, the current user prompt) to an OpenAI-compatible
-  endpoint of your choice. Use a model you're comfortable seeing this
-  content.
-- **ElevenLabs** *(optional)* — voice replies. Only the text you
-  explicitly send via `voice_reply` is uploaded.
+- **OpenRouter** — the nightly daemon sends the full text of the last
+  seven days' observations and surfaces (plus older unresolved
+  observations, the mood and resolved surfaces), the dream note a few
+  chronicle passages, the inlet classifier the current user message with
+  up to 1,500 characters of the conversation before it, and the reply
+  gateway an excerpt of turns that ended without a delivered reply. Use a
+  model you're comfortable seeing this content.
+- **ElevenLabs** *(optional)* — voice replies. Only the text sent via
+  `voice_reply` or the app's `/api/tts` route is uploaded.
 - **BFL / xAI / OpenRouter** *(optional)* — image generation. Only the
   prompts you call `imagine` with are sent (and a reference image, when
-  you give one), to the first of the three that is set up.
+  you give one). A named provider (`grok` or `flux`) is the only one
+  asked; the default `auto` tries the configured services in order until
+  one returns an image.
 
 The default app deployment is **single-user**. Do not expose the app,
 the rag worker, or the memory worker without bearer auth. The

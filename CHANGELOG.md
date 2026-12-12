@@ -2,6 +2,21 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.14 (2026-12-12)
+
+### Repairs
+
+- **A named image provider is binding.** `imagine` with provider `grok` or `flux` now sends the prompt and the reference image only to that service. If it fails or its key is missing, the call returns the error and no other service is asked. Before, a failed request fell through to the next configured service even when a provider had been named. The default `auto` still tries the configured services in order (xAI, then BFL, then OpenRouter). A provider name other than `auto`, `grok` or `flux` is now an error instead of being treated like `auto`.
+- **PRIVACY.md matches the code again.** The table of recipients was checked row by row against the code and rewritten. It now lists what was missing or described too narrowly: the 1,500 characters of earlier conversation the inlet classifier receives, voice input and `listen` through Whisper on Workers AI, chronicle embeddings and reranking, video generation, the reply gateway classifier, chronicle header enrichment through the `claude` CLI, the full nightly daemon payload, the web search backends under Brain, shared rooms, the push services, the `listen` lookups and the scheduled mail and calendar polling. Every row now says whether the flow is on by default and how to switch it off or avoid it. Two sentences that promised too much (journals, the daemon prompt as the largest payload) are corrected.
+- **README and `.env.example`.** The data-flow summary in the README follows the new table. `.env.example` no longer lists `ENRICH_MODEL` and `ENRICH_API_URL`; no code read them, and the comment now says what header enrichment actually does.
+
+Thanks to the reader who compared the policy with the code and reported the first three of these.
+
+### What you need to do
+
+- **Memory worker:** Deploy it to get the binding provider choice (`wrangler deploy` in `shared/memory`, as in the update letter). No schema change.
+- **Everything else:** Nothing. The other changes are documentation. If you rely on PRIVACY.md for your own records, read the new table once.
+
 ## 1.0.13 (2026-12-11)
 
 ### New

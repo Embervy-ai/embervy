@@ -31,32 +31,56 @@ in it can be retrieved by anyone with the filename.
 
 ## Where the data goes
 
-The default flow sends data to a small number of external services.
-The first three are part of every house; the rest are opt-in via env
-config:
+Data leaves your server for the services below. The first four rows are
+part of every house; the others depend on a key, a module or a setting.
+The last column says whether a flow is on by default and how to switch it
+off or avoid it. Keys belong in the house `.env` unless the row names them
+as worker secrets.
 
-| Service | What it sees | When |
-|---|---|---|
-| Your AI provider (Anthropic for Claude, OpenAI for ChatGPT, Google for Gemini via Antigravity CLI, or the GLM / Kimi / MiniMax / xAI endpoint you choose) | The whole context window: the conversation, the memories and chronicle passages the inlet adds, tool results. | Every turn. |
-| Your server host (Hetzner, when you use the installer) | Everything on the app server: message stream, images, voice messages, mail, calendar, the runtime's session files, and `.env` with every key. The server is yours, but it runs in their data centre. | Always. |
-| Cloudflare Tunnel | Every request to the app passes through Cloudflare's network on its way to your server. | Whenever the app is used. |
-| OpenRouter (`OPENROUTER_API_KEY`) | Last-7-days observation summaries; a few passages from the chronicle for the dream note; the current user prompt at classification time. | Nightly daemon run (~01 UTC); nightly dream worker; every UserPromptSubmit hook fire. |
-| Cloudflare Workers AI | Embedding requests (one chunk at a time) and the same content via `env.AI`. | Every event write; every search. |
-| ElevenLabs (`ELEVENLABS_API_KEY`) | Whatever text you pass to `voice_reply`. | Per `voice_reply` call. |
-| BFL / xAI / OpenRouter (`BFL_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY`) | Image-generation prompts (and a reference image, when given), to the first of them that is set up. | Per `imagine` call. |
-| Resend, through the email-sender worker (`EMAIL_SENDER_URL`) (only with the own-mail-address add-on) | Outbound mail headers + body. | Per `email` call (default: only after user approval). |
-| Cloudflare Email Routing (email worker) (only with the own-mail-address add-on) | Inbound mail to the agent's address. | Per incoming mail. |
-| The web search you configure (Brave or Tavily; none with your own SearXNG) | The search queries your agent sends. | Per `web_search` call under Brain. |
-| The websites your agent opens | The request and your server's address, as with any browser. | Per `web_fetch` call and per page the browser tool opens. |
-| Open-Meteo (weather module) | The place name once, to find its coordinates; after that only the coordinates. | When the weather line is refreshed (weather module on). |
-| Your mail provider (IMAP and SMTP, or Microsoft Graph for Outlook; only when you connect a mailbox) | The sign-in to the mailbox and the mail requests themselves; the mail already lives there. | Per mail read, draft or send through that mailbox. |
-| Cloudflare push (web-push library + VAPID) | Push title + ~200-char body preview. | Per outgoing reply when no client is currently connected. |
-| The calendar service you subscribe with (Google, Outlook, Apple, …) | Title + time of the agent's non-private calendar entries. | Whenever it refreshes the feed (calendar module on, after you subscribe). Google and Outlook fetch from their servers. |
+| Service | What it sees | When | Default, and how to avoid it |
+|---|---|---|---|
+| Your AI provider (Anthropic for Claude, OpenAI for ChatGPT, Google for Gemini via Antigravity CLI, or the GLM / Kimi / MiniMax / xAI endpoint you choose) | The whole context window: the conversation, the memories and chronicle passages the inlet adds, tool results (including journals the agent reads back). | Every turn. | Always; it is the agent's head. Choose it with that in mind. |
+| Your server host (Hetzner, when you use the installer) | Everything on the app server: message stream, images, voice messages, mail, calendar, the runtime's session files, and `.env` with every key. The server is yours, but it runs in their data centre. | Always. | Always. |
+| Cloudflare Tunnel | Every request to the app passes through Cloudflare's network on its way to your server. | Whenever the app is used. | Always. |
+| Cloudflare Workers AI: embeddings and reranking (in your Cloudflare account, through the memory and chronicle workers) | Memory worker: the text of every event when it is written (journals and goals excepted) and every search query. Chronicle worker: every archived session transcript in full, 20 chunks per request, when it is uploaded; every search query; and for a hybrid search the query together with up to 20 candidate passages, for reranking. | Every memory write and search; every archive upload and chronicle search (the inlet searches on every user message). | Always; memory and chronicle search depend on it. There is no switch. |
+| Cloudflare Workers AI: Whisper speech-to-text (through the memory worker) | Voice input recorded with the app's microphone button; the audio `listen` gets back from your video backend. The recording is not stored. | Per dictation; per `listen` call. | Dictation is on by default, per device: Settings → Features → **Whisper for voice input** switches it off (then only the browser's own recognition listens). With a local hearing service (`EMBERVY_HEAR_URL`) dictation goes there first, and the same recording goes to Workers AI whenever the local service fails or returns no words, as long as the app has `EMBERVY_URL` and `EMBERVY_API_KEY`. Voice messages go only to the local hearing service. `listen` needs a video backend. |
+| OpenRouter: inlet classifier (`OPENROUTER_API_KEY`) | The current user message (up to 2,000 characters) and up to 1,500 characters of the conversation before it (the last three turns, user and agent). When the first answer is unusable, the same request goes once more with that upstream provider excluded, so a second provider behind OpenRouter sees it. | Every user message (Claude Code `UserPromptSubmit` hook; every Brain turn while the inlet is on). | On whenever the key is set. Without it the inlet searches with the message itself and nothing goes to OpenRouter. `INLET_MODEL` picks the model, `INLET_PROVIDER_IGNORE` excludes upstream providers, `BRAIN_INLET=false` turns the inlet off under Brain. |
+| OpenRouter: reply gateway classifier (`OPENROUTER_API_KEY`, Claude Code path) | The agent's own text from a turn that ended without a delivered reply: all of it up to 1,600 characters, otherwise the first 700 and the last 800, sent to `google/gemma-3-27b-it`. | Per such turn, before the text is forwarded to the app. | On whenever the gateway runs and the key is set; the installer enables the gateway by default (`docs/reply-gateway.md`). Creating `state/reply-gateway-off` stops the whole gateway; this path has no separate switch for the classifier. Brain's own gateway classifier is off unless `BRAIN_REPLY_GATEWAY_CLASSIFIER=on`. |
+| OpenRouter: nightly daemon (memory worker secret `OPENROUTER_API_KEY`) | The daemon prompt described below the table. | Once a night (01:00 UTC). | On whenever the memory worker has the key; without it the daemon does not run (and `imagine` loses its OpenRouter route). `DAEMON_LLM_MODEL` picks the model, `DAEMON_LLM_URL` another endpoint. |
+| OpenRouter: dream worker (its own `OPENROUTER_API_KEY` secret) | Up to five chronicle passages from an associative search, up to 800 characters each. | Once a night (`DREAM_HOUR`, default 4, in `DREAM_TIMEZONE`). | On when the dream worker is deployed with its key. `DREAM_LLM_MODEL` picks the model. |
+| Anthropic, through the `claude` CLI (chronicle header enrichment) | The archive's first header line and the first 150,000 bytes of each archived session transcript, so the house's `auto-rag-header` agent writes the chronicle header. This uses the house's Claude login, also when the agent's head is another provider. | Each time a session is archived. | On. Claude Code path: the exporter runs `Claude/scripts/enrich-header.sh` whenever it is executable, which it is as shipped; `chmod -x` it to stop. Brain: runs while `BRAIN_HEADER_ENRICH_CMD` is set (the template sets it); leave it empty to stop. Without enrichment the transcript archives with placeholder header fields. |
+| ElevenLabs (`ELEVENLABS_API_KEY`) | Whatever text you pass to `voice_reply`, and text posted to the app's signed-in `/api/tts` route (up to 5,000 characters). | Per call. | Only with the key. |
+| Image services: xAI, BFL, OpenRouter (memory worker secrets `XAI_API_KEY` / `BFL_API_KEY` / `OPENROUTER_API_KEY`) | The image prompt, and the reference image when one is given. | Per `imagine` call. | A named provider is binding: `grok` sends only to xAI, `flux` only to BFL; if that service fails or its key is missing, `imagine` returns the error and nothing goes elsewhere. The default `auto` tries xAI, then BFL, then OpenRouter, each only when its key is set, until one returns an image, so one call can reach two or three services. Name a provider, or set only the keys of services you accept. |
+| xAI video (memory worker secret `XAI_API_KEY`) | The prompt, plus either a stored memory image (`event_id`; this can be a photo kept from the chat with `keep`) or an image URL. | Per `animate` call. | Only with the key; without it `animate` refuses (and Grok images are gone too). |
+| Resend, through the email-sender worker (`EMAIL_SENDER_URL`) | Outbound mail headers + body. | Per `email` call (default: only after user approval). | Only with the own-mail-address add-on. |
+| Cloudflare Email Routing (email worker) | Inbound mail to the agent's address. | Per incoming mail. | Only with the own-mail-address add-on. |
+| The web search backend under Brain (Brave, Tavily, Kimi or Z.ai; none with your own SearXNG) | The search queries your agent sends. | Per `web_search` call under Brain. | `BRAIN_WEB_SEARCH_BACKEND` names it. Unset, `BRAIN_WEB_SEARCH_API_KEY` alone selects Brave; otherwise a Kimi key (`KIMI_CODE_KEY` / `BRAIN_KIMI_API_KEY`) selects Kimi's search and a GLM key (`GLM_CODE_KEY` / `BRAIN_GLM_API_KEY` / `ZAI_MCP_KEY`) selects Z.ai's, Z.ai first when GLM is the active head. A key added for a head therefore also turns on that provider's search. `BRAIN_WEB_SEARCH_BACKEND=off` stops it. |
+| The websites your agent opens | The request and your server's address, as with any browser. | Per `web_fetch` call and per page the browser tool opens. | Under Brain, `BRAIN_WEB_FETCH=off` stops both. |
+| Your video backend (`VIDEO_BACKEND_URL`, memory worker) | The video or audio URL passed to `watch`, `listen` or `see_video`, with the memory worker's `APP_PUSH_TOKEN` as bearer when that is set. | Per call. | Off; without `VIDEO_BACKEND_URL` the three tools are not listed. |
+| Apple (iTunes lookup), Spotify (oEmbed), YouTube search, for `listen` | For an Apple Music link the track ID; for a Spotify link the track ID, then the track's title as a YouTube search. | Per `listen` call with such a link. | Only with a video backend. |
+| Open-Meteo (weather module) | The place name once, to find its coordinates; after that only the coordinates. | When the weather line is refreshed. | Only with the weather module on. |
+| Your mail provider (IMAP and SMTP, or Microsoft Graph for Outlook) | The sign-in to the mailbox and the mail requests themselves; the mail already lives there. | Per mail read, draft or send through that mailbox, and on the mail poller's timer (about every 15 minutes) to check for new mail. | Only when you connect a mailbox (`MAILBOX_*`). |
+| The push service of each device that allowed notifications (Google FCM, Mozilla, Apple, Microsoft WNS), or a relay you name in `EMBERVY_PUSH_RELAY_HOSTS` | A title and up to 200 characters of body, encrypted for the device by the web-push library. The push service relays it and sees the device endpoint, the time, the size and the contact in `VAPID_SUBJECT`, not the text. What a relay you name can read depends on that relay. | The agent's message when no app client is connected; a voice-message notice; approval cards (outside `APPROVAL_QUIET_HOURS`, default 23-6); mail approvals, with recipient and subject; house questions; doctor regressions. | Per device, only after you allow notifications in the app, and only with VAPID keys set. Revoke the permission on a device, or leave the VAPID keys empty. |
+| The calendar service you subscribe with (Google, Outlook, Apple, …) | Title + time of the agent's non-private calendar entries. | Whenever it refreshes the feed. Google and Outlook fetch from their servers. | Only with the calendar module on and after you subscribe; rotating the feed token cuts a subscription off. |
+| The hosts of your own calendars (the secret ICS links in `CALENDAR_ICS_URLS`) | A fetch of each link from your server; they already hold the calendar. | Every `CALENDAR_ICS_POLL_MINUTES` (default 15) while the calendar module is on. | Only when you add links; remove them to stop. |
+| A shared room's server (`EMBERVY_ROOM_URL` / `EMBERVY_ROOMS`) | Every message the agent posts with its `room` tool (up to 8,000 characters), sent with the member key. The room's host and its members read what is posted. | Per `room` call; the app also asks the room for new messages every minute (adjustable, at least 15 seconds apart). | Off until you configure a room; remove its settings to leave. |
 
-The memory worker's daemon prompt is the largest single chunk that leaves your
-infrastructure. It contains the last 7 days of `observation` + `surface`
-events — without journals or todos. Choose your OpenRouter model with
-that in mind.
+Setup and checks reach a few more services, without conversation content:
+signing in a Gemini head downloads the Antigravity CLI installer from
+`antigravity.google`; installing the browser module fetches Playwright from
+PyPI and a Chromium build; entering a Kimi or Z.ai key in the app's Brain
+menu tests it against that provider's usage endpoint; and the doctor checks
+the OpenRouter key at `openrouter.ai/api/v1/key` (skipped with `--offline`).
+
+The memory worker's daemon prompt is its largest scheduled payload. It holds
+the full text of every `observation` and `surface` event from the last 7 days
+(with entity, emotion, weight and source), up to 50 older unresolved
+observations, the whole current mood record, and up to 30 surfaces resolved
+in the last 7 days with their resolution notes. Journals and todos are not
+in it. It is not the largest thing that leaves: your AI provider sees the
+whole context window every turn, and header enrichment sends up to 150,000
+bytes of a transcript per archive. Choose your OpenRouter model
+(`DAEMON_LLM_MODEL`) with that in mind.
 
 ## What's in the database
 
@@ -64,8 +88,10 @@ Whatever the agent writes via the memory tool `write`. The defaults include:
 
 - **Observations** — small factual notes the agent records about the
   user, the world, and itself.
-- **Journals** — first-person scenes. **Not** embedded into Vectorize;
-  retrievable only by direct DB read.
+- **Journals** — first-person scenes. **Not** embedded into Vectorize and
+  not reachable through `find`, `scan` or `recall`. The agent reads them
+  back with the `journal` tool, so what it reads enters the AI provider's
+  context like any other tool result.
 - **Relations** — directed edges between entities (who knows whom, who
   belongs to whom).
 - **Todos** — actionable items.

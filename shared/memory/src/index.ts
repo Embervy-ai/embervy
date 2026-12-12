@@ -10,7 +10,7 @@ import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/le
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.13";
+export const PRODUCT_VERSION = "1.0.14";
 
 
 export interface Env {
@@ -363,7 +363,7 @@ const TOOLS = [
   {
     name: "imagine",
     description:
-      "Generate an image from a text prompt. provider 'grok' (Grok Imagine Image 2.0, needs XAI_API_KEY; with a reference it keeps the face via the edit endpoint) or 'flux' (BFL Flux Pro / Flux Kontext Pro with reference, needs BFL_API_KEY). Default 'auto' = grok when configured, else flux; grok failures fall back to flux. Without those keys (or when both fail) it paints over OpenRouter with the house's OpenRouter key (Flux 3 by default, OPENROUTER_IMAGE_MODEL), charged to that key. Stored as event(kind=image) + base64 in images_data, pushed into the app by itself (do NOT embed the URL again in a reply).",
+      "Generate an image from a text prompt. provider 'grok' (Grok Imagine Image 2.0, needs XAI_API_KEY; with a reference it keeps the face via the edit endpoint) or 'flux' (BFL Flux Pro / Flux Kontext Pro with reference, needs BFL_API_KEY). A named provider is binding: only that service gets the prompt and the reference; if it fails or its key is missing, imagine returns the error and asks no other service. Default 'auto' may try the configured services in order: grok, then flux, then OpenRouter with the house's OpenRouter key (Flux 3 by default, OPENROUTER_IMAGE_MODEL, charged to that key), each only when its key is set. Stored as event(kind=image) + base64 in images_data, pushed into the app by itself (do NOT embed the URL again in a reply).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2678,9 +2678,38 @@ async function grokVideoFinish(env: Env, requestId: string, prompt: string, sour
   return jsonText(`Video done: ${Math.round(bytes.length / 1024)}KB, event ${eventId}${appUrl ? `, ${appUrl}` : ""} — already pushed into the app.`, { event_id: eventId, url: appUrl, request_id: requestId });
 }
 
+export type ImageProvider = "grok" | "flux" | "openrouter";
+
+// The image services imagine may send the prompt (and a reference image) to,
+// in the order it tries them. A named provider is binding: only that service,
+// and a missing key is an error. "auto" tries each configured service in turn.
+export function imageProviderOrder(providerArg: unknown, env: Pick<Env, "XAI_API_KEY" | "BFL_API_KEY" | "OPENROUTER_API_KEY">): ImageProvider[] {
+  const choice = String(providerArg ?? "").trim().toLowerCase() || "auto";
+  if (choice === "grok") {
+    if (!env.XAI_API_KEY) throw new Error("imagine: provider grok requested but XAI_API_KEY is not configured; nothing was sent to any image service.");
+    return ["grok"];
+  }
+  if (choice === "flux") {
+    if (!env.BFL_API_KEY) throw new Error("imagine: provider flux requested but BFL_API_KEY is not configured; nothing was sent to any image service.");
+    return ["flux"];
+  }
+  if (choice !== "auto") throw new Error(`imagine: unknown provider "${choice}" (use auto, grok or flux); nothing was sent to any image service.`);
+  const order: ImageProvider[] = [];
+  if (env.XAI_API_KEY) order.push("grok");
+  if (env.BFL_API_KEY) order.push("flux");
+  if (env.OPENROUTER_API_KEY) order.push("openrouter");
+  if (!order.length) {
+    throw new Error("imagine: no image service is set up. An image needs XAI_API_KEY (Grok Imagine), BFL_API_KEY (Flux) or OPENROUTER_API_KEY as a secret of the memory worker; nothing was generated and nothing was charged.");
+  }
+  return order;
+}
+
 async function toolImagine(env: Env, args: any) {
   const prompt = args.prompt as string;
   if (!prompt) throw new Error("imagine: prompt required");
+  // Decided before the reference image is fetched, so a refused choice costs no request.
+  const providerArg = String(args.provider ?? "").trim().toLowerCase() || "auto";
+  const order = imageProviderOrder(providerArg, env);
 
   const entity_name = args.entity_name as string | undefined;
   const emotion = (args.emotion as string) || "creative";
@@ -2716,17 +2745,11 @@ async function toolImagine(env: Env, args: any) {
   }
   const useKontext = !!refB64;
 
-  if (!env.XAI_API_KEY && !env.BFL_API_KEY && !env.OPENROUTER_API_KEY) {
-    throw new Error("imagine: no image service is set up. An image needs XAI_API_KEY (Grok Imagine), BFL_API_KEY (Flux) or OPENROUTER_API_KEY as a secret of the memory worker; nothing was generated and nothing was charged.");
-  }
-
   let imageBuffer: ArrayBuffer | null = null;
   let usedModel = useKontext ? "flux-kontext-pro" : "flux-pro";
   const failures: string[] = [];
 
-  const providerArg = String(args.provider ?? "auto");
-  const wantGrok = providerArg === "grok" || (providerArg === "auto" && !!env.XAI_API_KEY);
-  if (wantGrok && env.XAI_API_KEY) {
+  if (order.includes("grok")) {
     try {
       const grok = await grokImagineImage(env, prompt, refB64 ? `data:image/jpeg;base64,${refB64}` : undefined, width, height);
       if (grok) { imageBuffer = grok; usedModel = "grok-imagine-image-2.0"; }
@@ -2735,12 +2758,10 @@ async function toolImagine(env: Env, args: any) {
       console.error("imagine: grok threw:", e instanceof Error ? e.message : String(e));
       failures.push(`Grok: ${(e instanceof Error ? e.message : String(e)).slice(0, 120)}`);
     }
-  } else if (providerArg === "grok" && !env.XAI_API_KEY) {
-    throw new Error("imagine: provider grok requested but XAI_API_KEY is not configured");
   }
 
   const bflKey = env.BFL_API_KEY;
-  if (!imageBuffer && bflKey) {
+  if (!imageBuffer && bflKey && order.includes("flux")) {
     try {
       const endpoint = useKontext
         ? "https://api.bfl.ai/v1/flux-kontext-pro"
@@ -2787,7 +2808,7 @@ async function toolImagine(env: Env, args: any) {
     }
   }
 
-  if (!imageBuffer && env.OPENROUTER_API_KEY) {
+  if (!imageBuffer && order.includes("openrouter")) {
     try {
       const routed = await openRouterImage(env, prompt, refB64 ? `data:image/jpeg;base64,${refB64}` : undefined, width, height);
       if ("bytes" in routed) { imageBuffer = routed.bytes; usedModel = `openrouter:${env.OPENROUTER_IMAGE_MODEL?.trim() || OPENROUTER_IMAGE_MODEL_DEFAULT}`; }
@@ -2799,7 +2820,11 @@ async function toolImagine(env: Env, args: any) {
   }
 
   if (!imageBuffer) {
-    throw new Error(`imagine: no image — ${failures.join("; ") || "no provider answered"}. Nothing was stored.`);
+    const why = failures.join("; ") || "no provider answered";
+    if (providerArg !== "auto") {
+      throw new Error(`imagine: provider ${providerArg} failed — ${why}. Nothing was stored, and no other image service was asked.`);
+    }
+    throw new Error(`imagine: no image — ${why}. Nothing was stored.`);
   }
 
   const uint8Array = new Uint8Array(imageBuffer);
