@@ -10,7 +10,7 @@ import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/le
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.14";
+export const PRODUCT_VERSION = "1.0.15";
 
 
 export interface Env {
@@ -27,11 +27,11 @@ export interface Env {
   DAEMON_MAX_TOKENS?: string;
   DAEMON_TIMEOUT_MS?: string;
   EMBERVY_DREAM?: string; // Optional mirror of the house choice for health reporting.
-  PUBLIC_URL?: string;
   BFL_API_KEY?: string;       
   XAI_API_KEY?: string;       
   OPENROUTER_IMAGE_MODEL?: string; 
   VIDEO_BACKEND_URL?: string;
+  VIDEO_BACKEND_TOKEN?: string;
   APP_URL?: string;           
   APP_PUSH_TOKEN?: string;    
   PUBLIC_IMAGES?: string;     // Private by default because numeric IDs are enumerable.
@@ -471,6 +471,13 @@ const VIDEO_TOOLS = new Set(["watch", "listen", "see_video"]);
 
 function videoBackendUrl(env: Env): string {
   return env.VIDEO_BACKEND_URL?.trim() ?? "";
+}
+
+function videoBackendHeaders(env: Env): Record<string, string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = env.VIDEO_BACKEND_TOKEN?.trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
 }
 
 function listedTools(env: Env) {
@@ -2424,7 +2431,7 @@ async function toolCollide(env: Env, args: any) {
 
   const allHits: { seed: string; events: EventHotRow[]; cold: any[] }[] = [];
   const allTouchedIds = new Set<number>();
-  for (const seed of args.seeds.slice(0, 5)) {
+  for (const [index, seed] of args.seeds.slice(0, 5).entries()) {
     try {
       const vec = await getEmbedding(env, seed);
       const result = await env.VECTORS.query(vec, { topK: Math.min(limitPerSeed * 3, VECTORIZE_MAX_TOPK_WITH_METADATA), returnMetadata: "all" });
@@ -2451,8 +2458,8 @@ async function toolCollide(env: Env, args: any) {
       const delivered = await deliveryRows(env, rows.results);
       delivered.forEach(row => allTouchedIds.add(row.id));
       allHits.push({ seed, events: delivered, cold: cold.hits });
-    } catch (e) {
-      console.error(`Collide seed "${seed}" failed`, isErr(e));
+    } catch {
+      console.error(`Collide seed index ${index} failed`);
       const cold = await recallStructured(env, { query: seed, limit: limitPerSeed }).catch(() => ({ hits: [] }));
       allHits.push({ seed, events: [], cold: cold.hits });
     }
@@ -3022,11 +3029,9 @@ async function toolWatch(env: Env, args: any) {
   if (!backendUrl) throw new Error("watch: VIDEO_BACKEND_URL env var not set (your video backend's public URL)");
   const max_frames = Math.min((args.max_frames as number) || 5, 10);
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (env.APP_PUSH_TOKEN) headers["Authorization"] = `Bearer ${env.APP_PUSH_TOKEN}`;
   const resp = await fetch(`${backendUrl}/watch`, {
     method: "POST",
-    headers,
+    headers: videoBackendHeaders(env),
     body: JSON.stringify({ url, max_frames }),
   });
   if (!resp.ok) {
@@ -3096,12 +3101,9 @@ async function toolListen(env: Env, args: any) {
     url = resolved.url;
   }
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (env.APP_PUSH_TOKEN) headers["Authorization"] = `Bearer ${env.APP_PUSH_TOKEN}`;
-
   const resp = await fetch(`${backendUrl}/audio`, {
     method: "POST",
-    headers,
+    headers: videoBackendHeaders(env),
     body: JSON.stringify({ url }),
   });
   if (!resp.ok) {
@@ -3153,11 +3155,9 @@ async function toolSeeVideo(env: Env, args: any) {
   if (!backendUrl) throw new Error("see_video: VIDEO_BACKEND_URL env var not set");
   const max_frames = Math.min((args.max_frames as number) || 5, 10);
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (env.APP_PUSH_TOKEN) headers["Authorization"] = `Bearer ${env.APP_PUSH_TOKEN}`;
   const resp = await fetch(`${backendUrl}/watch`, {
     method: "POST",
-    headers,
+    headers: videoBackendHeaders(env),
     body: JSON.stringify({ url, max_frames }),
   });
   if (!resp.ok) {

@@ -184,7 +184,12 @@ async function mailboxDraftAccess() {
   }
   const mail = await import("../../shared/mail/imap");
   if ((provider && !["imap", "custom", ...Object.keys(mail.KNOWN_PROVIDERS)].includes(provider)) || !process.env.MAILBOX_HOST || !process.env.MAILBOX_USER || !process.env.MAILBOX_APP_PASSWORD) throw new Error(S("mailboxWrite.providerMissing"));
-  const account = { host: process.env.MAILBOX_HOST, port: Number(process.env.MAILBOX_PORT || 993), secure: process.env.MAILBOX_SECURE !== "false", user: process.env.MAILBOX_USER, appPassword: process.env.MAILBOX_APP_PASSWORD };
+  const { parseSmtpOverrides } = await import("../../shared/mail/smtp");
+  const account = {
+    host: process.env.MAILBOX_HOST, port: Number(process.env.MAILBOX_PORT || 993), secure: process.env.MAILBOX_SECURE !== "false",
+    user: process.env.MAILBOX_USER, appPassword: process.env.MAILBOX_APP_PASSWORD,
+    ...parseSmtpOverrides(process.env.MAILBOX_SMTP_HOST, process.env.MAILBOX_SMTP_PORT, process.env.MAILBOX_SMTP_SECURE),
+  };
   const folder = process.env.MAILBOX_DRAFTS_FOLDER || "Drafts";
   return { identity: JSON.stringify([provider, account.host, account.port, account.user, folder]), read: (id: string) => mail.readDraft(account, Number(id), folder),
     append: (opts: { to: string; subject: string; body: string; inReplyTo?: string }) => { requireMailboxWriting(); return mail.appendDraft(account, opts, folder); },
@@ -1482,8 +1487,8 @@ async function handleGptModelSwitch(args: string): Promise<string> {
 }
 
 function readWatchdogStatus(): string {
-  const STATE_PATH = process.env.WATCHDOG_STATE_PATH
-    ?? `${houseHome(process.env, existsSync)}/state/watchdog_state.json`;
+  const STATE_PATH = process.env.WATCHDOG_STATE_PATH?.trim()
+    || join(houseHome(process.env, existsSync), "state", "watchdog_state.json");
   try {
     const raw = readFileSync(STATE_PATH, "utf-8");
     const s = JSON.parse(raw) as {
@@ -1813,7 +1818,9 @@ app.post("/api/brain/chatgpt-signin/code", async (c) => {
   }
 });
 
+const MAX_VOICE_BYTES = positiveFiniteSetting(process.env.MAX_VOICE_BYTES, 20 * 1024 * 1024);
 const HEAR_URL = process.env.EMBERVY_HEAR_URL || "";
+const HEAR_FALLBACK = /^(1|true|on)$/i.test(process.env.EMBERVY_HEAR_FALLBACK?.trim() ?? "");
 const HEAR_PROMPT = process.env.EMBERVY_HEAR_PROMPT || "";
 const VOICE_MESSAGES = process.env.EMBERVY_VOICE_MESSAGES === "1";
 const VOICE_MIN_BYTES = 2000;
@@ -1902,13 +1909,12 @@ async function hearVoice(path: string, message: boolean, duration = 0): Promise<
   }
 }
 
-const VOICE_MAX_BYTES = 20 * 1024 * 1024;
 app.post("/api/voice/transcribe", async (c) => {
   if (!HEAR_URL && (!EMBERVY_URL || !EMBERVY_API_KEY)) return c.json({ error: "voice transcription is not configured" }, 503);
-  if (Number(c.req.header("content-length") || 0) > VOICE_MAX_BYTES) return c.json({ error: "recording too large" }, 413);
+  if (Number(c.req.header("content-length") || 0) > MAX_VOICE_BYTES) return c.json({ error: "recording too large" }, 413);
   const bytes = new Uint8Array(await c.req.arrayBuffer());
   if (!bytes.length) return c.json({ error: "empty recording" }, 400);
-  if (bytes.length > VOICE_MAX_BYTES) return c.json({ error: "recording too large" }, 413);
+  if (bytes.length > MAX_VOICE_BYTES) return c.json({ error: "recording too large" }, 413);
   const language = (c.req.query("language") || "").slice(0, 35);
   const type = (c.req.header("content-type") || "application/octet-stream").split(";")[0].trim().slice(0, 100);
   if (HEAR_URL) {
@@ -1923,7 +1929,8 @@ app.post("/api/voice/transcribe", async (c) => {
     } finally {
       try { unlinkSync(tmp); } catch {}
     }
-    if (!EMBERVY_URL || !EMBERVY_API_KEY) return c.json({ error: "transcription failed: ears unavailable" }, 502);
+    if (!HEAR_FALLBACK) return c.json({ error: "local transcription failed or returned no text; remote fallback is disabled" }, 502);
+    if (!EMBERVY_URL || !EMBERVY_API_KEY) return c.json({ error: "local transcription failed or returned no text; remote fallback is not configured" }, 502);
   }
   let res: Response;
   try {
@@ -2214,7 +2221,6 @@ app.get("/api/reactions", (c) => {
 });
 
 const { maxBytes: MAX_IMAGE_BYTES, extensions: ALLOWED_IMAGE_EXTS } = mediaPolicy();
-const MAX_VOICE_BYTES = positiveFiniteSetting(process.env.MAX_VOICE_BYTES, 20 * 1024 * 1024); // 20 MB
 const SERVE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,8}$/;
 // Active file types must download instead of running scripts on the app's origin.
 const INLINE_EXTS = new Set([
@@ -3591,7 +3597,7 @@ app.use("/*", serveStatic({ root: "./public" }));
 const uploadBodyLimits = new Map([
   ["/api/image", MAX_IMAGE_BYTES + REQUEST_BODY_MAX],
   ["/api/voice", MAX_VOICE_BYTES + REQUEST_BODY_MAX],
-  ["/api/voice/transcribe", VOICE_MAX_BYTES],
+  ["/api/voice/transcribe", MAX_VOICE_BYTES],
 ]);
 // Bun has one transport ceiling; the reader enforces the smaller default before parsing.
 const transportBodyMax = Math.max(REQUEST_BODY_MAX, MAX_LOOK_BODY_BYTES, ...uploadBodyLimits.values());

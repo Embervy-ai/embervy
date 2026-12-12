@@ -268,6 +268,53 @@ test("all bridge writers delegate settings to the extractor", () => {
   expect(loop).not.toContain("EMBERVY_BRIDGE_TURNS:-40");
 });
 
+for (const [backend, reason, login] of [
+  ["glm", "GLM_CODE_KEY missing"],
+  ["kimi", "KIMI_CODE_KEY missing"],
+  ["minimax", "MINIMAX_CODE_KEY missing"],
+  ["gpt", "subscription login"],
+  ["gpt", "subscription login", "invalid"],
+  ["gpt", "adapter script missing", "valid"],
+  ["gpt", "adapter did not start", "unhealthy"],
+  ["unknown", "unsupported backend"],
+]) {
+  test(`backend ${backend} aborts before starting the CLI: ${reason} (${login ?? "unset"})`, () => {
+    const home = mkdtempSync(join(tmpdir(), "loop-backend-"));
+    try {
+      const bin = join(home, "bin");
+      mkdirSync(bin);
+      for (const command of ["pgrep", "systemctl", "curl", "setsid"]) {
+        writeFileSync(join(bin, command), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+      }
+      writeFileSync(join(bin, "sleep"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+      for (const command of ["claude", "tmux"]) {
+        writeFileSync(join(bin, command), '#!/bin/bash\ntouch "$HOME/started"\nexit 1\n', { mode: 0o755 });
+      }
+      const auth = join(home, "auth.json");
+      if (login) writeFileSync(auth, login === "invalid" ? "{}" : JSON.stringify({ tokens: { access_token: "test-token" } }));
+      if (login === "unhealthy") {
+        mkdirSync(join(home, "shared/tools"), { recursive: true });
+        writeFileSync(join(home, "shared/tools/chatgpt-oauth-adapter.ts"), "export {};\n");
+      }
+      for (const TMUX of ["", "/tmp/test-socket,1,0"]) {
+        const run = Bun.spawnSync(["bash", join(import.meta.dir, "start-claude-loop.sh")], {
+          cwd: home, timeout: 3000,
+          env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, EMBERVY_HOME: home,
+            TMUX, EMBERVY_TMUX_SOCKET: "test-socket", EMBERVY_BACKEND: backend, CHATGPT_AUTH_FILE: auth },
+        });
+        const error = run.stderr.toString().trim();
+        expect(run.exitCode).toBe(1);
+        expect(error).toContain(`EMBERVY_BACKEND=${backend}`);
+        expect(error).toContain(reason);
+        expect(error).toContain("startup aborted");
+        expect(readFileSync(join(home, "logs/claude-loop.log"), "utf8")).toContain(error);
+        expect(existsSync(join(home, "started"))).toBe(false);
+        expect(existsSync(join(home, "state/watchdog_engine_thresholds"))).toBe(false);
+      }
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+}
+
 test("startup ignores login-only transcripts but builds a conversation bridge", () => {
   for (const conversation of [false, true]) {
     const home = mkdtempSync(join(tmpdir(), "loop-bridge-"));

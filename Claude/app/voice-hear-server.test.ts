@@ -99,10 +99,10 @@ test("dictation: the ears' plain words, no tone line; the temporary file is gone
   }
 }, 30_000);
 
-test("ears down: the voice message says it was not heard, dictation falls back to the worker", async () => {
+test("local service unavailable: the voice message stays unheard and only dictation uses the enabled fallback", async () => {
   const ears = fakeEars(() => new Response("busy", { status: 503 }));
   const worker = Bun.serve({ port: 0, fetch: () => Response.json({ text: "From the worker." }) });
-  const app = await startApp({ EMBERVY_HEAR_URL: ears.url, EMBERVY_URL: `http://127.0.0.1:${worker.port}`, EMBERVY_API_KEY: "voice-key" });
+  const app = await startApp({ EMBERVY_HEAR_URL: ears.url, EMBERVY_HEAR_FALLBACK: "on", EMBERVY_URL: `http://127.0.0.1:${worker.port}`, EMBERVY_API_KEY: "voice-key" });
   try {
     const sent = await fetch(`${app.base}/api/voice`, { method: "POST", headers: { ...viaTunnel, cookie: app.cookie }, body: voiceForm(4000) });
     expect(sent.status).toBe(200);

@@ -1,6 +1,24 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
-import { envelope, sendRaw } from "./smtp";
+import { envelope, parseSmtpOverrides, sendRaw } from "./smtp";
+
+describe("optional SMTP settings", () => {
+  test("valid settings override the endpoint and preserve explicit TLS choices", () => {
+    expect(parseSmtpOverrides(" relay.example.test ", " 587 ", "false")).toEqual({
+      smtpHost: "relay.example.test", smtpPort: 587, smtpSecure: false,
+    });
+    expect(parseSmtpOverrides(undefined, "1", "true")).toMatchObject({ smtpPort: 1, smtpSecure: true });
+    expect(parseSmtpOverrides(undefined, "65535").smtpPort).toBe(65535);
+  });
+
+  test("blank or invalid settings leave the defaults in effect", () => {
+    expect(parseSmtpOverrides(" ", "", " ")).toEqual(parseSmtpOverrides());
+    expect(parseSmtpOverrides("", "", "invalid").smtpSecure).toBeUndefined();
+    for (const port of ["0", "-1", "65536", "587.5", "587x", "0x1d1", "1e3"]) {
+      expect(parseSmtpOverrides(undefined, port).smtpPort).toBeUndefined();
+    }
+  });
+});
 
 // Read recipients only from headers, hide Bcc in transmitted data, and handle
 // multiple response lines per packet with a timeout.

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { firstTurnItem, gatewayPlan, gatewayRoomReply, isRoomTurn, isScheduledTurn, migrateReplyGateway, pipeTurnSpeech, replyGatewayOffPath, settleTurnSpeech } from "./brain";
+import { classifyReplyOrNote, firstTurnItem, gatewayPlan, gatewayRoomReply, isRoomTurn, isScheduledTurn, migrateReplyGateway, pipeTurnSpeech, replyClassifierConfig, replyGatewayOffPath, settleTurnSpeech } from "./brain";
 import { ALIASES } from "./aliases";
 import { CLI_NO_OUTPUT_PROMPT, isCliNoOutputPrompt, PipeVisibleContext, TurnAccumulator } from "./claude-pipe";
 
@@ -15,6 +15,24 @@ const roomPrompt = '<channel source="app" kind="room" room="work">\nQuestion\n</
 const prose = { replied: false, prose: "Answer", missing: ["Missing reply"] };
 
 describe("live reply gateway", () => {
+  test("only the default classifier endpoint inherits the shared key", async () => {
+    const env = { OPENROUTER_API_KEY: "shared-key" };
+    const endpoint = "https://openrouter.ai/api/v1/chat/completions";
+    expect(replyClassifierConfig(env).key).toBe("shared-key");
+    expect(replyClassifierConfig({ ...env, BRAIN_REPLY_GATEWAY_CLASSIFIER_URL: endpoint }).key).toBe("shared-key");
+    for (const url of ["https://classifier.example/test", "https://openrouter.ai.example/test", "http://openrouter.ai/api/v1/chat/completions"]) {
+      const custom = { ...env, BRAIN_REPLY_GATEWAY_CLASSIFIER_URL: url };
+      expect(replyClassifierConfig(custom).key).toBe("");
+      const config = replyClassifierConfig({ ...custom, BRAIN_REPLY_GATEWAY_CLASSIFIER_API_KEY: "  " });
+      let calls = 0;
+      const request = (async () => { calls++; return new Response(null, { status: 401 }); }) as typeof fetch;
+      expect(await classifyReplyOrNote("Text", config, request)).toEqual({ verdict: "REPLY", reason: "no-key" });
+      expect(calls).toBe(0);
+      expect(replyClassifierConfig({ ...custom, BRAIN_REPLY_GATEWAY_CLASSIFIER_API_KEY: "explicit" }).key).toBe("explicit");
+      expect(replyClassifierConfig({ ...custom, BRAIN_REPLY_GATEWAY_CLASSIFIER_KEY: "legacy" }).key).toBe("legacy");
+    }
+  });
+
   test("the same process disables both paths and enables them again after removal", () => temporary((dir) => {
     const file = join(dir, "reply-gateway-off");
     const plan = () => gatewayPlan("app", prose, "Question", file);

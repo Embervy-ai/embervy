@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-test("draft reservation survives filing failure and restart while APPEND survives logout failure", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "imap-out-"));
+async function runWithMailbox(dir: string, body: string, recovery = false) {
   const script = `
     import { mock } from "bun:test";
+    import assert from "node:assert/strict";
     let mode = "throw", sends = 0, moves = 0, appends = [];
     mock.module("imapflow", () => ({ ImapFlow: class {
       mailbox = { uidValidity: 17n };
@@ -18,9 +18,52 @@ test("draft reservation survives filing failure and restart while APPEND survive
       async logout() { if (mode === "logout") throw new Error("logout unavailable"); }
       close() {}
     } }));
-    mock.module(${JSON.stringify(join(import.meta.dir, "smtp.ts"))}, () => ({ envelope: () => ({ recipients: [] }), deriveSmtpHost: () => "smtp.example.test", sendRaw: async () => { sends++; await Bun.sleep(10); return { ok: true, detail: "SMTP result" }; } }));
+    const smtpPath = ${JSON.stringify(join(import.meta.dir, "smtp.ts"))};
+    const { deriveSmtpHost, envelope, parseSmtpOverrides } = await import(smtpPath);
+    const endpoints = [];
+    mock.module(smtpPath, () => ({ deriveSmtpHost, envelope, parseSmtpOverrides,
+      sendRaw: async ({ host, port, secure }) => {
+        sends++;
+        endpoints.push({ host, port, secure });
+        await Bun.sleep(10);
+        return { ok: true, detail: "SMTP result" };
+      },
+    }));
     const { sendDraft, appendDraft } = await import(${JSON.stringify(join(import.meta.dir, "imap.ts"))});
     const account = { host: "imap.example.test", port: 993, secure: true, user: "sender@example.test", appPassword: "test" };
+    ${body}
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, EMBERVY_HOME: dir, RECOVERY: String(recovery) }, stdout: "pipe", stderr: "pipe" });
+  const error = await new Response(child.stderr).text();
+  expect({ code: await child.exited, error }).toEqual({ code: 0, error: "" });
+}
+
+test("draft submission uses SMTP overrides and falls back to the derived endpoint", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "imap-smtp-"));
+  try {
+    await runWithMailbox(dir, `
+      mode = "success";
+      const cases = [
+        [{}, "smtp.example.test", 465, true],
+        [{ smtpHost: "  " }, "smtp.example.test", 465, true],
+        [parseSmtpOverrides("", "", ""), "smtp.example.test", 465, true],
+        [parseSmtpOverrides(" relay.example.test ", "587"), "relay.example.test", 587, true],
+        [parseSmtpOverrides(" relay.example.test ", "587", "false"), "relay.example.test", 587, false],
+        [{ smtpHost: " relay.example.test ", smtpPort: 2465, smtpSecure: true }, "relay.example.test", 2465, true],
+        [{ smtpSecure: false }, "smtp.example.test", 465, false],
+      ];
+      for (const [index, [overrides, host, port, secure]] of cases.entries()) {
+        const result = await sendDraft({ ...account, ...overrides }, index + 1);
+        assert.equal(result.ok, true, result.detail);
+        assert.deepEqual(endpoints[index], { host, port, secure });
+      }
+    `);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("draft reservation survives filing failure and restart while APPEND survives logout failure", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "imap-out-"));
+  const script = `
     if (process.env.RECOVERY === "true") {
       mode = "success";
       const result = await sendDraft(account, 1);
@@ -50,10 +93,6 @@ test("draft reservation survives filing failure and restart while APPEND survive
     }
   `;
   try {
-    for (const recovery of [false, true]) {
-      const child = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, EMBERVY_HOME: dir, RECOVERY: String(recovery) }, stdout: "pipe", stderr: "pipe" });
-      const error = await new Response(child.stderr).text();
-      expect({ code: await child.exited, error }).toEqual({ code: 0, error: "" });
-    }
+    for (const recovery of [false, true]) await runWithMailbox(dir, script, recovery);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

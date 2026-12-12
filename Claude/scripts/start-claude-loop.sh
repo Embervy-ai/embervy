@@ -22,12 +22,75 @@ TMUX_SESSION="${EMBERVY_TMUX_SESSION:-embervy}"
 APP_HOST="${EMBERVY_APP_HOST:-127.0.0.1}"
 APP_PORT="${EMBERVY_APP_PORT:-3030}"
 
+backend_error() {
+  local message="$(date -Iseconds) loop: EMBERVY_BACKEND=${EMBERVY_BACKEND}: $1; startup aborted"
+  printf '%s\n' "$message" >&2
+  mkdir -p "$EMBERVY_HOME/logs" && printf '%s\n' "$message" >> "$EMBERVY_HOME/logs/claude-loop.log"
+  exit 1
+}
+
+adapter_ready() {
+  curl -fsS -m 3 "http://127.0.0.1:${GPT_ADAPTER_PORT}/health" 2>/dev/null | grep -q '"ok":true'
+}
+
+prepare_adapter() {
+  local auth_file adapter runtime candidate
+  auth_file="$(embervy_chatgpt_auth)"
+  # The health endpoint alone does not establish that a login is present.
+  if [ ! -s "$auth_file" ] || ! python3 -c '
+import json, sys
+token = json.load(sys.stdin)["tokens"]["access_token"]
+sys.exit(0 if isinstance(token, str) and token.strip() else 1)
+' < "$auth_file" 2>/dev/null; then
+    backend_error "missing or invalid subscription login; sign in first"
+  fi
+  GPT_ADAPTER_PORT="${GPT_ADAPTER_PORT:-3041}"
+  adapter_ready && return 0
+  adapter="$EMBERVY_HOME/shared/tools/chatgpt-oauth-adapter.ts"
+  [ -r "$adapter" ] || backend_error "local adapter script missing or unreadable"
+  runtime="$(command -v bun || true)"
+  if [ -z "$runtime" ]; then
+    for candidate in /root/.bun/bin/bun /usr/local/bin/bun "$HOME/.bun/bin/bun"; do
+      [ -x "$candidate" ] && runtime="$candidate" && break
+    done
+  fi
+  [ -n "$runtime" ] || backend_error "adapter runtime not found on PATH"
+  # Keep the adapter alive across loop restarts.
+  mkdir -p "$EMBERVY_HOME/logs"
+  setsid nohup env ADAPTER_PORT="$GPT_ADAPTER_PORT" \
+    CHATGPT_AUTH_FILE="$auth_file" \
+    ADAPTER_MODEL="${EMBERVY_GPT_MODEL:-gpt-5.6-terra}" \
+    ADAPTER_EFFORT="${EMBERVY_GPT_EFFORT:-}" \
+    ADAPTER_CACHE_KEY="${EMBERVY_GPT_CACHE_KEY:-embervy-$(basename "$EMBERVY_HOME")}" \
+    "$runtime" "$adapter" >> "$EMBERVY_HOME/logs/chatgpt-oauth-adapter.log" 2>&1 < /dev/null &
+  for _ in {1..10}; do
+    adapter_ready && return 0
+    sleep 1
+  done
+  adapter_ready || backend_error "local adapter did not start; see logs/chatgpt-oauth-adapter.log"
+}
+
+# A detached session cannot propagate the child's startup error to its caller.
+require_backend() {
+  local key
+  case "${EMBERVY_BACKEND:-claude}" in
+    claude) ;;
+    glm|kimi|minimax)
+      key="${EMBERVY_BACKEND^^}_CODE_KEY"
+      [[ ${!key:-} =~ [^[:space:]] ]] || backend_error "$key missing"
+      ;;
+    gpt) prepare_adapter ;;
+    *) backend_error "unsupported backend" ;;
+  esac
+}
+
 if [ -n "${TMUX:-}" ]; then
   if [ "$(basename -- "${TMUX%%,*}")" != "$(embervy_tmux_socket)" ]; then
     unset TMUX TMUX_PANE
   fi
 fi
 if [ -z "${TMUX:-}" ]; then
+  require_backend
   if [ -t 1 ]; then
     if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
       active=""
@@ -48,11 +111,11 @@ if [ -z "${TMUX:-}" ]; then
         tmux kill-session -t "$TMUX_SESSION"
       fi
     fi
-    embervy_tmux new-session -s "$TMUX_SESSION" -c "$EMBERVY_HOME" "$0 $*"
+    embervy_tmux new-session -e "EMBERVY_BACKEND=${EMBERVY_BACKEND:-claude}" -s "$TMUX_SESSION" -c "$EMBERVY_HOME" "$0 $*"
     exit $?
   else
     if ! tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
-      tmux new-session -d -s "$TMUX_SESSION" -c "$EMBERVY_HOME" "$0 $*" || exit 1
+      tmux new-session -d -e "EMBERVY_BACKEND=${EMBERVY_BACKEND:-claude}" -s "$TMUX_SESSION" -c "$EMBERVY_HOME" "$0 $*" || exit 1
     fi
     while tmux has-session -t "$TMUX_SESSION" 2>/dev/null; do sleep 10; done
     exit 0
@@ -315,6 +378,7 @@ export CLAUDE_CODE_SILENT_TURN_REMINDER="${CLAUDE_CODE_SILENT_TURN_REMINDER-0}"
 # MCP subprocesses need the app's tokens. The .env is read as data, never run.
 embervy_env_load -x "$EMBERVY_HOME/Claude/app/.env"
 unset EMBERVY_MAIN_BRIDGE_TOKEN
+require_backend
 
 # Headless runs share the transcript folder, so the newest file need not be the main session.
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$HOME/.claude/projects/$(echo "$EMBERVY_HOME" | tr / -)}"
@@ -335,115 +399,72 @@ RUNNING_ENGINE=claude
 ENGINE_WINDOW=generic
 case "${EMBERVY_BACKEND:-claude}" in
   glm)
-    if [ -n "${GLM_CODE_KEY:-}" ]; then
-      RUNNING_ENGINE=glm
-      export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
-      export ANTHROPIC_AUTH_TOKEN="$GLM_CODE_KEY"
-      unset ANTHROPIC_API_KEY   # Both authentication keys together cause a 401.
-      export API_TIMEOUT_MS="3000000"
-      BACKEND_MODEL_ARGS=(--model "${EMBERVY_GLM_MODEL:-glm-5.2[1m]}")
-      echo "$(date -Iseconds) loop: engine GLM (${EMBERVY_GLM_MODEL:-glm-5.2[1m]}, z.ai)" >> "$LOG"
-    else
-      echo "$(date -Iseconds) loop: EMBERVY_BACKEND=glm but GLM_CODE_KEY missing — falling back to claude" >> "$LOG"
-    fi
+    RUNNING_ENGINE=glm
+    export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
+    export ANTHROPIC_AUTH_TOKEN="$GLM_CODE_KEY"
+    unset ANTHROPIC_API_KEY   # Both authentication keys together cause a 401.
+    export API_TIMEOUT_MS="3000000"
+    BACKEND_MODEL_ARGS=(--model "${EMBERVY_GLM_MODEL:-glm-5.2[1m]}")
+    echo "$(date -Iseconds) loop: engine GLM (${EMBERVY_GLM_MODEL:-glm-5.2[1m]}, z.ai)" >> "$LOG"
     ;;
   kimi)
-    if [ -n "${KIMI_CODE_KEY:-}" ]; then
-      export ANTHROPIC_BASE_URL="${EMBERVY_KIMI_BASE:-https://api.kimi.com/coding}"
-      export ANTHROPIC_AUTH_TOKEN="$KIMI_CODE_KEY"
-      unset ANTHROPIC_API_KEY
-      export API_TIMEOUT_MS="3000000"
-      KIMI_MODEL="${EMBERVY_KIMI_MODEL:-kimi-for-coding}"
-      KIMI_WINDOW=262144
-      [ "$KIMI_MODEL" = kimi-for-coding ] && KIMI_WINDOW=1048576
-      # Validate before arithmetic: bound both digit count and capacity, rejecting
-      # expressions, leading zeroes and oversized integers without evaluating them.
-      if [ "${EMBERVY_KIMI_CONTEXT+x}" = x ]; then
-        if [[ "$EMBERVY_KIMI_CONTEXT" =~ ^[1-9][0-9]{0,7}$ ]] \
-          && (( EMBERVY_KIMI_CONTEXT >= 1024 && EMBERVY_KIMI_CONTEXT <= 10000000 )); then
-          KIMI_WINDOW="$EMBERVY_KIMI_CONTEXT"
-        else
-          echo "$(date -Iseconds) loop: invalid EMBERVY_KIMI_CONTEXT (expected integer 1024..10000000, no leading zeroes) — using model default ${KIMI_WINDOW}-token window" >> "$LOG"
-        fi
+    export ANTHROPIC_BASE_URL="${EMBERVY_KIMI_BASE:-https://api.kimi.com/coding}"
+    export ANTHROPIC_AUTH_TOKEN="$KIMI_CODE_KEY"
+    unset ANTHROPIC_API_KEY
+    export API_TIMEOUT_MS="3000000"
+    KIMI_MODEL="${EMBERVY_KIMI_MODEL:-kimi-for-coding}"
+    KIMI_WINDOW=262144
+    [ "$KIMI_MODEL" = kimi-for-coding ] && KIMI_WINDOW=1048576
+    # Validate before arithmetic: bound both digit count and capacity, rejecting
+    # expressions, leading zeroes and oversized integers without evaluating them.
+    if [ "${EMBERVY_KIMI_CONTEXT+x}" = x ]; then
+      if [[ "$EMBERVY_KIMI_CONTEXT" =~ ^[1-9][0-9]{0,7}$ ]] \
+        && (( EMBERVY_KIMI_CONTEXT >= 1024 && EMBERVY_KIMI_CONTEXT <= 10000000 )); then
+        KIMI_WINDOW="$EMBERVY_KIMI_CONTEXT"
+      else
+        echo "$(date -Iseconds) loop: invalid EMBERVY_KIMI_CONTEXT (expected integer 1024..10000000, no leading zeroes) — using model default ${KIMI_WINDOW}-token window" >> "$LOG"
       fi
-      export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$KIMI_WINDOW"
-      export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$KIMI_WINDOW"
-      # Keep the CLI's blocking limit beyond the default cut, also for overrides.
-      export CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE="$(( KIMI_WINDOW * 95 / 100 ))"
-      # Preserve the old 180k/210k policy at 262144 tokens; scale with capacity.
-      export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_KIMI:-$(( KIMI_WINDOW * 180000 / 262144 ))}"
-      export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_KIMI:-$(( KIMI_WINDOW * 210000 / 262144 ))}"
-      RUNNING_ENGINE=kimi; ENGINE_WINDOW=own
-      BACKEND_MODEL_ARGS=(--model "$KIMI_MODEL")
-      echo "$(date -Iseconds) loop: engine Kimi (${KIMI_MODEL}, kimi.com/coding, ${KIMI_WINDOW}-token window)" >> "$LOG"
-    else
-      echo "$(date -Iseconds) loop: EMBERVY_BACKEND=kimi but KIMI_CODE_KEY missing — falling back to claude" >> "$LOG"
     fi
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$KIMI_WINDOW"
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$KIMI_WINDOW"
+    # Keep the CLI's blocking limit beyond the default cut, also for overrides.
+    export CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE="$(( KIMI_WINDOW * 95 / 100 ))"
+    # Preserve the old 180k/210k policy at 262144 tokens; scale with capacity.
+    export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_KIMI:-$(( KIMI_WINDOW * 180000 / 262144 ))}"
+    export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_KIMI:-$(( KIMI_WINDOW * 210000 / 262144 ))}"
+    RUNNING_ENGINE=kimi; ENGINE_WINDOW=own
+    BACKEND_MODEL_ARGS=(--model "$KIMI_MODEL")
+    echo "$(date -Iseconds) loop: engine Kimi (${KIMI_MODEL}, kimi.com/coding, ${KIMI_WINDOW}-token window)" >> "$LOG"
     ;;
   minimax)
-    if [ -n "${MINIMAX_CODE_KEY:-}" ]; then
-      export ANTHROPIC_BASE_URL="${EMBERVY_MINIMAX_BASE:-https://api.minimax.io/anthropic}"
-      export ANTHROPIC_AUTH_TOKEN="$MINIMAX_CODE_KEY"
-      unset ANTHROPIC_API_KEY
-      export API_TIMEOUT_MS="3000000"
-      export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${EMBERVY_MINIMAX_CONTEXT:-200000}"
-      export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_MINIMAX:-150000}"
-      export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_MINIMAX:-180000}"
-      RUNNING_ENGINE=minimax; ENGINE_WINDOW=own
-      BACKEND_MODEL_ARGS=(--model "${EMBERVY_MINIMAX_MODEL:-MiniMax-M2}")
-      echo "$(date -Iseconds) loop: engine MiniMax (${EMBERVY_MINIMAX_MODEL:-MiniMax-M2})" >> "$LOG"
-    else
-      echo "$(date -Iseconds) loop: EMBERVY_BACKEND=minimax but MINIMAX_CODE_KEY missing — falling back to claude" >> "$LOG"
-    fi
+    export ANTHROPIC_BASE_URL="${EMBERVY_MINIMAX_BASE:-https://api.minimax.io/anthropic}"
+    export ANTHROPIC_AUTH_TOKEN="$MINIMAX_CODE_KEY"
+    unset ANTHROPIC_API_KEY
+    export API_TIMEOUT_MS="3000000"
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${EMBERVY_MINIMAX_CONTEXT:-200000}"
+    export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_MINIMAX:-150000}"
+    export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_MINIMAX:-180000}"
+    RUNNING_ENGINE=minimax; ENGINE_WINDOW=own
+    BACKEND_MODEL_ARGS=(--model "${EMBERVY_MINIMAX_MODEL:-MiniMax-M2}")
+    echo "$(date -Iseconds) loop: engine MiniMax (${EMBERVY_MINIMAX_MODEL:-MiniMax-M2})" >> "$LOG"
     ;;
   gpt)
-    GPT_AUTH_FILE="$(embervy_chatgpt_auth)"
-    if [ -f "$GPT_AUTH_FILE" ]; then
-      GPT_ADAPTER_PORT="${GPT_ADAPTER_PORT:-3041}"
-      # setsid keeps the adapter alive across loop respawns; the health probe prevents a second start.
-      BUN_BIN="$(command -v bun || true)"
-      [ -z "$BUN_BIN" ] && for c in /root/.bun/bin/bun /usr/local/bin/bun "$HOME/.bun/bin/bun"; do [ -x "$c" ] && BUN_BIN="$c" && break; done
-      if [ -z "$BUN_BIN" ]; then
-        echo "$(date -Iseconds) loop: EMBERVY_BACKEND=gpt but bun not found — install bun or set BUN_BIN" >> "$LOG"
-      fi
-      if [ -n "$BUN_BIN" ] && ! curl -s -m 3 "http://127.0.0.1:${GPT_ADAPTER_PORT}/health" 2>/dev/null | grep -q '"ok":true'; then
-        setsid nohup env ADAPTER_PORT="$GPT_ADAPTER_PORT" \
-          CHATGPT_AUTH_FILE="$GPT_AUTH_FILE" \
-          ADAPTER_MODEL="${EMBERVY_GPT_MODEL:-gpt-5.6-terra}" \
-          ADAPTER_EFFORT="${EMBERVY_GPT_EFFORT:-}" \
-          ADAPTER_CACHE_KEY="${EMBERVY_GPT_CACHE_KEY:-embervy-$(basename "$EMBERVY_HOME")}" \
-          "$BUN_BIN" "$EMBERVY_HOME/shared/tools/chatgpt-oauth-adapter.ts" \
-          >> "$EMBERVY_HOME/logs/chatgpt-oauth-adapter.log" 2>&1 < /dev/null &
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-          curl -s -m 2 "http://127.0.0.1:${GPT_ADAPTER_PORT}/health" 2>/dev/null | grep -q '"ok":true' && break
-          sleep 1
-        done
-      fi
-      if curl -s -m 3 "http://127.0.0.1:${GPT_ADAPTER_PORT}/health" 2>/dev/null | grep -q '"ok":true'; then
-        export ANTHROPIC_BASE_URL="http://127.0.0.1:${GPT_ADAPTER_PORT}"
-        export ANTHROPIC_AUTH_TOKEN="subscription-via-adapter"
-        unset ANTHROPIC_API_KEY
-        export API_TIMEOUT_MS="3000000"
-        # The window is what the model can hold; warn and cut are a cost decision: a
-        # later cut uses more of the subscription with every message.
-        GPT_WINDOW="${EMBERVY_GPT_CONTEXT:-1000000}"
-        export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$GPT_WINDOW"
-        export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$GPT_WINDOW"
-        export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_GPT:-200000}"
-        export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_GPT:-220000}"
-        RUNNING_ENGINE=gpt; ENGINE_WINDOW=own
-        BACKEND_MODEL_ARGS=(--model "${EMBERVY_GPT_MODEL:-gpt-5.6-terra}")
-        echo "$(date -Iseconds) loop: engine GPT (${EMBERVY_GPT_MODEL:-gpt-5.6-terra}, ChatGPT subscription via local adapter :${GPT_ADAPTER_PORT}, ${GPT_WINDOW}-token window)" >> "$LOG"
-      else
-        echo "$(date -Iseconds) loop: EMBERVY_BACKEND=gpt but the OAuth adapter did not come up (see logs/chatgpt-oauth-adapter.log) — falling back to claude" >> "$LOG"
-      fi
-    else
-      echo "$(date -Iseconds) loop: EMBERVY_BACKEND=gpt but $GPT_AUTH_FILE missing — run the subscription login first; falling back to claude" >> "$LOG"
-    fi
+    GPT_ADAPTER_PORT="${GPT_ADAPTER_PORT:-3041}"
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:${GPT_ADAPTER_PORT}"
+    export ANTHROPIC_AUTH_TOKEN="subscription-via-adapter"
+    unset ANTHROPIC_API_KEY
+    export API_TIMEOUT_MS="3000000"
+    # The window measures capacity; warning and cut thresholds control cost.
+    GPT_WINDOW="${EMBERVY_GPT_CONTEXT:-1000000}"
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$GPT_WINDOW"
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$GPT_WINDOW"
+    export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_GPT:-200000}"
+    export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_GPT:-220000}"
+    RUNNING_ENGINE=gpt; ENGINE_WINDOW=own
+    BACKEND_MODEL_ARGS=(--model "${EMBERVY_GPT_MODEL:-gpt-5.6-terra}")
+    echo "$(date -Iseconds) loop: engine GPT (${EMBERVY_GPT_MODEL:-gpt-5.6-terra}, ChatGPT subscription via local adapter :${GPT_ADAPTER_PORT}, ${GPT_WINDOW}-token window)" >> "$LOG"
     ;;
-  claude|*)
-    :
-    ;;
+  claude) : ;;
 esac
 
 # The watchdog is its own service and never sees these exports, so the

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveHead } from "./heads";
 import {
-  blockedAddressReason, browserEnv, checkTarget, htmlToText, looksLikeScriptShell, mergeDisallowedTools, parseBrowseOutput, pipeWebWiring, resolveBrowser,
+  agyBuiltinSearchEnabled, blockedAddressReason, browserEnv, checkTarget, htmlToText, looksLikeScriptShell, mergeDisallowedTools, parseBrowseOutput, pipeWebWiring, resolveBrowser,
   runWebTool, sanitizeExternal, untrustedBlock, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type BrowserConfig, type WebConfig,
 } from "./web-tools";
 
@@ -39,7 +39,7 @@ const deps = { resolve: resolveFake, blocked: policy };
 
 function config(over: Partial<WebConfig> = {}): WebConfig {
   return {
-    search: null, searchOff: "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng)", fetch: true,
+    search: null, searchDisabledExplicitly: false, searchOff: "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng)", fetch: true,
     browser: null, browserOff: "switched off (BRAIN_WEB_BROWSER=off)",
     searchTimeoutMs: 5000, fetchTimeoutMs: 5000, fetchMaxBytes: 2_000_000, fetchMaxChars: 20_000, ...over,
   };
@@ -343,17 +343,49 @@ describe("web_search backends (fake servers; the configured endpoint is operator
   });
 });
 
-describe("Kimi search (injected fetch only)", () => {
+describe("search credentials", () => {
+  for (const [backend, variable] of [
+    ["kimi", "KIMI_CODE_KEY"], ["kimi", "BRAIN_KIMI_API_KEY"],
+    ["glm", "GLM_CODE_KEY"], ["glm", "BRAIN_GLM_API_KEY"], ["zai", "ZAI_MCP_KEY"],
+  ]) {
+    test(`${variable} requires an explicit backend and its default endpoint`, async () => {
+      const env = { [variable]: "head-key", BRAIN_WEB_BROWSER: "off" };
+      expect(webConfigFromEnv(env, ".").search).toBeNull();
+      expect(webConfigFromEnv(env, ".", backend).search).toBeNull();
+      const selected = { ...env, BRAIN_WEB_SEARCH_BACKEND: backend };
+      const endpoint = backend === "kimi" ? "https://api.kimi.com/coding/v1/search" : "https://api.z.ai/api/mcp/web_search_prime/mcp";
+      expect(webConfigFromEnv(selected, ".").search).toEqual({ backend: backend === "zai" ? "glm" : backend, endpoint, apiKey: "head-key" });
+      expect(webConfigFromEnv({ ...selected, BRAIN_WEB_SEARCH_ENDPOINT: endpoint }, ".").search?.apiKey).toBe("head-key");
+      for (const url of ["https://search.example/custom", `${endpoint}/other`]) {
+        const custom = { ...selected, BRAIN_WEB_SEARCH_ENDPOINT: url };
+        const disabled = webConfigFromEnv(custom, ".");
+        expect(disabled.search).toBeNull();
+        expect(disabled.searchOff).toContain("BRAIN_WEB_SEARCH_API_KEY");
+        const auth: (string | null)[] = [];
+        const request = (async (_url: string, init?: RequestInit) => {
+          auth.push(new Headers(init?.headers).get("authorization"));
+          return new Response(null, { status: 403 });
+        }) as typeof fetch;
+        await runWebTool(disabled, "web_search", { query: "test" }, { fetch: request });
+        expect(auth).toEqual([]);
+        const enabled = webConfigFromEnv({ ...custom, BRAIN_WEB_SEARCH_API_KEY: "search-key" }, ".");
+        await runWebTool(enabled, "web_search", { query: "test" }, { fetch: request });
+        expect(auth).toEqual(["Bearer search-key"]);
+      }
+    });
+  }
+});
+
+describe("search with injected fetch", () => {
   const key = ["sk", "kimi", "distinctive", "test", "credential"].join("-");
   const kimiConfig = (env: Record<string, string> = {}) => webConfigFromEnv({
-    KIMI_CODE_KEY: key, BRAIN_WEB_BROWSER: "off", ...env,
+    BRAIN_WEB_SEARCH_BACKEND: "kimi", KIMI_CODE_KEY: key, BRAIN_WEB_BROWSER: "off", ...env,
   }, ".");
 
-  test("environment precedence: Kimi-only default, explicit backend, off, and legacy Brave", () => {
-    expect(kimiConfig().search).toEqual({ backend: "kimi", endpoint: "https://api.kimi.com/coding/v1/search", apiKey: key });
-    expect(kimiConfig({ BRAIN_WEB_SEARCH_BACKEND: "  ", BRAIN_WEB_SEARCH_API_KEY: "  " }).search?.backend).toBe("kimi");
+  test("backend selection: blank settings, explicit backend, off and dedicated key", () => {
+    expect(kimiConfig({ BRAIN_WEB_SEARCH_BACKEND: "  ", BRAIN_WEB_SEARCH_API_KEY: "  " }).search).toBeNull();
     expect(kimiConfig({ BRAIN_WEB_SEARCH_BACKEND: "off" }).search).toBeNull();
-    expect(kimiConfig({ BRAIN_WEB_SEARCH_API_KEY: "search-key" }).search?.backend).toBe("brave");
+    expect(kimiConfig({ BRAIN_WEB_SEARCH_BACKEND: "", BRAIN_WEB_SEARCH_API_KEY: "search-key" }).search?.backend).toBe("brave");
     const tavily = kimiConfig({ BRAIN_WEB_SEARCH_BACKEND: "tavily" });
     expect(tavily.search).toBeNull();
     expect(tavily.searchOff).toBe("tavily needs BRAIN_WEB_SEARCH_API_KEY");
@@ -380,13 +412,13 @@ describe("Kimi search (injected fetch only)", () => {
     for (const endpoint of [undefined, "https://search.example/custom"]) {
       for (const [limit, expected] of [[undefined, 10], [100, 20], [-5, 1], [2.9, 2]] as const) {
         let calls = 0;
-        const c = kimiConfig(endpoint ? { BRAIN_WEB_SEARCH_ENDPOINT: endpoint } : {});
+        const c = kimiConfig(endpoint ? { BRAIN_WEB_SEARCH_ENDPOINT: endpoint, BRAIN_WEB_SEARCH_API_KEY: "search-key" } : {});
         const out = await runWebTool(c, "web_search", { query: "  Debian release  ", limit }, {
           fetch: (async (url: string, init: RequestInit) => {
             calls++;
             expect(url).toBe(endpoint ?? "https://api.kimi.com/coding/v1/search");
             expect(init.method).toBe("POST");
-            expect(init.headers).toEqual({ Authorization: `Bearer ${key}`, "Content-Type": "application/json" });
+            expect(init.headers).toEqual({ Authorization: `Bearer ${endpoint ? "search-key" : key}`, "Content-Type": "application/json" });
             expect(JSON.parse(String(init.body))).toEqual({ text_query: "Debian release", limit: expected, enable_page_crawling: false, timeout_seconds: 30 });
             expect(init.signal).toBeInstanceOf(AbortSignal);
             return Response.json({ search_results: Array.from({ length: 25 }, (_, i) => ({ title: `Result ${i}`, url: `https://example.org/${i}`, snippet: `Snippet ${i}` })) });
@@ -651,9 +683,49 @@ describe("which head gets what", () => {
     expect(pipeWebWiring(webToolPlan(resolveHead("glm", env), rendering, true), rendering).env.BRAIN_MCP_WEB_RENDER).toBe("1");
   });
 
-  test("glm without a search backend: only web_fetch; without web_fetch too: WebFetch stays built in", () => {
+  test("only an explicit search opt-out blocks native search", () => {
+    for (const head of [resolveHead("claude", env), resolveHead("gpt", env, "pipe")]) {
+      for (const backend of [undefined, " ", "off", "false", "0", "none", " DISABLED ", "no"]) {
+        const cfg = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: backend, BRAIN_WEB_BROWSER: "off" }, ".");
+        const disabled = Boolean(backend?.trim());
+        expect(cfg.searchDisabledExplicitly).toBe(disabled);
+        const plan = webToolPlan(head, cfg, true);
+        expect(plan.disallowNative).toEqual(disabled ? ["WebSearch"] : []);
+        expect(plan.note).toContain(disabled ? "WebSearch off" : "WebSearch on");
+      }
+    }
+  });
+
+  test("disabling fetch blocks native fetch with or without a control endpoint", () => {
+    const cfg = webConfigFromEnv({ BRAIN_WEB_FETCH: "off" }, ".");
+    for (const name of ["claude", "gpt", "kimi", "glm"]) {
+      const head = resolveHead(name, env, "pipe");
+      for (const control of [true, false]) {
+        const plan = webToolPlan(head, cfg, control);
+        expect(plan.tools).not.toContain("web_fetch");
+        expect(plan.disallowNative).toContain("WebFetch");
+        expect(plan.note).toContain("WebFetch off");
+      }
+    }
+  });
+
+  test("a search opt-out overrides blanket permission for built-in search", () => {
+    const head = resolveHead("agy", env);
+    const settings = { BRAIN_WEB_SEARCH_BACKEND: "off", BRAIN_AGY_BUILTIN_TOOLS: "allow", BRAIN_AGY_DISALLOWED_TOOLS: "swarm" };
+    const cfg = webConfigFromEnv(settings, ".");
+    expect(agyBuiltinSearchEnabled(head, settings)).toBe(false);
+    for (const control of [true, false]) {
+      const plan = webToolPlan(head, cfg, control, settings);
+      expect(plan.disallowNative).toEqual(["search_web"]);
+      expect(pipeWebWiring(plan, cfg).disallowedTools).toContain("search_web");
+      expect(plan.note).toContain("search_web off");
+      expect(plan.note).not.toContain("built-in search_web");
+    }
+  });
+
+  test("an unavailable search backend leaves only the fetch replacement", () => {
     expect(webToolPlan(resolveHead("glm", env), config(), true)).toMatchObject({ via: "mcp", tools: ["web_fetch"], disallowNative: ["WebSearch", "WebFetch"] });
-    expect(webToolPlan(resolveHead("glm", env), config({ fetch: false }), true)).toMatchObject({ via: "mcp", tools: [], disallowNative: ["WebSearch"] });
+    expect(webToolPlan(resolveHead("glm", env), config({ fetch: false }), true)).toMatchObject({ via: "mcp", tools: [], disallowNative: ["WebSearch", "WebFetch"] });
   });
 
   test("glm without the control endpoint: nothing of Brain's can reach it, the dead WebSearch still goes", () => {
@@ -694,18 +766,10 @@ test("webToolPlan reports agy built-in search_web when BRAIN_AGY_BUILTIN_TOOLS=a
   expect(blocked.note).toContain("no web_search");
 });
 
-describe("GLM web search (Z.ai web_search_prime MCP)", () => {
-  test("auto-selects glm when only GLM_CODE_KEY is present, and prefers glm for the glm head when both Kimi and GLM keys exist", () => {
-    const glmOnly = webConfigFromEnv({ GLM_CODE_KEY: "glm-fixture-key", BRAIN_WEB_BROWSER: "off" }, ".");
-    expect(glmOnly.search).toEqual({
-      backend: "glm",
-      endpoint: "https://api.z.ai/api/mcp/web_search_prime/mcp",
-      apiKey: "glm-fixture-key",
-    });
-    const bothOnKimi = webConfigFromEnv({ KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "kimi");
-    expect(bothOnKimi.search?.backend).toBe("kimi");
-    const bothOnGlm = webConfigFromEnv({ KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "glm");
-    expect(bothOnGlm.search?.backend).toBe("glm");
+describe("search over the tool protocol", () => {
+  test("the active head does not select a backend even with multiple keys", () => {
+    const env = { KIMI_CODE_KEY: "first-key", GLM_CODE_KEY: "second-key", BRAIN_WEB_BROWSER: "off" };
+    for (const head of ["kimi", "glm"]) expect(webConfigFromEnv(env, ".", head).search).toBeNull();
     const explicit = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: "kimi", KIMI_CODE_KEY: "kimi-k", GLM_CODE_KEY: "glm-k", BRAIN_WEB_BROWSER: "off" }, ".", "glm");
     expect(explicit.search?.backend).toBe("kimi");
     const missing = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: "glm", BRAIN_WEB_BROWSER: "off" }, ".");
@@ -713,10 +777,10 @@ describe("GLM web search (Z.ai web_search_prime MCP)", () => {
     expect(missing.searchOff).toContain("GLM_CODE_KEY");
   });
 
-  test("runs MCP initialize + tools/call, parses double-encoded SSE results, and redacts the GLM key", async () => {
+  test("initializes the session, calls the tool, parses double-encoded results and redacts the key", async () => {
     const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
-    const secret = "glm-secret-token-fixture";
-    const cfg = webConfigFromEnv({ GLM_CODE_KEY: secret, BRAIN_WEB_BROWSER: "off" }, ".", "glm");
+    const secret = "test-token-fixture";
+    const cfg = webConfigFromEnv({ BRAIN_WEB_SEARCH_BACKEND: "zai", GLM_CODE_KEY: secret, BRAIN_WEB_BROWSER: "off" }, ".", "glm");
     const fakeFetch = (async (url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}"));
       calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string>, body });

@@ -16,7 +16,6 @@ EMBERVY_HOME="${EMBERVY_HOME:-$(embervy_home_default)}"; export EMBERVY_HOME
 LOG="$EMBERVY_HOME/logs/context_watchdog.log"
 STATE_DIR="$EMBERVY_HOME/state"
 WARNING_FILE="$STATE_DIR/context_warning"
-STATE_FILE="$STATE_DIR/watchdog_state.json"
 SESSION_DIR="${CLAUDE_PROJECT_DIR:-$HOME/.claude/projects/$(echo "$EMBERVY_HOME" | tr / -)}"
 APP_HOST="${EMBERVY_APP_HOST:-127.0.0.1}"
 APP_PORT="${EMBERVY_APP_PORT:-3030}"
@@ -257,7 +256,8 @@ USAGE_OFFSET_FILE="$STATE_DIR/watchdog_usage_offset.json"
 
 # Parsing configuration as data prevents shell execution and failures on unset variables.
 embervy_env_load "$EMBERVY_HOME/.env" "$EMBERVY_HOME/Claude/app/.env"
-
+STATE_FILE="${WATCHDOG_STATE_PATH:-$STATE_DIR/watchdog_state.json}"
+mkdir -p -- "$(dirname -- "$STATE_FILE")" || exit 1
 
 LAST_SESSION=""
 CUT_RETRY_SECONDS="${WATCHDOG_CUT_RETRY_SECONDS:-300}"
@@ -301,8 +301,9 @@ resolve_thresholds
 log "=== context_watchdog start (warn=$WARN_TOKENS cut=$CUT_TOKENS interval=${CHECK_INTERVAL}s; engine $THRESHOLD_ENGINE, $THRESHOLD_SOURCES) ==="
 
 write_state() {
-  python3 - <<PY
-import json, os
+  python3 - "$STATE_FILE" <<PY
+import json, os, sys
+path = sys.argv[1]
 state = {
     "last_check_ts": "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)",
     "tokens": ${TOKENS:-0},
@@ -316,10 +317,10 @@ state = {
     "last_cut_ts": "${LAST_CUT_TS}",
     "pid": $$,
 }
-tmp = "$STATE_FILE.tmp"
+tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(state, f, indent=2)
-os.replace(tmp, "$STATE_FILE")
+os.replace(tmp, path)
 PY
 }
 

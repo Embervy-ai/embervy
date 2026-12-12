@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import worker from "./src/index";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import dreamWorker from "./dream-worker/src/index";
+import { fixture } from "./testing/fixture";
 
 test("dream operational errors do not return the upstream exception", async () => {
   const fetcher = globalThis.fetch;
@@ -25,6 +26,23 @@ async function callTool(env: any, name: string, args: any) {
   }), { ...env, EMBERVY_API_KEY: token });
   return response.json() as Promise<any>;
 }
+
+test("collide logs only the seed index and status even when an error echoes the seed", async () => {
+  const seeds = ["private search phrase", "another private phrase"];
+  const f = fixture();
+  f.env.AI.run = async (_model: string, input: { text: string[] }) => {
+    throw new Error(`Embedding failed for ${input.text[0]}`);
+  };
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const reply = await f.tool("collide", { seeds });
+    expect(reply.content[0].text).toContain("0 resonances");
+    expect(log.mock.calls).toEqual([["Collide seed index 0 failed"], ["Collide seed index 1 failed"]]);
+  } finally {
+    log.mockRestore();
+    f.db.close();
+  }
+});
 
 for (const mime of ["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "text/html", "constructor", ""]) {
   test(`stored image MIME is constrained: ${mime}`, async () => {

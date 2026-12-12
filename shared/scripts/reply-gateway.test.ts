@@ -23,7 +23,7 @@ afterAll(() => {
 });
 
 let runs = 0;
-async function gateway(transcript: any[], previousUuids: string[] = [], customState = false): Promise<{ decisions: any[]; posts: any[]; uuids: string[]; mark: string }> {
+async function gateway(transcript: any[], previousUuids: string[] = [], customState = false, classifier?: string) {
   const home = join(root, `run-${++runs}`);
   const projects = join(home, ".claude/projects");
   const project = join(projects, home.replace(/[^A-Za-z0-9]/g, "-"));
@@ -37,11 +37,23 @@ async function gateway(transcript: any[], previousUuids: string[] = [], customSt
   mkdirSync(state, { recursive: true });
   const uuidLog = join(state, "gateway-sent-uuids.log");
   if (previousUuids.length) writeFileSync(uuidLog, previousUuids.join("\n") + "\n");
+  const request = join(home, "classifier-request");
+  if (classifier) {
+    if (classifier === "marker") writeFileSync(join(state, "reply-gateway-classifier-off"), "");
+    writeFileSync(join(home, "curl"), `#!/bin/bash
+case "$*" in
+  *http://127.0.0.1:*/api/internal/broadcast*) exec "${Bun.which("curl")}" "$@" ;;
+  *) touch "$HOME/classifier-request"; echo '{"choices":[{"message":{"content":"NOTE"}}]}' ;;
+esac
+`, { mode: 0o755 });
+  }
   const before = posted.length;
   const proc = Bun.spawn(["bash", SCRIPT], {
     cwd: home,
     env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      PATH: `${home}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      ...(classifier ? { OPENROUTER_API_KEY: "test-key", GW_SOURCE: "poll" } : {}),
+      ...(classifier && classifier !== "marker" ? { REPLY_GATEWAY_CLASSIFIER: classifier } : {}),
       HOME: home,
       EMBERVY_HOME: home,
       ...(customState ? { EMBERVY_GATEWAY_STATE_DIR: state } : {}),
@@ -62,13 +74,31 @@ async function gateway(transcript: any[], previousUuids: string[] = [], customSt
   const uuids = existsSync(uuidLog) ? readFileSync(uuidLog, "utf8").trim().split("\n").filter(Boolean) : [];
   const markPath = join(state, "gateway-sent-uuid");
   const mark = existsSync(markPath) ? readFileSync(markPath, "utf8").trim() : "";
-  return { decisions, posts: posted.slice(before), uuids, mark };
+  return { decisions, posts: posted.slice(before), uuids, mark, classified: existsSync(request) };
 }
 
 const user = (text: string) => ({ type: "user", uuid: "u1", message: { role: "user", content: text } });
 const replyUse = (id: string, text: string) => ({ type: "assistant", uuid: `a-${id}`, message: { content: [{ type: "tool_use", id, name: "mcp__app__reply", input: { text } }] } });
 const result = (id: string, isError: boolean, text: string) => ({ type: "user", uuid: `r-${id}`, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: isError, content: [{ type: "text", text }] }] } });
 const say = (text: string) => ({ type: "assistant", uuid: "a-last", message: { content: [{ type: "text", text }] } });
+
+describe("optional reply classification", () => {
+  for (const setting of ["off", "0", "FaLsE", "marker"]) {
+    test(`${setting} disables the classifier but still broadcasts the reply`, async () => {
+      const r = await gateway([user("hello"), say("reply text")], [], false, setting);
+      expect(r.classified).toBe(false);
+      expect(r.posts.map(p => p.body.text)).toEqual(["reply text"]);
+      expect(r.mark).toBe("a-last");
+    });
+  }
+
+  test("the enabled classifier can suppress a note", async () => {
+    const r = await gateway([user("hello"), say("internal note")], [], false, "on");
+    expect(r.classified).toBe(true);
+    expect(r.posts).toHaveLength(0);
+    expect(r.decisions.map(d => d.decision)).toContain("suppress");
+  });
+});
 
 describe("gateway delivery records", () => {
   test("a successful broadcast appends the last assistant uuid in the selected state directory", async () => {

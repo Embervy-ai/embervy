@@ -4,7 +4,21 @@
 import { connect } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 
+/** With secure=false, credentials and message data use plain TCP, even on port 587.
+ * Only implicit TLS is supported; this transport does not negotiate STARTTLS. */
 export interface SmtpAccount { host: string; port: number; secure: boolean; user: string; password: string }
+
+export function parseSmtpOverrides(host?: string, port?: string, secure?: string) {
+  const digits = port?.trim() ?? "";
+  const number = /^\d+$/.test(digits) ? Number(digits) : 0;
+  const flag = secure?.trim().toLowerCase();
+  return {
+    smtpHost: host?.trim() || undefined,
+    smtpPort: number >= 1 && number <= 65535 ? number : undefined,
+    smtpSecure: flag === "true" ? true : flag === "false" ? false : undefined,
+  };
+}
+
 /** `maybeSent` is true when the message bytes reached the server but no acceptance came back. */
 export interface SmtpResult { ok: boolean; detail: string; maybeSent?: boolean }
 

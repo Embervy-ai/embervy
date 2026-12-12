@@ -8,20 +8,37 @@ journal database.
 
 The default deployment assumes:
 
-- **You trust your Cloudflare account.** All hot memory (D1), embeddings
-  (Vectorize), images (R2), and full transcripts (R2) live there.
-- **You trust the LLM endpoint configured in `OPENROUTER_API_KEY`.** The
-  nightly daemon and the inlet classifier each send chunks of memory /
-  prompts to that endpoint. Use a model and provider you're comfortable
+- **You trust your Cloudflare account.** Hot memory and generated/kept
+  memory images live in D1 (`images_data`), embeddings in Vectorize,
+  generated videos and legacy archive blobs in R2 (`embervy-archive`),
+  and full transcripts in R2 (`rag-storage`). App chat uploads stay local
+  on the VPS in `data/images/`.
+- **You trust OpenRouter when `OPENROUTER_API_KEY` is set.** On the house
+  server, the inlet classifier and the Claude Code reply gateway send to
+  `openrouter.ai` (fixed). On the memory worker, `OPENROUTER_API_KEY`
+  authenticates the nightly daemon (which uses OpenRouter by default, or
+  `DAEMON_LLM_URL` if set) and the OpenRouter `imagine` route (fixed to
+  `openrouter.ai`). The dream worker uses its own `OPENROUTER_API_KEY`
+  secret against OpenRouter. Do not place a non-OpenRouter key in the
+  house `OPENROUTER_API_KEY`. Use a model and provider you're comfortable
   showing this content.
 - **You expose the app via cloudflared.** The app binds 127.0.0.1 by
   default and the tunnel is the way in from outside. Same-host requests
   get no implicit trust: by default (`EMBERVY_TRUST_SAME_HOST` unset or
-  `false`) every HTTP request must present a valid session cookie, or on
-  `/api/internal/*` the bearer `INTERNAL_API_TOKEN`, whether or not it
-  carries the `cf-ray` / `cf-connecting-ip` headers. (The public paths
-  under "Surfaces you should still review yourself", `/health`, and the
-  token-guarded `/api/external/*` and mail doors keep their own checks.)
+  `false`) every HTTP request must present a valid session cookie or the
+  role-specific bearer token required by the route, whether or not it
+  carries the `cf-ray` / `cf-connecting-ip` headers:
+  - Human browser / PWA routes: HMAC-signed session cookie (`APP_PASSWORD`
+    + `APP_SESSION_SECRET`). Decisions on approval cards and house
+    questions always require a signed-in human session.
+  - Internal agent/runtime routes (`/api/internal/*`, plus internal card
+    submission and head-catalogue sync endpoints): bearer
+    `INTERNAL_API_TOKEN` (no session cookie shortcut for internal-only
+    delivery such as mail intake).
+  - External push / room / peer / mail doors (`/api/external/*`,
+    `/api/inbox/*`): their own dedicated bearer tokens.
+  - Unauthenticated routes: `/health`, login/PWA shell, and the public
+    paths under "Surfaces you should still review yourself".
   This also holds behind a different reverse proxy, or when the app binds
   `0.0.0.0`.
   `EMBERVY_TRUST_SAME_HOST=1` (or `true`) is an opt-in for local
@@ -103,8 +120,10 @@ Closed cards cannot submit answers.
 
 - Start with `APP_PASSWORD` set but `APP_SESSION_SECRET` empty (would
   fall back to plaintext-password cookies).
-- Start the rag worker without `RAG_AUTH_TOKEN` set (would expose
-  `/upload` / `/delete` / `/search` to the public internet).
+- Serve authenticated rag worker requests without `RAG_AUTH_TOKEN` set:
+  the worker starts, handles CORS `OPTIONS`, and fails closed at request
+  time with HTTP 500 when the secret is missing (or 401 on a wrong
+  bearer), so `/upload`, `/delete` and `/search` are never exposed open.
 - Accept WebSocket upgrades on `/ws` from the cloudflared tunnel without
   a valid session cookie, or browser upgrades with a different `Origin`.
   A browser page may open the socket from `EMBERVY_APP_URL` or from the
@@ -181,19 +200,28 @@ from root or another process with equivalent permissions.
   is off. Treat the link like a password and rotate a leaked one with
   `shared/calendar/feed-token.ts rotate`. The user's own calendar links
   (`CALENDAR_ICS_URLS`) are secrets too; the app never logs or caches them.
-- **`/health`** is unauthenticated on the memory worker and exposes
-  counts + daemon status. Not sensitive content, but does reveal that
-  the system exists. Consider gating it if you want the worker to be
-  stealthy.
-- **Image URLs** (`/api/images/<event_id>.<ext>`) are sequential UUIDs
-  and not unguessable in the strict cryptographic sense. The serving
-  endpoint requires a session cookie via the auth middleware, so
-  knowing the URL is not enough — but if you bypass auth in your own
-  setup, image links become guessable.
-- **External services** see whatever you send them. BFL, xAI
-  and ElevenLabs receive the prompts / texts you call them with;
-  OpenRouter receives last-7-days summaries from the daemon and current
-  prompts from the inlet classifier. Choose providers accordingly.
+- **`/health`** is unauthenticated on the app (returns `ok`) and on the
+  memory worker (returns `ok` and `version`). Detailed counts and daemon
+  status require authentication (`/health/detail` or `wake` / `health`
+  tools). Unauthenticated `/health` still reveals that the service exists;
+  gate it if you want the endpoint to be stealthy.
+- **Media URLs** exist in two separate namespaces:
+  - App uploads (`/api/images/<filename>`) use random UUIDs generated via
+    `crypto.randomUUID()` and require a valid app session cookie.
+  - Memory worker images (`/images/<id>`) use numeric sequential event IDs
+    stored in D1 `images_data`. They require bearer auth by default; only
+    if you explicitly opt in with `PUBLIC_IMAGES=true` on the memory
+    worker do those sequential IDs become publicly enumerable without auth.
+- **External services** see whatever you send them. BFL, xAI and
+  ElevenLabs receive the prompts / texts you call them with; OpenRouter
+  receives the full text of the last seven days' observations and surfaces
+  plus up to 50 older unresolved observations, the mood record and up to
+  30 resolved surfaces with notes from the nightly daemon, up to five
+  chronicle passages from the dream worker, the current user message plus
+  up to 1,500 characters of prior conversation from the inlet classifier,
+  and an excerpt of undelivered turns from the reply gateway classifier
+  (see `PRIVACY.md` for the full table and off switches). Choose providers
+  accordingly.
 - **`ffmpeg`** runs on user-uploaded audio. We invoke it via
   `Bun.spawn` with a fixed argv array (no shell), but `ffmpeg` itself
   has been known to have parser bugs. If you accept uploads from

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import worker from "./src/index";
 
 // POST /dream's bearer check compares in constant time. No network: the model
@@ -6,7 +6,10 @@ import worker from "./src/index";
 
 const TOKEN = "dream-test-token-0123456789";
 const realFetch = globalThis.fetch;
-afterEach(() => { globalThis.fetch = realFetch; });
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  setSystemTime();
+});
 
 const env = (extra: Record<string, unknown> = {}) => ({
   RAG: { fetch: async () => new Response("{}", { status: 503 }) },
@@ -30,6 +33,50 @@ describe("dream-worker bearer door", () => {
 
   test("no DREAM_AUTH_TOKEN configured: 503, as before", async () => {
     expect((await dream(`Bearer ${TOKEN}`, env())).status).toBe(503);
+  });
+
+  test("manual and due scheduled runs skip archive and model requests without a usable key", async () => {
+    setSystemTime(new Date("2026-05-04T04:00:00Z"));
+    const calls: string[] = [];
+    globalThis.fetch = (async () => {
+      calls.push("model");
+      return new Response(null, { status: 401 });
+    }) as typeof fetch;
+    for (const key of [undefined, "", " \t "]) {
+      const config = env({
+        DREAM_AUTH_TOKEN: TOKEN, DREAM_HOUR: "4", DREAM_TIMEZONE: "UTC", OPENROUTER_API_KEY: key,
+        RAG: { fetch: async () => { calls.push("archive"); return Response.json({ results: [] }); } },
+        DB: { prepare() { calls.push("database"); throw new Error("Unexpected database access"); } },
+      });
+      const res = await dream(`Bearer ${TOKEN}`, config);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ status: "skipped", error: "OPENROUTER_API_KEY missing" });
+      const pending: Promise<unknown>[] = [];
+      await worker.scheduled({} as any, config as any, {
+        waitUntil(task: Promise<unknown>) { pending.push(task); },
+      } as any);
+      await Promise.all(pending);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  test("the model key is checked again after the archive search", async () => {
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests++;
+      return new Response(null, { status: 401 });
+    }) as typeof fetch;
+    const config = env({
+      DREAM_AUTH_TOKEN: TOKEN,
+      RAG: { fetch: async () => {
+        config.OPENROUTER_API_KEY = " ";
+        return Response.json({ results: [] });
+      } },
+    });
+    const res = await dream(`Bearer ${TOKEN}`, config);
+    expect(config.OPENROUTER_API_KEY).toBe(" ");
+    expect(res.status).toBe(503);
+    expect(requests).toBe(0);
   });
 
   test("the right token passes the door", async () => {

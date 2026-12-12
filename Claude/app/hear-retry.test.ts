@@ -1,8 +1,21 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { positiveFiniteSetting } from "./security-config";
 
 const source = readFileSync(`${import.meta.dir}/server.ts`, "utf8");
-const section = source.slice(source.indexOf("async function hearVoice("), source.indexOf("const VOICE_MAX_BYTES"));
+test("both status readers use the default watchdog path for blank settings", () => {
+  for (const code of [source, readFileSync(`${import.meta.dir}/mcp.ts`, "utf8")]) {
+    const pathSetting = code.match(/const STATE_PATH = [^;]+;/)?.[0];
+    if (!pathSetting) throw new Error("Missing watchdog path setting");
+    const resolve = new Function("process", "join", "houseHome", "EMBERVY_HOME", "existsSync", `${pathSetting} return STATE_PATH;`);
+    const path = (value?: string) => resolve({ env: { WATCHDOG_STATE_PATH: value } }, join, () => "/home", "/home", () => true);
+    for (const value of [undefined, "", " \t "]) expect(path(value)).toBe("/home/state/watchdog_state.json");
+    expect(path("/custom/status.json")).toBe("/custom/status.json");
+  }
+});
+
+const section = source.slice(source.indexOf("async function hearVoice("), source.indexOf('app.post("/api/voice/transcribe"'));
 const js = new Bun.Transpiler({ loader: "ts" }).transformSync(section);
 const unavailable = "[Voice message, not heard: ask the person to repeat it or to write it.]";
 function harness(answers: Array<number | Error | Response>, delay = 0) {
@@ -75,6 +88,46 @@ test("dictation never receives the unheard-audio notice as transcript", async ()
   const h = harness([503]);
   expect(await h.hear("recording.ogg", false, 4)).toBe("");
   expect(h.calls).toHaveLength(3);
+});
+test("dictation checks actual bytes before retries and requires opt-in after exhausted retries", async () => {
+  const settings = source.slice(source.indexOf("const MAX_VOICE_BYTES ="), source.indexOf("const HEAR_PROMPT ="));
+  const start = source.indexOf('app.post("/api/voice/transcribe"');
+  const route = source.slice(start, source.indexOf("\n});", start) + 4);
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(`${settings}\n${route}`);
+  const load = new Function("process", "positiveFiniteSetting", "join", "hearVoice", "fetch", `
+    let handler;
+    const app = { post: (_path, fn) => { handler = fn; } };
+    const EMBERVY_URL = 'https://worker.invalid', EMBERVY_API_KEY = 'test-key';
+    const IMAGES_DIR = 'images', generateId = () => 'test', writeFileSync = () => {}, unlinkSync = () => {};
+    ${code}
+    return handler;
+  `);
+  for (const fallback of [undefined, "yes", "1", "on", "true"]) {
+    const h = harness([503]);
+    const env = { MAX_VOICE_BYTES: "4", EMBERVY_HEAR_URL: "http://hearing.invalid", EMBERVY_HEAR_FALLBACK: fallback };
+    let forwarded = 0;
+    const handle = load({ env }, positiveFiniteSetting, join, h.hear, async () => {
+      forwarded++;
+      return Response.json({ text: "Remote transcript" });
+    });
+    const post = (size: number) => handle({
+      req: { header: () => undefined, query: () => undefined, arrayBuffer: async () => new ArrayBuffer(size) },
+      json: (body: unknown, status = 200) => ({ body, status }),
+    });
+    expect((await post(5)).status).toBe(413);
+    expect(h.calls).toHaveLength(0);
+    expect(forwarded).toBe(0);
+    const result = await post(4);
+    expect(h.calls).toHaveLength(3);
+    if (fallback === undefined || fallback === "yes") {
+      expect(result.status).toBe(502);
+      expect(result.body.error).toContain("remote fallback is disabled");
+      expect(forwarded).toBe(0);
+    } else {
+      expect(result).toEqual({ status: 200, body: { text: "Remote transcript" } });
+      expect(forwarded).toBe(1);
+    }
+  }
 });
 test("a failed response body after retry is not mistaken for empty audio", async () => {
   const h = harness([503, new Response(new ReadableStream({ start(controller) { controller.error(new Error("body interrupted")); } }))]);

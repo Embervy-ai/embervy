@@ -50,6 +50,31 @@ describe("video tools follow VIDEO_BACKEND_URL", () => {
     expect(calls).toEqual([]);
   });
 
+  test("only the dedicated video token can authorize backend requests", async () => {
+    const calls: { url: string; auth: string | null }[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      calls.push({ url: request.url, auth: request.headers.get("Authorization") });
+      return Response.json({ title: "Clip", frames: [] });
+    }) as typeof fetch;
+    const backend = "https://video.example/api";
+    for (const token of [undefined, "   ", "video-secret"]) {
+      const env = {
+        VIDEO_BACKEND_URL: backend, VIDEO_BACKEND_TOKEN: token, APP_PUSH_TOKEN: "app-secret",
+        AI: { run: async () => ({ text: "Transcript" }) },
+      };
+      for (const name of VIDEO) {
+        const reply = await mcp(env, "tools/call", { name, arguments: { url: "https://media.example/v/1" } });
+        expect(reply.result.content).toHaveLength(1);
+        expect(calls).toEqual([{
+          url: `${backend}/${name === "listen" ? "audio" : "watch"}`,
+          auth: token === "video-secret" ? "Bearer video-secret" : null,
+        }]);
+        calls.length = 0;
+      }
+    }
+  });
+
   test("with a backend the call goes to it (the value is trimmed)", async () => {
     const calls: string[] = [];
     globalThis.fetch = (async (input: any) => {

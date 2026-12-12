@@ -524,7 +524,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === "watchdog_status") {
-    const STATE_PATH = process.env.WATCHDOG_STATE_PATH
+    const STATE_PATH = process.env.WATCHDOG_STATE_PATH?.trim()
       || join(EMBERVY_HOME, "state", "watchdog_state.json");
     try {
       const raw = readFileSync(STATE_PATH, "utf-8");

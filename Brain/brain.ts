@@ -337,15 +337,23 @@ const TASKS_DIR = process.env.BRAIN_TASKS_DIR ?? join(LOG_DIR, "tasks");
 const WATCHDOG_STATE_FILE = (process.env.BRAIN_WATCHDOG_STATE ?? join(STATE_DIR, "watchdog_state.json")).trim();
 const UPLOAD_LEDGER = (process.env.BRAIN_UPLOAD_LEDGER ?? "").trim();
 const GATEWAY_CLASSIFIER_ON = (process.env.BRAIN_REPLY_GATEWAY_CLASSIFIER ?? "off").toLowerCase() === "on";
-const GATEWAY_CLASSIFIER: ReplyClassifierConfig = {
-  url: process.env.BRAIN_REPLY_GATEWAY_CLASSIFIER_URL ?? "https://openrouter.ai/api/v1/chat/completions",
-  model: process.env.BRAIN_REPLY_GATEWAY_CLASSIFIER_MODEL ?? "google/gemma-3-27b-it",
-  key: process.env.BRAIN_REPLY_GATEWAY_CLASSIFIER_KEY ?? process.env.OPENROUTER_API_KEY ?? "",
-  timeoutMs: Number(process.env.BRAIN_REPLY_GATEWAY_CLASSIFIER_TIMEOUT_MS ?? "8000"),
-};
+const DEFAULT_CLASSIFIER_URL = "https://openrouter.ai/api/v1/chat/completions";
+export function replyClassifierConfig(env: Record<string, string | undefined>): ReplyClassifierConfig {
+  const url = env.BRAIN_REPLY_GATEWAY_CLASSIFIER_URL?.trim() || DEFAULT_CLASSIFIER_URL;
+  const explicitKey = env.BRAIN_REPLY_GATEWAY_CLASSIFIER_API_KEY?.trim() || env.BRAIN_REPLY_GATEWAY_CLASSIFIER_KEY?.trim();
+  return {
+    url,
+    model: env.BRAIN_REPLY_GATEWAY_CLASSIFIER_MODEL ?? "google/gemma-3-27b-it",
+    key: explicitKey || (url === DEFAULT_CLASSIFIER_URL ? env.OPENROUTER_API_KEY?.trim() ?? "" : ""),
+    timeoutMs: Number(env.BRAIN_REPLY_GATEWAY_CLASSIFIER_TIMEOUT_MS ?? "8000"),
+  };
+}
+const GATEWAY_CLASSIFIER = replyClassifierConfig(process.env);
 const CONTROL_TOKEN = process.env.BRAIN_CONTROL_TOKEN ?? "";
 const CONTROL_PORT = Number(process.env.BRAIN_CONTROL_PORT ?? "3910");
+const PIPE_WEB_KEYS = ["BRAIN_WEB_SEARCH_BACKEND", "BRAIN_WEB_FETCH"];
 export const PIPE_PROFILE_KEYS = [
+  ...PIPE_WEB_KEYS,
   "BRAIN_FLAG_POLICY", "BRAIN_CLAUDE_SETTINGS", "BRAIN_CLAUDE_SETTING_SOURCES", "BRAIN_CLAUDE_CWD", "BRAIN_CLAUDE_BIN",
   "BRAIN_PIPE_MCP_CONFIG", "BRAIN_PIPE_PERMISSION", "BRAIN_OWN_SKILLS_WRITE", "BRAIN_APPROVAL", "BRAIN_APPROVAL_RULES", "BRAIN_APPROVAL_TOOLS", "BRAIN_APPROVAL_SCRATCH",
   "BRAIN_ENABLE_TOOLS", "BRAIN_DISALLOWED_TOOLS", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES",
@@ -373,7 +381,7 @@ export interface PipeProfile {
 
 export function readPipeProfile(env: Record<string, string | undefined>, head?: HeadSpec): PipeProfile {
   const agy = head?.pipeKind === "agy";
-  const keys = agy ? ["BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
+  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
   const selected = Object.fromEntries(keys.map((key) => [key, env[key]]));
   // For the reminder, unset means "0", not empty; /reload must notice that change.
   const stamps = Object.fromEntries(keys.map((key) => [key, createHash("sha256")
@@ -3291,7 +3299,8 @@ async function stopPipe(state: RuntimeState, reason: string): Promise<void> {
 }
 
 export function headWebPlan(head: HeadSpec): WebToolPlan {
-  return webToolPlan(head, webConfigForHead(head.name), Boolean(CONTROL_TOKEN));
+  const env = headEnvironment();
+  return webToolPlan(head, webConfigFromEnv(env, HERE, head.name), Boolean(CONTROL_TOKEN), env);
 }
 
 function brainMcpConfigPath(): string {
@@ -3387,10 +3396,10 @@ export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<
     mcpServers: agy?.mcpServers, logEvent: agy?.logEvent ?? options.logEvent,
     onPermission: (name, _args, info) => {
       if (info.knownServer) return "allow";
-      // An explicit deny list wins over the blanket allow (for example swarm, run_workflow).
+      // Both the pipe's web policy and the live deny list override blanket permission.
       const env = headEnvironment();
       const denied = (env.BRAIN_AGY_DISALLOWED_TOOLS ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
-      const decision = env.BRAIN_AGY_BUILTIN_TOOLS === "allow" && !denied.includes(name) ? "allow" : "deny";
+      const decision = env.BRAIN_AGY_BUILTIN_TOOLS === "allow" && !options.disallowedTools?.includes(name) && !denied.includes(name) ? "allow" : "deny";
       logEvent({ type: "agy_builtin_permission", name, kind: info.kind, decision });
       return decision;
     },
@@ -3419,10 +3428,9 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
   const extraMcp = [env.BRAIN_PIPE_MCP_CONFIG ?? "", CONTROL_TOKEN ? brainMcpConfigPath() : ""].filter(Boolean);
   const permission: ReturnType<typeof pipePermissionArgs> = agy ? {} : pipePermissionArgs(permissionMode, Boolean(CONTROL_TOKEN), env);
   if (!agy && permissionMode === "app" && !CONTROL_TOKEN) logEvent({ type: "pipe_permission_fallback", reason: "BRAIN_CONTROL_TOKEN missing — approval cards need the control endpoint; prompts are denied instead" });
-  // Claude Code's own web tools work on Anthropic and through the ChatGPT
-  // adapter; on other engines Brain's pair comes in through brain-mcp.ts.
-  const webCfg = webConfigForHead(head.name);
-  const webPlan = webToolPlan(head, webCfg, Boolean(CONTROL_TOKEN));
+  const webEnv = headEnvironment();
+  const webCfg = webConfigFromEnv(webEnv, HERE, head.name);
+  const webPlan = webToolPlan(head, webCfg, Boolean(CONTROL_TOKEN), webEnv);
   const web = pipeWebWiring(webPlan, webCfg);
   logEvent({ type: "web_tools_plan", head: head.name, via: webPlan.via, tools: webPlan.tools, disallowed: webPlan.disallowNative, note: webPlan.note });
   const pipeLiveSource = `pipe:${state.pipeBirths}`;
@@ -3487,7 +3495,7 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
     permissionPrompts: permission.permissionPrompts,
     permissionPromptTool: permission.permissionPromptTool,
     approvalHook: permission.approvalHook,
-    disallowedTools: mergeDisallowedTools(permission.disallowedTools, web.disallowedTools, pipeBuiltinDisallowedTools(head, env)),
+    disallowedTools: agy ? web.disallowedTools : mergeDisallowedTools(permission.disallowedTools, web.disallowedTools, pipeBuiltinDisallowedTools(head, env)),
     effort: birthEffort(head, state.effort, catalogEffortLevels(head)),
     logEvent,
     onLimits: isNativeClaudePipe(head)

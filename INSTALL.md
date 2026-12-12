@@ -403,7 +403,7 @@ wrangler d1 execute embervy-memory --remote --file=schema.sql
 # Set all vars and service bindings described below before this first deploy.
 wrangler deploy
 # Secrets. Omit the model key only with the degraded mode described below.
-wrangler secret put OPENROUTER_API_KEY      # any OpenAI-compatible LLM endpoint key
+wrangler secret put OPENROUTER_API_KEY      # OpenRouter API key (openrouter.ai; DAEMON_LLM_URL overrides only the daemon)
 EMBERVY_API_KEY=$(openssl rand -base64 32)
 root_env_set EMBERVY_API_KEY "$EMBERVY_API_KEY"
 wrangler secret put EMBERVY_API_KEY <<<"$EMBERVY_API_KEY"
@@ -441,8 +441,8 @@ nightly pipeline.
 | `RAG_AUTH_TOKEN` | Exactly the archive secret from step 2. |
 
 Uncomment the `RAG` service binding in `wrangler.toml`, pointing at
-`embervy-chronicle`. Set `PUBLIC_URL` to the deployed memory URL, `APP_URL`
-to the app's public address when available. Add `TIMEZONE` and `AGENT_NAME`
+`embervy-chronicle`. Set `APP_URL` to the app's public address when
+available (used for app broadcasts and returned media links). Add `TIMEZONE` and `AGENT_NAME`
 under `[vars]` if absent, using the house's IANA timezone and agent name.
 Leave unused video services empty. Do not keep template URLs.
 Redeploy after these configuration edits.
@@ -741,12 +741,7 @@ Brain adds a separate local control token in step 6b.
 - `ALLOWED_IMAGE_EXTS` / `MAX_IMAGE_BYTES` — which files the app takes as
   uploads and the agent can send back with `send_file`. The default is images,
   PDF, text, CSV and Office files up to 20 MB; SVG stays off unless you add it.
-- `BFL_API_KEY` — image generation with Flux at BFL. Without it (and
-  without `XAI_API_KEY`) `imagine` paints over OpenRouter with
-  `OPENROUTER_API_KEY`, charged to that key; with no key at all it answers
-  that no image service is set up. Skip if the agent does not generate images.
-- `XAI_API_KEY` — Grok Imagine (reference-face images, short video via
-  `animate`). Skip if unused.
+- `XAI_API_KEY` and `BFL_API_KEY` *(memory worker secrets via `wrangler secret put` in `shared/memory`, not local `.env`)* — optional image/video generation. With `provider="auto"`, `imagine` tries configured keys in order: xAI (`XAI_API_KEY`), then BFL (`BFL_API_KEY`), then OpenRouter (`OPENROUTER_API_KEY`). Naming `grok` or `flux` is binding and never falls back. `XAI_API_KEY` also enables short video via `animate`. Skip both if unused.
 - `AGENT_NAME` — the agent's name for the daemon prompt and self-generated
   media (default "the agent").
 - `TIMEZONE` — IANA zone for wake display and `due_at` input: the house's
@@ -2550,7 +2545,7 @@ ports, cache keys and sockets. Choose the branch for your harness:
   app env files for the doctor. On the next loop start it launches the
   adapter as a detached process, points Claude Code at it and uses GPT's
   warn/cut defaults of 200000/220000 on a 1M window. Check the log: a
-  missing login or failed adapter makes this loop fall back to Claude.
+  missing login or failed adapter aborts startup instead of silently falling back to Claude.
   For manual ChatGPT sign-in without the app, run from the house folder:
 
   ```bash

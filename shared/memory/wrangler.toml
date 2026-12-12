@@ -5,8 +5,7 @@
 #   account_id      — your Cloudflare account ID
 #   database_id     — the D1 database ID created via `wrangler d1 create embervy-memory`
 #   pattern         — the route you want to expose, in your own zone
-#   PUBLIC_URL      — the public URL of this worker once deployed
-#   APP_URL         — the public URL of your app/tunnel (if any)
+#   APP_URL         — app URL for broadcasts and returned media links
 #   VIDEO_BACKEND_URL — your video service public URL (if you wire watch/listen);
 #                       left empty, watch/listen/see_video are not offered
 
@@ -62,13 +61,14 @@ bucket_name = "embervy-archive"
 # DAEMON_MAX_TOKENS = "8000"
 # DAEMON_TIMEOUT_MS = "120000"
 # EMBERVY_DREAM = "off" # Mirror a disabled house dream for health reporting only.
-PUBLIC_URL = "https://embervy-memory.YOUR-ACCOUNT.workers.dev"
 APP_URL = "https://YOUR-APP.example.com"
 VIDEO_BACKEND_URL = ""
 
 # Secrets to set via `wrangler secret put`:
-#   OPENROUTER_API_KEY   — for the nightly daemon (any OpenAI-compatible LLM endpoint)
-#   APP_PUSH_TOKEN   — bearer token for /api/external/broadcast on your app
+#   OPENROUTER_API_KEY   — OpenRouter key for the nightly daemon (and OpenRouter imagine route); DAEMON_LLM_URL overrides only the daemon endpoint
+#   APP_PUSH_TOKEN   — bearer token for /api/external/broadcast on your app only
+#   VIDEO_BACKEND_TOKEN — optional, separate bearer token for VIDEO_BACKEND_URL
 #   RAG_AUTH_TOKEN   — bearer token for the RAG worker (REQUIRED — fails closed without it)
 #   EMBERVY_API_KEY  — bearer token guarding this worker's own endpoints
-#   BFL_API_KEY      — optional, primary image generator (Flux Pro)
+#   BFL_API_KEY      — optional; auto tries configured providers in order: xAI → BFL → OpenRouter.
+#                      An explicit flux or grok choice is binding (no fallback).

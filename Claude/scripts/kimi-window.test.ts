@@ -10,6 +10,7 @@ function section(source: string, start: string, end: string) {
   if (from < 0 || to <= from) throw new Error(`Missing shell section: ${start}`);
   return source.slice(from, to);
 }
+const requireSection = section(loop, "backend_error()", 'if [ -n "${TMUX:-}" ]');
 const defaults = section(loop, "# Compaction is the user's choice", "# MCP subprocesses");
 const backend = section(loop, "BACKEND_MODEL_ARGS=()", "# TERM/INT:");
 const resolver = section(watchdog, "valid_tokens()", "# Is the claude process");
@@ -130,14 +131,24 @@ test("Kimi window settings do not enable auto-compaction without the user's opt-
   checkKimi({ WATCHDOG_WARN_TOKENS: "800000", WATCHDOG_CUT_TOKENS: "900000" }, "kimi-for-coding", 1048576);
 });
 
-test("Kimi missing credentials preserves the Claude fallback and does not apply context settings", () => {
-  const result = setup({ KIMI_CODE_KEY: "", EMBERVY_KIMI_CONTEXT: "garbage" });
-  expect(result.args).toEqual([]);
-  expect(result.exports.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("1000000");
-  expect(result.exports).not.toHaveProperty("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
-  expect(result.metadata).toBe("\nclaude generic 1000000\n");
-  expect(result.log).toBe("timestamp loop: EMBERVY_BACKEND=kimi but KIMI_CODE_KEY missing — falling back to claude\n"
-    + "timestamp loop: watchdog engine file: engine=claude window=generic thresholds=none\n");
+test("Kimi missing credentials aborts instead of falling back to Claude", () => {
+  const home = mkdtempSync(join(tmpdir(), "kimi-window-"));
+  try {
+    const run = Bun.spawnSync(["bash", "-c", `set -eu
+date() { printf '%s\\n' timestamp; }
+${requireSection}
+require_backend
+`], {
+      env: { PATH: process.env.PATH!, HOME: home, EMBERVY_HOME: home,
+        EMBERVY_BACKEND: "kimi", KIMI_CODE_KEY: "", EMBERVY_KIMI_CONTEXT: "garbage" },
+      stdout: "pipe", stderr: "pipe", timeout: 10000,
+    });
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.toString()).toContain("EMBERVY_BACKEND=kimi: KIMI_CODE_KEY missing; startup aborted");
+    expect(existsSync(join(home, "state/watchdog_engine_thresholds"))).toBe(false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 for (const config of [
@@ -146,9 +157,8 @@ for (const config of [
   { EMBERVY_BACKEND: "kimi" },
   { EMBERVY_BACKEND: "minimax", MINIMAX_CODE_KEY: "test-minimax-key" },
   { EMBERVY_BACKEND: "gpt" },
-  { EMBERVY_BACKEND: "kimi", KIMI_CODE_KEY: "" }, // Claude fallback
 ]) {
-  test(`${config.EMBERVY_BACKEND} (${config.KIMI_CODE_KEY === "" ? "fallback" : "head"}): silent-turn default and explicit house exports`, () => {
+  test(`${config.EMBERVY_BACKEND} (head): silent-turn default and explicit house exports`, () => {
     const baseline = setup(config as Record<string, string>);
     expect(baseline.exports.CLAUDE_CODE_SILENT_TURN_REMINDER).toBe("0");
     for (const value of ["", "1", "0", "house-value"]) {

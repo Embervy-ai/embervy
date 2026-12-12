@@ -121,10 +121,15 @@ runs:
   packages on its own.
 - **Sandbox** runs the agent as its own unprivileged Linux user without
   `sudo`. The installer prepares the server as root; afterwards the agent
-  can change everything inside its house and nothing outside it — no system
-  files, no tunnel secret, no other house on the same server.
-  All 95 boundary probes passed across fresh install, reboot and repair
+  can work inside its house while host system files, the tunnel secret and
+  neighbouring Sandbox houses are blocked by OS permissions, systemd
+  isolation and link-local firewall rules. On the measured multi-house
+  build (three Sandbox houses on one server, commit `f7fce128`), all 95
+  boundary probes passed across fresh install, reboot and repair
   ([Sandbox verification report, 5 December 2026](./docs/sandbox-verification-2026-12-05.md)).
+  Sandbox does not protect a house from `root` or Resident houses on the
+  same host, does not isolate shared swap, and does not cover the
+  Cloudflare account (`SECURITY.md` lists the exact scope and limits).
 
 **Making system changes on a Sandbox server as a human:** When a Sandbox
 house needs a host-level change (OS updates, system packages, a reboot, or
@@ -200,7 +205,7 @@ memory core; only the binding layer differs.
 | Embervy Quickstart | **€109 once, tax included**: the guided installer, the add-on packages and build guides, one year of feature updates. Built your house yourself? The Quickstart works for it too: the add-ons, build guides and update years, without reinstalling |
 | Security updates | included, for at least five years from purchase |
 | Further update years | €29 per year, tax included, optional. Without it, the house keeps running |
-| Commercial use, one house inside a company | **€149 per house per month or €1,490 per year**, taxes as shown at checkout. A house is one agent for one person. Included: the commercial license, all updates and add-ons while it runs, and help by mail with setting up and with faults in Embervy, answered within three working days. Monthly plans end at the end of any month. Trying Embervy inside a company, one house for up to 30 days, needs no license. If development ever ends, paid licenses stay valid for good (`LICENSE`, section 2). Embervy never sees a company's data, so no data processing agreement with us is needed. We take on ten business houses this year; parts of Embervy in your own product, a hosted service or more than ten houses by separate agreement |
+| Commercial use, one house inside a company | **€149 per house per month or €1,490 per year**, taxes as shown at checkout. One license covers one installation with one agent (single-user architecture). Included: the commercial license, all updates and add-ons while it runs, and help by mail with setting up and with faults in Embervy, answered within three working days. Monthly plans end at the end of any month. Evaluating this repository's code inside a company (one house, up to 30 days, excluding Quickstart/add-ons) needs no commercial license (`LICENSE`). If development ever ends (announced publicly or 12 months without a release), commercial licenses active and paid at that moment stay valid for good for those licensed houses and versions released up to that point (`LICENSE`, section 2). Running a house sends no house data to Embervy — everything stays on your server and your own accounts; only billing and whatever you choose to send to support by email reaches us (see our legal notice on embervy.ai). We take on ten business houses this year; parts of Embervy in your own product, a hosted service or more than ten houses by separate agreement |
 | Your server (Hetzner) | about €7 per month |
 | A domain | about €10 per year |
 | Cloudflare | the free plan suits a fresh start; with a large chat history to import, plan on Workers Paid ($5 per month) |
@@ -222,16 +227,20 @@ the manual setup in INSTALL.md works from a Mac today.
 
 It comes from [embervy.ai](https://embervy.ai) with:
 
-- help by mail while you move in;
+- 30 days of email support during setup (the 30 days start with your first
+  support email containing your support code, redeemable within 12 months of
+  purchase; no guaranteed response time);
 - a year of feature updates, and security updates for at least five years;
 - the add-ons we run in our own houses: **Initiative**, moments at random
   times that give the agent room for a thought of its own and the chance
   to write first; **Ears**, hearing voice messages (tone, laughter,
-  breathing, not just the words); and **the builder**, a second Brain on
-  another model that writes the code and tests the agent hands it;
-- three build guides the agent follows to build a feature into its own
-  house: sharing a location, watching videos, and the quick cut that
-  brings a Brain back within seconds.
+  breathing, not just the words); **Shared Room**, a group table for
+  several people and agents; and **the builder**, a second Brain on
+  another model that writes the code and tests the agent hands it
+  *(Resident mode only)*;
+- four build guides the agent follows to build a feature into its own
+  house: sharing a location, watching videos, subscription balances, and
+  the quick cut that brings a Brain back within seconds.
 
 Next comes a weekly backup. The installer, the add-ons and the build
 guides are for customers and not part of this repository.
@@ -264,14 +273,14 @@ chronicle and memory before its first start, as described in INSTALL.md.
 The head is the model the agent thinks with. It can change; the house,
 the memory and the archive stay.
 
-**Substrate honesty:** Under Brain, all five heads in the menu and
-installer — **Claude**, **ChatGPT**, **Gemini** (Antigravity CLI /
-`agy`, with an isolated `.gemini-brain` profile and built-in
-`search_web`), **Kimi** (`kimi-for-coding`, `k3`, and `k3.1-pro` with a
-1M default window and built-in Kimi web search), and **GLM**
-(`glm-5.2[1m]` via Z.ai with built-in Z.ai web search) — have been run
-and verified end to end in lived-in houses, including live head swaps
-between them. On the Claude Code path, Claude and GPT are field-tested;
+**Substrate honesty:** Under Brain, all five verified heads in the
+installer — **Claude**, **ChatGPT**, **Gemini** (`agy` via Antigravity
+CLI, with an isolated `.gemini-brain` profile), **Kimi**, and **GLM**
+(Z.ai) — have been run and verified end to end in lived-in houses,
+including live head swaps between them. Brain also recognizes `grok`
+(beta, shown when `BRAIN_GROK_API_KEY` is set) and `api` (any
+OpenAI-compatible `BRAIN_ENDPOINT`), so seven head identifiers exist in
+the runtime (`Brain/heads.ts`). On the Claude Code path, Claude and GPT are field-tested;
 GLM and Kimi are wired and verified against the live APIs, MiniMax is
 wired and has not run yet, and each still needs a Claude sign-in for the
 app channel. If you run one of those on Claude Code first, open an issue
@@ -340,9 +349,9 @@ That data is sensitive. The default deployment routes it through a set of
 external services; the main ones are below, and [`PRIVACY.md`](./PRIVACY.md)
 lists every recipient with its default and how to switch it off:
 
-- **Your AI provider** (Anthropic for Claude, OpenAI for ChatGPT, the
-  GLM, Kimi, MiniMax or xAI endpoint you choose, or the API endpoint you
-  give Brain) — sees the whole
+- **Your AI provider** (Anthropic for Claude, OpenAI for ChatGPT, Google
+  for Gemini via Antigravity CLI, the GLM, Kimi, MiniMax or xAI endpoint
+  you choose, or the custom `BRAIN_ENDPOINT` you give Brain) — sees the whole
   context window on every turn: the conversation, the memories and
   chronicle passages the inlet adds, and tool results.
 - **Your server host** (Hetzner, when you use the installer) — the

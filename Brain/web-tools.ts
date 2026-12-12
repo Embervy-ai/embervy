@@ -55,6 +55,7 @@ export interface BrowserConfig {
 export interface WebConfig {
   search: SearchConfig | null;
   searchOff: string | null;
+  searchDisabledExplicitly: boolean;
   fetch: boolean;
   browser: BrowserConfig | null;
   browserOff: string | null;
@@ -78,7 +79,7 @@ function positive(env: Env, key: string, fallback: number): number {
   return raw && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
-const OFF_WORDS = new Set(["off", "0", "false", "no", "none"]);
+const OFF_WORDS = new Set(["off", "0", "false", "no", "none", "disabled"]);
 
 function executable(path: string): boolean {
   try { accessSync(path, fsConstants.X_OK); return true; } catch { return false; }
@@ -122,48 +123,47 @@ export function resolveBrowser(env: Env, brainDir: string, timeoutMs: number): {
   return { browser: { script, python, env: browserEnv(env), timeoutMs }, off: null };
 }
 
-export function webConfigFromEnv(env: Env, brainDir: string, preferredHead?: string): WebConfig {
+export function webConfigFromEnv(env: Env, brainDir: string, _preferredHead?: string): WebConfig {
   const searchKey = pick(env, "BRAIN_WEB_SEARCH_API_KEY");
-  const kimiKey = pick(env, "KIMI_CODE_KEY", "BRAIN_KIMI_API_KEY");
-  const glmKey = pick(env, "GLM_CODE_KEY", "BRAIN_GLM_API_KEY", "ZAI_MCP_KEY");
   const endpoint = pick(env, "BRAIN_WEB_SEARCH_ENDPOINT");
-  const preferGlm = (preferredHead ?? "").trim().toLowerCase() === "glm";
-  // A search key alone still selects Brave; otherwise match the active GLM head when its key is present, else Kimi, else GLM.
-  const autoBackend = searchKey ? "brave" : (preferGlm && glmKey) ? "glm" : kimiKey ? "kimi" : glmKey ? "glm" : "";
-  const backend = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase() || autoBackend;
-  const key = searchKey || (backend === "kimi" ? kimiKey : backend === "glm" ? glmKey : "");
+  const configured = pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase();
+  const searchDisabledExplicitly = OFF_WORDS.has(configured);
+  const backend = configured === "zai" ? "glm" : configured || (searchKey ? "brave" : "");
   let search: SearchConfig | null = null;
   let searchOff: string | null = null;
   if (!backend) {
     searchOff = endpoint
       ? "BRAIN_WEB_SEARCH_ENDPOINT is set, but neither BRAIN_WEB_SEARCH_BACKEND nor BRAIN_WEB_SEARCH_API_KEY"
       : "no search backend configured (BRAIN_WEB_SEARCH_BACKEND=brave|tavily|searxng|kimi|glm)";
-  } else if (OFF_WORDS.has(backend)) {
+  } else if (searchDisabledExplicitly) {
     searchOff = "switched off (BRAIN_WEB_SEARCH_BACKEND=off)";
   } else if (!(SEARCH_BACKENDS as readonly string[]).includes(backend)) {
     searchOff = `unknown search backend '${backend}' (known: ${SEARCH_BACKENDS.join(", ")})`;
   } else if (backend === "searxng" && !endpoint) {
     searchOff = "searxng needs BRAIN_WEB_SEARCH_ENDPOINT (the instance URL, e.g. http://127.0.0.1:8888)";
-  } else if (backend === "kimi" && !key) {
-    searchOff = "kimi needs BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY";
-  } else if (backend === "glm" && !key) {
-    searchOff = "glm needs BRAIN_WEB_SEARCH_API_KEY or GLM_CODE_KEY";
-  } else if (backend !== "searxng" && !key) {
-    searchOff = `${backend} needs BRAIN_WEB_SEARCH_API_KEY`;
   } else {
     const url = endpoint || DEFAULT_SEARCH_ENDPOINTS[backend as Exclude<SearchBackend, "searxng">];
+    let key = searchKey;
+    // Head credentials are scoped to the explicitly selected backend's exact default endpoint.
+    if (!key && backend === "kimi" && url === DEFAULT_SEARCH_ENDPOINTS.kimi) {
+      key = pick(env, "KIMI_CODE_KEY", "BRAIN_KIMI_API_KEY");
+      if (!key) searchOff = "kimi needs BRAIN_WEB_SEARCH_API_KEY or KIMI_CODE_KEY";
+    } else if (!key && backend === "glm" && url === DEFAULT_SEARCH_ENDPOINTS.glm) {
+      key = pick(env, "GLM_CODE_KEY", "BRAIN_GLM_API_KEY", "ZAI_MCP_KEY");
+      if (!key) searchOff = "glm needs BRAIN_WEB_SEARCH_API_KEY or GLM_CODE_KEY";
+    } else if (!key && backend !== "searxng") {
+      searchOff = `${backend} needs BRAIN_WEB_SEARCH_API_KEY`;
+    }
     let valid = false;
     try { valid = /^https?:$/.test(new URL(url).protocol); } catch { valid = false; }
-    if (valid) search = { backend: backend as SearchBackend, endpoint: url, apiKey: key };
-    else searchOff = (backend === "kimi" || backend === "glm")
-      ? "BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL"
-      : `BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL: ${url}`;
+    if (!valid) searchOff = "BRAIN_WEB_SEARCH_ENDPOINT is not an http(s) URL";
+    else if (!searchOff) search = { backend: backend as SearchBackend, endpoint: url, apiKey: key };
   }
   const fetch = !OFF_WORDS.has((pick(env, "BRAIN_WEB_FETCH") || "on").toLowerCase());
   const browserTimeout = positive(env, "BRAIN_WEB_BROWSER_TIMEOUT_MS", 100_000);
   const browser = fetch ? resolveBrowser(env, brainDir, browserTimeout) : { browser: null, off: "web_fetch is off" };
   return {
-    search, searchOff, fetch,
+    search, searchOff, searchDisabledExplicitly, fetch,
     browser: browser.browser, browserOff: browser.off,
     searchTimeoutMs: positive(env, "BRAIN_WEB_SEARCH_TIMEOUT_MS", 20_000),
     fetchTimeoutMs: positive(env, "BRAIN_WEB_FETCH_TIMEOUT_MS", 20_000),
@@ -189,12 +189,11 @@ interface PlanHead {
   pipeEnv: Record<string, string>;
 }
 
-/** Claude on Anthropic: Brain adds nothing. GPT through the adapter: the
- * adapter runs the server tool, both work. Any other engine runs nobody's
- * server tool, so WebSearch and WebFetch go off and Brain's pair comes in
- * through brain-mcp.ts. */
-export function agyBuiltinSearchEnabled(head: Pick<PlanHead, "pipeKind">, env: Record<string, string | undefined> = process.env): boolean {
-  if (head.pipeKind !== "agy") return false;
+export function agyBuiltinSearchEnabled(
+  head: Pick<PlanHead, "pipeKind">, env: Env = process.env,
+  searchDisabledExplicitly = OFF_WORDS.has(pick(env, "BRAIN_WEB_SEARCH_BACKEND").toLowerCase()),
+): boolean {
+  if (head.pipeKind !== "agy" || searchDisabledExplicitly) return false;
   if ((env.BRAIN_AGY_BUILTIN_TOOLS ?? "").trim().toLowerCase() !== "allow") return false;
   const denied = (env.BRAIN_AGY_DISALLOWED_TOOLS ?? "").split(",").map(x => x.trim()).filter(Boolean);
   return !denied.includes("search_web");
@@ -210,29 +209,25 @@ export function webToolPlan(head: PlanHead, config: WebConfig, controlEndpoint: 
     return { via: "resident", tools: own, disallowNative: [], note: `${searchWord} · ${fetchWord}` };
   }
   if (head.pipeKind === "agy") {
-    const builtInSearch = agyBuiltinSearchEnabled(head, env);
-    const note = controlEndpoint
-      ? (builtInSearch && !config.search ? `agy built-in search_web · mcp__brain__ ${fetchWord}` : `mcp__brain__ ${searchWord} · ${fetchWord}`)
-      : (builtInSearch ? "agy built-in search_web (Brain web_fetch requires BRAIN_CONTROL_TOKEN)" : "Brain web tools require BRAIN_CONTROL_TOKEN");
-    return { via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative: [], note };
+    const builtInSearch = agyBuiltinSearchEnabled(head, env, config.searchDisabledExplicitly);
+    const disallowNative = config.searchDisabledExplicitly ? ["search_web"] : [];
+    const native = builtInSearch ? "agy built-in search_web" : "native search_web off";
+    const mcp = controlEndpoint
+      ? `mcp__brain__ ${builtInSearch && !config.search ? "" : `${searchWord} · `}${fetchWord}`
+      : "MCP web tools require BRAIN_CONTROL_TOKEN";
+    return { via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative, note: `${native} · ${mcp}` };
   }
-  if (isNativeClaudePipe(head)) {
-    return { via: "native", tools: [], disallowNative: [], note: "Claude Code's own WebSearch/WebFetch (Anthropic runs the search)" };
+  const native = isNativeClaudePipe(head) || head.name === "gpt";
+  const disallowNative: string[] = [];
+  if (!native || config.searchDisabledExplicitly) disallowNative.push("WebSearch");
+  // A replacement or an explicit opt-out must not leave the built-in available.
+  if (!config.fetch || (!native && controlEndpoint)) disallowNative.push("WebFetch");
+  const note = ["WebSearch", "WebFetch"].map(name => `${name} ${disallowNative.includes(name) ? "off" : "on"}`).join(" · ");
+  if (native) {
+    return { via: disallowNative.length === 2 ? "none" : "native", tools: [], disallowNative, note: `native ${note}` };
   }
-  if (head.name === "gpt") {
-    return { via: "native", tools: [], disallowNative: [], note: "Claude Code's WebSearch/WebFetch through the adapter (WebSearch = the subscription's built-in search)" };
-  }
-  if (!controlEndpoint) {
-    return {
-      via: "none", tools: [], disallowNative: ["WebSearch"],
-      note: "WebSearch off (it needs Anthropic's servers); Brain's web tools need BRAIN_CONTROL_TOKEN to reach this pipe",
-    };
-  }
-  return {
-    via: "mcp", tools: own,
-    disallowNative: config.fetch ? ["WebSearch", "WebFetch"] : ["WebSearch"],
-    note: `mcp__brain__ ${searchWord} · ${fetchWord} (Claude Code's WebSearch${config.fetch ? "/WebFetch" : ""} off: ${config.fetch ? "they need" : "it needs"} Anthropic's servers)`,
-  };
+  const mcp = controlEndpoint ? `mcp__brain__ ${searchWord} · ${fetchWord}` : "MCP web tools require BRAIN_CONTROL_TOKEN";
+  return { via: controlEndpoint ? "mcp" : "none", tools: controlEndpoint ? own : [], disallowNative, note: `${mcp} · native ${note}` };
 }
 
 export function pipeWebWiring(plan: WebToolPlan, config: WebConfig): { env: Record<string, string>; disallowedTools: string[] } {

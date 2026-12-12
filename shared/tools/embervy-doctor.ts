@@ -104,8 +104,11 @@ function resolveAdapterDoc(): string {
   return `${EMBERVY_HOME}/CLAUDE.md`; 
 }
 
-// Probe archive content, not boilerplate that the relevance gate rightly drops.
+const background = process.env.EMBERVY_DOCTOR_BACKGROUND === "1";
 let DOCTOR_PROBE_QUERY = readEnv("DOCTOR_PROBE_QUERY").trim();
+// Unattended checks must not derive a query from private session headers.
+const syntheticProbe = background && !DOCTOR_PROBE_QUERY;
+if (syntheticProbe) DOCTOR_PROBE_QUERY = "doctor-health-probe";
 let probeSkipReason = "no question could be derived from the archive";
 let archiveFiles: Array<{ name: string; uploaded: string }> = [];
 
@@ -223,6 +226,10 @@ async function checkGptAdapter() {
 }
 
 function checkClaudeHeadless() {
+  if (offline) {
+    return add({ id: "claude-headless", group: "Claude", label: "Claude headless canary",
+      status: "SKIP", detail: "not checked — offline" });
+  }
   if (SUBSTRATE !== "claude") {
     return add({ id: "claude-headless", group: "Claude", label: "Claude headless canary",
       status: "SKIP", detail: `active substrate is ${SUBSTRATE}; this install has its own canary` });
@@ -232,7 +239,7 @@ function checkClaudeHeadless() {
       status: "SKIP", detail: "disabled by EMBERVY_DOCTOR_SKIP_CANARY=1" });
   }
   // Background checks must not repeatedly spend the subscription on model calls.
-  if (process.env.EMBERVY_DOCTOR_BACKGROUND === "1") {
+  if (background) {
     return add({ id: "claude-headless", group: "Claude", label: "Claude headless canary",
       status: "SKIP", detail: "not in the background run — it runs when you open the doctor" });
   }
@@ -693,6 +700,9 @@ async function checkRetrieval() {
     if (counts.bm25 > 0) {
       add({ id: "rag.fts", group: "Retrieval", label: "FTS5 (BM25) ready",
         status: "OK", detail: `${counts.bm25} BM25 hits` });
+    } else if (syntheticProbe && counts.bm25 === 0) {
+      add({ id: "rag.fts", group: "Retrieval", label: "FTS5 (BM25) ready",
+        status: "SKIP", detail: "no indexed terms matched the synthetic probe" });
     } else {
       add({ id: "rag.fts", group: "Retrieval", label: "FTS5 (BM25) ready",
         status: archiveEmpty() ? "SKIP" : "WARN",
@@ -706,6 +716,9 @@ async function checkRetrieval() {
     if (reranked) {
       add({ id: "rag.rerank", group: "Retrieval", label: "Reranker active",
         status: "OK", detail: `top source: [${topSources.join(", ")}]` });
+    } else if (syntheticProbe && counts.vector === 0 && counts.bm25 === 0) {
+      add({ id: "rag.rerank", group: "Retrieval", label: "Reranker active",
+        status: "SKIP", detail: "no matches to rerank for the synthetic probe" });
     } else {
       add({ id: "rag.rerank", group: "Retrieval", label: "Reranker active",
         status: archiveEmpty() ? "SKIP" : "WARN",
@@ -788,6 +801,8 @@ async function checkInlet() {
         ...process.env,
         ...env,
         ...(BRAIN_HARNESS ? BRAIN_ENV : {}),
+        // An empty key selects direct retrieval without the external classifier.
+        ...(background ? { OPENROUTER_API_KEY: "" } : {}),
         EMBERVY_URL,
         EMBERVY_API_KEY,
         RAG_URL,
@@ -806,6 +821,9 @@ async function checkInlet() {
     if (res.status === 0 && hasContext) {
       add({ id: "inlet", group: "Inlet", label: "Inlet returns context",
         status: "OK", detail: `${out.length} bytes, retrieved hit found` });
+    } else if (res.status === 0 && syntheticProbe) {
+      add({ id: "inlet", group: "Inlet", label: "Inlet returns context",
+        status: "SKIP", detail: "worker ran, no context matched the synthetic probe" });
     } else if (res.status === 0 && (archiveEmpty() || archiveYoung())) {
       add({ id: "inlet", group: "Inlet", label: "Inlet returns context",
         status: "SKIP", detail: archiveEmpty() ? NEWBORN_NOTE : youngNote() });

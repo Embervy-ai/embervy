@@ -254,7 +254,7 @@ FILESIZE=$(stat -c%s "$MDFILE" 2>/dev/null || stat -f%z "$MDFILE" 2>/dev/null)
 SIZE_KB=$((FILESIZE / 1024))
 echo "Exported: ${SIZE_KB}KB"
 
-if [ -x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" ]; then
+if [ -z "${DRY_RUN:-}" ] && [ -x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" ]; then
   "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" "$MDFILE" >/dev/null 2>&1
   HEADER_STATUS=$?
   if [ "$HEADER_STATUS" -eq 0 ]; then

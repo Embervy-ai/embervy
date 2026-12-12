@@ -121,7 +121,9 @@ HASH=$(printf %s "$TEXT" | sha256sum | cut -d' ' -f1)
 grep -qF "$HASH" "$CACHE" && { log skip duplicate; exit 0; }
 embervy_env_load -x "$APP_DIR/.env" 2>/dev/null # data, never run (env-file.sh)
 GATE=REPLY
-if [ -z "$OWED" ] && [ -n "${OPENROUTER_API_KEY:-}" ]; then
+CLASSIFIER="${REPLY_GATEWAY_CLASSIFIER:-on}"
+if [ -z "$OWED" ] && [ -n "${OPENROUTER_API_KEY:-}" ] \
+  && [[ ! ${CLASSIFIER,,} =~ ^(off|0|false)$ ]] && [ ! -f "$STATE_DIR/reply-gateway-classifier-off" ]; then
  SNIP="$TEXT"; [ ${#TEXT} -gt 1600 ] && SNIP="$(printf %s "$TEXT"|head -c 700)\n[…]\n$(printf %s "$TEXT"|tail -c 800)"
  RAW=$(embervy_curl_bearer "$OPENROUTER_API_KEY" -sS --max-time 8 --fail-with-body https://openrouter.ai/api/v1/chat/completions -H 'Content-Type: application/json' -d "$(jq -n --arg t "$SNIP" '{model:"google/gemma-3-27b-it",max_tokens:5,messages:[{role:"user",content:("This is text from a complete AI-agent turn and may be in any language. If it contains any message directed at the user (addressing, reporting, asking, or instructing), answer REPLY. Only if everything is an internal work note, answer NOTE. When unsure answer REPLY. Answer only REPLY or NOTE.\n\n"+$t)}]}')" 2>>"$GWLOG.err" | jq -r '.choices[0].message.content // "REPLY"' 2>/dev/null || echo REPLY)
  case "$RAW" in *NOTE*) GATE=NOTE;; esac

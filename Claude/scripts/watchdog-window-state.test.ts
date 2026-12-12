@@ -34,6 +34,24 @@ function isolated(run: (root: string, shell: (body: string, extra?: Record<strin
   try { run(root, shell); } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
+for (const path of [undefined, "", 'custom "state"/nested/status.json']) {
+  test(`watchdog writes the first update with WATCHDOG_STATE_PATH=${JSON.stringify(path)}`, () => {
+    isolated(root => {
+      const fallback = join(root, "state/watchdog_state.json");
+      const target = path ? join(root, path) : fallback;
+      const run = Bun.spawnSync(["bash", "-c", 'sleep() { exit 0; }; source "$1"', "watchdog", join(import.meta.dir, "context_watchdog.sh")], {
+        cwd: root, timeout: 5000,
+        env: { PATH: process.env.PATH!, HOME: root, EMBERVY_HOME: root,
+          ...(path === undefined ? {} : { WATCHDOG_STATE_PATH: path ? target : "" }) },
+      });
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(target, "utf8"))).toMatchObject({ tokens: 0, session_file: "" });
+      expect(existsSync(target + ".tmp")).toBe(false);
+      if (path) expect(existsSync(fallback)).toBe(false);
+    });
+  });
+}
+
 for (const window of [262144, 1000000, undefined, null, 0, -1, "262144", true]) {
   test(`Brain state: window=${JSON.stringify(window)} measures capacity or stays unknown`, () => {
     isolated((root, shell) => {

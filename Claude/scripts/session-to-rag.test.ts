@@ -683,6 +683,21 @@ describe('durable upload families', () => {
   });
 });
 
+test("a dry run writes the archive without invoking header enrichment", () => {
+  const { root } = fixture();
+  const scripts = join(root, "Claude/scripts");
+  mkdirSync(scripts, { recursive: true });
+  writeFileSync(join(scripts, "enrich-header.sh"), '#!/bin/bash\ntouch "$HOME/enrichment-called"\n', { mode: 0o755 });
+  const out = join(root, "preview.md");
+  const run = Bun.spawnSync(["bash", script, "Session_7", "7"], {
+    env: { PATH: process.env.PATH!, HOME: root, EMBERVY_HOME: root, RAG_URL: "http://rag.invalid",
+      SESSION_FILE: join(root, "main.jsonl"), DRY_RUN: "1", DRY_OUT: out },
+  });
+  expect(run.exitCode).toBe(0);
+  expect(readFileSync(out, "utf8")).toContain("hello");
+  expect(existsSync(join(root, "enrichment-called"))).toBe(false);
+});
+
 test("session export cleans a TMPDIR containing spaces", () => {
   const root = mkdtempSync(join(tmpdir(), "archive-temp-cleanup-"));
   roots.push(root);

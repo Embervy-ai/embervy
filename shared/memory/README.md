@@ -271,12 +271,13 @@ was in use.
 | `DREAM_LLM_MODEL` (dream worker) | no | Another OpenRouter model for the dream. Providers retire models; this replaces the default without a code change. The output budgets (dream 2000, daemon 8000 tokens) suit a model that answers directly; a model that reasons first can use them up before it writes. |
 | `AGENT_NAME` | no | The agent's name — prompt wording and entity on self-generated media. |
 | `TIMEZONE` | no | IANA zone for `wake` display and `due_at` input: the house's zone, the same as `EMBERVY_TIMEZONE` (default `UTC`; the installer sets it). |
-| `PUBLIC_URL` | no | This worker's public URL (used in returned media URLs). |
-| `APP_URL`, `APP_PUSH_TOKEN` | no | App broadcast target for generated media. |
+| `APP_URL` | no | Base URL for returned image and video links and for app broadcasts. |
+| `APP_PUSH_TOKEN` | no | Bearer secret used only for broadcasts to `APP_URL`. |
 | `BFL_API_KEY` | no | Flux image provider (BFL). Without it (and without `XAI_API_KEY`) `imagine` paints over OpenRouter. |
 | `OPENROUTER_IMAGE_MODEL` | no | Image model for `imagine` over OpenRouter (default `black-forest-labs/flux-3-image`). |
 | `XAI_API_KEY` | no | Grok Imagine (images with reference face, `animate`). |
 | `VIDEO_BACKEND_URL` | no | Backend for `watch` / `listen` / `see_video`. Empty or unset: the three tools are not listed (a call by name gets a clear error). |
+| `VIDEO_BACKEND_TOKEN` | no | Dedicated bearer secret for `VIDEO_BACKEND_URL`. Set it with `wrangler secret put VIDEO_BACKEND_TOKEN` if the backend requires authentication. If unset or blank, no `Authorization` header is sent. There is no fallback to `APP_PUSH_TOKEN`. |
 | `PUBLIC_IMAGES` | no | `"true"` opens `/images/<id>` without auth (ids are enumerable — off by default). |
 
 ## Deploy

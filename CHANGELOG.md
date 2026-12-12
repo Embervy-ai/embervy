@@ -2,6 +2,33 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.15 (2026-12-12)
+
+### Security and privacy hardening
+
+- **Dream worker skips cleanly without `OPENROUTER_API_KEY`.** Both scheduled and manual dream runs now check for a non-empty `OPENROUTER_API_KEY` before searching the chronicle or sending any request to OpenRouter.
+- **Dedicated `VIDEO_BACKEND_TOKEN` for video tools.** `watch`, `listen` and `see_video` no longer send `APP_PUSH_TOKEN` to `VIDEO_BACKEND_URL`. Set `VIDEO_BACKEND_TOKEN` on the memory worker if your video backend expects bearer auth; unset, no `Authorization` header is sent.
+- **No raw search seeds in worker error logs.** `collide` failure logs no longer print the raw seed string.
+- **Background and offline doctor send no conversation data.** Scheduled background doctor runs now use a synthetic probe with `OPENROUTER_API_KEY` cleared instead of pulling real archive `THEMES`, and `embervy-doctor.ts --offline` skips the live `claude -p` canary.
+- **Fail-closed backend selection in Claude Code loop.** `start-claude-loop.sh` now aborts startup when a requested non-Claude backend (`gpt`, `kimi`, `glm`, `minimax`) lacks its key, login or adapter, instead of silently falling back to Claude.
+- **No `enrich-header` call during archive dry runs.** `session-to-rag.sh` with `DRY_RUN=1` no longer invokes `enrich-header.sh` or `claude -p`.
+- **Separate switch for the Claude Code reply-gateway classifier.** Set `REPLY_GATEWAY_CLASSIFIER=off` (or create `state/reply-gateway-classifier-off`) to disable the OpenRouter classifier without turning off the reply gateway.
+- **Local hearing stays local by default.** When `EMBERVY_HEAR_URL` is set, dictation no longer falls back silently to Workers AI Whisper on failure or empty output; set `EMBERVY_HEAR_FALLBACK=1` to opt into that fallback. Dictation upload size now honours `MAX_VOICE_BYTES`.
+- **Explicit web search and fetch controls under Brain.** Head keys (`KIMI_CODE_KEY`, `GLM_CODE_KEY`, `ZAI_MCP_KEY`) no longer enable web search automatically and are never sent to a custom `BRAIN_WEB_SEARCH_ENDPOINT`. Setting `BRAIN_WEB_SEARCH_BACKEND=off` or `BRAIN_WEB_FETCH=off` now disables both Brain's tools and native pipe web tools (`WebSearch` / `WebFetch` on Claude and GPT, `search_web` on Gemini/`agy`).
+- **No implicit OpenRouter key inheritance on custom Brain classifier URLs.** A custom `BRAIN_REPLY_GATEWAY_CLASSIFIER_URL` requires `BRAIN_REPLY_GATEWAY_CLASSIFIER_API_KEY` instead of inheriting `OPENROUTER_API_KEY`.
+- **Explicit SMTP settings with fail-closed TLS default.** Connected IMAP/SMTP mailboxes now accept `MAILBOX_SMTP_HOST`, `MAILBOX_SMTP_PORT` and `MAILBOX_SMTP_SECURE`. Implicit TLS stays on for custom ports unless `MAILBOX_SMTP_SECURE=false` is explicitly set.
+- **Consistent `WATCHDOG_STATE_PATH` handling.** Empty `WATCHDOG_STATE_PATH` now falls back to the default state path consistently across scripts and the app, and the dead `PUBLIC_URL` worker variable is removed.
+
+### Documentation
+
+- **Full documentation alignment.** `PRIVACY.md`, `SECURITY.md`, `.env.example`, `README.md`, `INSTALL.md`, `Brain/brain.env.example` and `shared/memory/wrangler.toml` were updated to match the hardened code: `OPENROUTER_API_KEY` is documented as OpenRouter-only on house routes, `BFL_API_KEY`/`XAI_API_KEY` are documented as memory worker secrets, `PRIVACY.md` covers `EMBERVY_PEERS`, `BRAIN_APP_IMAGES`, key-field retention, browser dictation, room/peer metadata and all new off switches, and `SECURITY.md` separates app UUID uploads from D1 sequential memory image IDs and clarifies `/health`, RAG fail-closed behaviour and role-based app auth.
+
+### What you need to do
+
+- **Memory and dream workers:** Deploy `shared/memory` and `shared/memory/dream-worker` to get `VIDEO_BACKEND_TOKEN`, clean `collide` logs and the dream key guard. If you use an authenticated external video backend, set `wrangler secret put VIDEO_BACKEND_TOKEN`.
+- **Brain houses using Kimi/GLM web search:** Set `BRAIN_WEB_SEARCH_BACKEND=kimi` or `zai` explicitly in `Brain/brain.env` if you want Brain's `web_search` tool active.
+- **Houses using `EMBERVY_HEAR_URL`:** Set `EMBERVY_HEAR_FALLBACK=1` only if you explicitly want dictation to fall back to Workers AI Whisper when local hearing fails.
+
 ## 1.0.14 (2026-12-12)
 
 ### Repairs

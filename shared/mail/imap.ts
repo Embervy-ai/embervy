@@ -13,6 +13,9 @@ export interface MailAccount {
   secure: boolean;
   user: string;
   appPassword: string;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
 }
 
 export interface MailMessage {
@@ -335,7 +338,12 @@ export async function sendDraft(
         // Exclusive creation reserves the draft across processes before SMTP can accept it.
         try { writeFileSync(path, JSON.stringify({ status: "sending" }), { flag: "wx", mode: 0o600 }); }
         catch (e: any) { if (e.code === "EEXIST") return { ok: false, detail: "draft already sending or sent; do not resend" }; throw e; }
-        const smtp = await sendRaw({ host: deriveSmtpHost(account.host), port: 465, secure: true, user: account.user, password: account.appPassword }, raw);
+        const port = account.smtpPort || 465;
+        const smtp = await sendRaw({
+          host: account.smtpHost?.trim() || deriveSmtpHost(account.host),
+          port, secure: account.smtpSecure ?? true,
+          user: account.user, password: account.appPassword,
+        }, raw);
         if (!smtp.ok) {
           // A failure before the message bytes left releases the reservation, because nothing can have been sent.
           if (!smtp.maybeSent) { rmSync(path, { force: true }); return { ok: false, detail: `${smtp.detail}; not sent` }; }

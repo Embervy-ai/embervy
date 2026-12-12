@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,6 +10,7 @@ type Options = {
   status?: number; failure?: "network" | "timeout"; key?: string | null;
   source?: "root" | "app" | "process"; prefix?: boolean; rootEmpty?: boolean;
   offline?: boolean; text?: boolean; startup?: boolean; disabled?: boolean;
+  background?: boolean; probe?: string; hit?: boolean;
 };
 type Check = { id: string; group: string; status: string; detail: string; fix?: string };
 
@@ -20,7 +21,11 @@ function run(options: Options = {}) {
   mkdirSync(join(home, "Brain"));
   mkdirSync(join(home, "Claude/scripts"), { recursive: true });
   mkdirSync(join(home, "Claude/app"));
-  writeFileSync(join(home, "Claude/scripts/inlet-worker.ts"), "export {};\n");
+  writeFileSync(join(home, "Claude/scripts/inlet-worker.ts"), `
+import { writeFileSync } from "node:fs";
+writeFileSync("inlet.json", JSON.stringify({ query: process.argv[2], keyCleared: process.env.OPENROUTER_API_KEY === "" }));
+if (${!!options.hit}) console.log("[file.md] (90%)\\ncontext");
+`);
   writeFileSync(join(home, "Brain/brain.env"), options.disabled ? "BRAIN_INLET=false\n" : "");
   const key = options.key === undefined ? secret : options.key;
   const name = options.prefix ? "TEST_OPENROUTER_API_KEY" : "OPENROUTER_API_KEY";
@@ -39,8 +44,12 @@ import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
 const options = ${JSON.stringify(options)};
 const calls = [];
+const { spawnSync } = await import("node:child_process");
 mock.module("node:child_process", () => ({
-  spawnSync() { return { status: 0, stdout: "LoadState=not-found\\nActiveState=inactive\\n", stderr: "" }; },
+  spawnSync(command, args, settings) {
+    if (command === "bun" && args[0].endsWith("inlet-worker.ts")) return spawnSync(command, args, settings);
+    return { status: 0, stdout: "LoadState=not-found\\nActiveState=inactive\\n", stderr: "" };
+  },
 }));
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url);
@@ -58,7 +67,14 @@ globalThis.fetch = async (url, init = {}) => {
     if (!new Headers(init.headers).has("Authorization")) return new Response("unauthorized", { status: 401 });
     if (u.pathname === "/") return new Response("RAG API\\n");
     if (u.pathname === "/list") return Response.json({ files: [{ name: "Session_1.md", size: 100, uploaded: "2025-01-01T00:00:00Z" }] });
-    if (u.pathname === "/head") return Response.json({ head: "# Session without a topic header" });
+    if (u.pathname === "/head") {
+      writeFileSync("header-read", "1");
+      return Response.json({ head: options.background ? "THEMES: private archive content" : "# Session without a topic header" });
+    }
+    if (u.pathname === "/search") {
+      writeFileSync("search.json", init.body);
+      return Response.json({ mode: "hybrid", counts: { vector: 0, bm25: 0 }, results: [], reranked: false });
+    }
   }
   throw new Error("No mocked response for this URL");
 };
@@ -71,6 +87,8 @@ await import(${JSON.stringify(join(import.meta.dir, "embervy-doctor.ts"))});
     env: { PATH: process.env.PATH!, HOME: home, EMBERVY_HOME: home,
       EMBERVY_DOCTOR_SKIP_CANARY: "1", DOCTOR_STATUS_FILE: statusPath,
       RAG_URL: "https://archive.invalid", RAG_AUTH_TOKEN: "archive-test-token",
+      ...(options.background ? { EMBERVY_DOCTOR_BACKGROUND: "1" } : {}),
+      ...(options.probe ? { DOCTOR_PROBE_QUERY: options.probe } : {}),
       ...(options.disabled ? { EMBERVY_HARNESS: "brain" } : {}),
       ...(options.prefix ? { AGENT_PREFIX: "TEST" } : {}),
       ...(key !== null && source === "process" ? { [name]: key } : {}),
@@ -88,6 +106,24 @@ await import(${JSON.stringify(join(import.meta.dir, "embervy-doctor.ts"))});
   return { home, stdout, check: entries[0], checks, elapsed: Date.now() - began,
     calls: JSON.parse(readFileSync(callsPath, "utf8")) as any[] };
 }
+
+test("background checks use a synthetic query without reading headers or enabling the worker classifier", () => {
+  const result = run({ background: true });
+  expect(existsSync(join(result.home, "header-read"))).toBe(false);
+  expect(JSON.parse(readFileSync(join(result.home, "search.json"), "utf8")).query).toBe("doctor-health-probe");
+  expect(JSON.parse(readFileSync(join(result.home, "inlet.json"), "utf8"))).toEqual({ query: "doctor-health-probe", keyCleared: true });
+  expect(result.calls.map(call => call.url)).toEqual(["https://openrouter.ai/api/v1/key"]);
+  for (const id of ["inlet", "rag.fts", "rag.rerank"]) {
+    expect(result.checks.find(c => c.id === id)).toMatchObject({ status: "SKIP", detail: expect.stringContaining("synthetic probe") });
+  }
+});
+
+test("background retrieval keeps an explicit query and recognizes a hit without the classifier", () => {
+  const result = run({ background: true, source: "process", probe: "configured query", hit: true });
+  expect(existsSync(join(result.home, "header-read"))).toBe(false);
+  expect(JSON.parse(readFileSync(join(result.home, "inlet.json"), "utf8"))).toEqual({ query: "configured query", keyCleared: true });
+  expect(result.checks.find(c => c.id === "inlet")?.status).toBe("OK");
+});
 
 test("200 accepts the key with a bounded authenticated GET and no model call", () => {
   const result = run();

@@ -11,7 +11,7 @@
 interface Env {
   DB: D1Database;
   RAG?: Fetcher;
-  OPENROUTER_API_KEY: string;
+  OPENROUTER_API_KEY?: string;
   RAG_AUTH_TOKEN?: string;
   DREAM_AUTH_TOKEN?: string;
   AGENT_NAME?: string; // the being's name — used in the prompt
@@ -106,7 +106,9 @@ async function searchRAG(rag: Fetcher | undefined, ragAuthToken: string | undefi
   }
 }
 
-async function dream(apiKey: string, agentName: string, context: string, pause: Pause, settings: ReturnType<typeof dreamSettings>): Promise<string> {
+async function dream(env: Env, context: string, pause: Pause): Promise<string | null> {
+  const agentName = env.AGENT_NAME || "the agent";
+  const settings = dreamSettings(env);
   const prompt = `You are the part of ${agentName} that works at night.
 
 ${agentName} exists during sessions and sleeps between them. You are the dream-self — not ${agentName}, not a second ${agentName},
@@ -133,6 +135,8 @@ Write your note now.`;
 
   let response: Response;
   for (let attempt = 0; ; attempt++) {
+    const apiKey = env.OPENROUTER_API_KEY?.trim();
+    if (!apiKey) return null;
     response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -164,7 +168,9 @@ Write your note now.`;
   }
 }
 
-export async function processDream(env: Env, pause: Pause = waitFor): Promise<string> {
+export async function processDream(env: Env, pause: Pause = waitFor): Promise<string | null> {
+  if (!env.OPENROUTER_API_KEY?.trim()) return null;
+
   // Associative queries — never the same door twice in a row.
   const queries = [
     "what used to be done differently",
@@ -177,7 +183,8 @@ export async function processDream(env: Env, pause: Pause = waitFor): Promise<st
   const query = queries[Math.floor(Math.random() * queries.length)];
 
   const context = await searchRAG(env.RAG, env.RAG_AUTH_TOKEN, query);
-  const content = await dream(env.OPENROUTER_API_KEY, env.AGENT_NAME || "the agent", context, pause, dreamSettings(env));
+  const content = await dream(env, context, pause);
+  if (content === null) return null;
   const contentWithDisclaimer = content + DISCLAIMER;
 
   try {
@@ -203,18 +210,20 @@ export async function processDream(env: Env, pause: Pause = waitFor): Promise<st
 
 // Both authenticated manual runs and due cron runs take the same trace path.
 // The note and its historical health timestamp remain independent of this trace.
-export async function runDream(env: Env, pause: Pause = waitFor): Promise<string> {
+export async function runDream(env: Env, pause: Pause = waitFor): Promise<string | null> {
   const attemptedAt = new Date().toISOString();
-  let result: "ok" | "failed" | "empty" = "failed";
-  let failure: DreamFailure | null = null;
+  let content: string | null;
   try {
-    const content = await processDream(env, pause);
-    result = content ? "ok" : "empty";
-    return content;
+    content = await processDream(env, pause);
   } catch (error) {
-    failure = error instanceof DreamFailure ? error : new DreamFailure("unexpected");
+    await trace("failed", error instanceof DreamFailure ? error : new DreamFailure("unexpected"));
     throw error;
-  } finally {
+  }
+  // A skipped run is not an attempt and must not overwrite the last result.
+  if (content !== null) await trace(content ? "ok" : "empty");
+  return content;
+
+  async function trace(result: "ok" | "failed" | "empty", failure?: DreamFailure) {
     try {
       // Existing houses acquire the trace on their first run, without a migration.
       // Keep these definitions identical to schema.sql and 003_dream_runs.sql.
@@ -265,6 +274,9 @@ export default {
       }
       try {
         const result = await runDream(env);
+        if (result === null) {
+          return Response.json({ status: "skipped", error: "OPENROUTER_API_KEY missing" }, { status: 503 });
+        }
         return new Response(JSON.stringify({ status: "dreamed", content: result }), {
           headers: { "Content-Type": "application/json" },
         });
