@@ -59,7 +59,7 @@ sys.exit(0 if isinstance(token, str) and token.strip() else 1)
   mkdir -p "$EMBERVY_HOME/logs"
   setsid nohup env ADAPTER_PORT="$GPT_ADAPTER_PORT" \
     CHATGPT_AUTH_FILE="$auth_file" \
-    ADAPTER_MODEL="${EMBERVY_GPT_MODEL:-gpt-5.6-terra}" \
+    ADAPTER_MODEL="${EMBERVY_GPT_MODEL:-gpt-6.3-astra}" \
     ADAPTER_EFFORT="${EMBERVY_GPT_EFFORT:-}" \
     ADAPTER_CACHE_KEY="${EMBERVY_GPT_CACHE_KEY:-embervy-$(basename "$EMBERVY_HOME")}" \
     "$runtime" "$adapter" >> "$EMBERVY_HOME/logs/chatgpt-oauth-adapter.log" 2>&1 < /dev/null &
@@ -461,8 +461,8 @@ case "${EMBERVY_BACKEND:-claude}" in
     export WATCHDOG_WARN_TOKENS="${WATCHDOG_WARN_TOKENS_GPT:-200000}"
     export WATCHDOG_CUT_TOKENS="${WATCHDOG_CUT_TOKENS_GPT:-220000}"
     RUNNING_ENGINE=gpt; ENGINE_WINDOW=own
-    BACKEND_MODEL_ARGS=(--model "${EMBERVY_GPT_MODEL:-gpt-5.6-terra}")
-    echo "$(date -Iseconds) loop: engine GPT (${EMBERVY_GPT_MODEL:-gpt-5.6-terra}, ChatGPT subscription via local adapter :${GPT_ADAPTER_PORT}, ${GPT_WINDOW}-token window)" >> "$LOG"
+    BACKEND_MODEL_ARGS=(--model "${EMBERVY_GPT_MODEL:-gpt-6.3-astra}")
+    echo "$(date -Iseconds) loop: engine GPT (${EMBERVY_GPT_MODEL:-gpt-6.3-astra}, ChatGPT subscription via local adapter :${GPT_ADAPTER_PORT}, ${GPT_WINDOW}-token window)" >> "$LOG"
     ;;
   claude) : ;;
 esac

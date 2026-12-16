@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPendingUploads } from "./pending-uploads";
 
-const root = mkdtempSync(join(tmpdir(), "schnitt-schneller-"));
+const root = mkdtempSync(join(tmpdir(), "fast-cut-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const brainPath = join(import.meta.dir, "brain.ts");
 const pendingPath = join(import.meta.dir, "pending-uploads.ts");

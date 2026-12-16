@@ -19,6 +19,15 @@ export function claudeLoginAvailable(env: Record<string, string | undefined>): b
   return existsSync(join(effective.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude"), ".credentials.json"));
 }
 
+export function gptLoginAvailable(env: Record<string, string | undefined>): boolean {
+  const home = env.HOME?.trim() || homedir();
+  const raw = pick(env, "CHATGPT_AUTH_FILE");
+  const authPath = raw
+    ? (raw === "~" ? home : raw.startsWith("~/") ? join(home, raw.slice(2)) : raw)
+    : join(home, ".codex", "auth.json");
+  return existsSync(authPath);
+}
+
 export function agyLoginAvailable(env: Record<string, string | undefined>): boolean {
   const home = env.HOME?.trim() || homedir();
   const geminiDir = env.BRAIN_AGY_GEMINI_DIR?.trim() || ".gemini-brain";
@@ -137,12 +146,17 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
     }
     case "gpt": {
       // Point-in-time fallback, not a moving alias; a fresh catalog warns if it is no longer offered.
-      const model = pick(env, "BRAIN_GPT_MODEL", "EMBERVY_GPT_MODEL") || "gpt-5.6-terra";
+      const model = pick(env, "BRAIN_GPT_MODEL", "EMBERVY_GPT_MODEL") || "gpt-6.3-astra";
       const window = num(env, "BRAIN_GPT_CONTEXT", num(env, "EMBERVY_GPT_CONTEXT", 1_000_000));
       let port: string;
       try { port = gptAdapterPort(env); }
       catch { return { name, model, contextWindow: window, transport: transportOverride ?? "api", ...(transportOverride === "pipe" ? { pipeKind: "claude-cli" as const } : {}), endpoint: "", apiKey: "", pipeEnv: {}, unavailable: "invalid GPT adapter port (GPT_ADAPTER_PORT / BRAIN_GPT_ADAPTER_PORT)" }; }
-      const unavailable = validAdapterCacheKey(env.BRAIN_GPT_CACHE_KEY) ? null : tr("BRAIN_GPT_CACHE_KEY is missing or invalid (set a resident-unique key; ASCII A-Z a-z 0-9 . _ -, 1–128 characters)");
+      let unavailable: string | null = null;
+      if (!validAdapterCacheKey(env.BRAIN_GPT_CACHE_KEY)) {
+        unavailable = tr("BRAIN_GPT_CACHE_KEY is missing or invalid (set a resident-unique key; ASCII A-Z a-z 0-9 . _ -, 1–128 characters)");
+      } else if (env.BRAIN_GPT_LOGIN_CHECK !== "0" && (env.BRAIN_GPT_LOGIN_CHECK === "1" || Boolean(pick(env, "CHATGPT_AUTH_FILE"))) && !gptLoginAvailable(env)) {
+        unavailable = tr("ChatGPT is not logged in on this server");
+      }
       const token = pick(env, "GPT_ADAPTER_TOKEN") || "subscription-via-adapter";
       const transport = transportOverride ?? ((pick(env, "BRAIN_GPT_TRANSPORT") as Transport) || "api");
       if (transport === "pipe") {
@@ -172,7 +186,7 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
       const key = pick(env, "BRAIN_KIMI_API_KEY", "KIMI_CODE_KEY");
       const base = pick(env, "BRAIN_KIMI_BASE", "EMBERVY_KIMI_BASE") || "https://api.kimi.com/coding";
       const model = pick(env, "BRAIN_KIMI_MODEL", "EMBERVY_KIMI_MODEL") || "kimi-for-coding";
-      const kimi1m = model === "kimi-for-coding" || model === "k3" || /^k3\.1(?:-|$)/i.test(model);
+      const kimi1m = model === "kimi-for-coding" || /^k3\.1(?:-|$)/i.test(model);
       const window = num(env, "BRAIN_KIMI_CONTEXT", kimi1m ? 1_048_576 : 262_144);
       return {
         name, transport: "pipe", pipeKind: "claude-cli", endpoint: base, apiKey: key, model, contextWindow: window,
@@ -332,7 +346,7 @@ export function headEffortSupport(head: HeadSpec): EffortSupport {
       return { via: "none", note: "GPT pipe effort is an adapter start setting (ADAPTER_EFFORT), not a live CLI setting — /head gpt <model> pipe effort=<level> starts/verifies that adapter profile" };
     }
     if (head.name === "kimi") {
-      return { via: "cli", note: "the CLI sends it as output_config.effort; Kimi Code maps low→low, medium/high→high, xhigh/max→max on K3 and K2.8 (no levels documented for the K2.7 code model)" };
+      return { via: "cli", note: "the CLI sends it as output_config.effort; Kimi Code maps low→low, medium/high→high, xhigh/max→max on K3.1 and K2.8 (no levels documented for the K2.7 code model)" };
     }
     if (head.name === "glm") {
       return { via: "cli", note: "the CLI sends it as output_config.effort; z.ai documents reasoning_effort only for its OpenAI endpoint — whether the Anthropic endpoint honours it is unverified" };

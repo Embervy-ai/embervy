@@ -69,7 +69,11 @@ async function runModelSection(gptModel: unknown | "throw") {
     if (url === "/api/message") {
       const body = JSON.parse(init!.body!);
       sent.push(body);
-      gptModel = { substrate: "gpt", model: `gpt-5.6-${body.text.split(" ")[1]}` };
+      const models: Record<string, string> = {
+        "/model astra": "gpt-6.3-astra", "/model terra": "gpt-6.1-terra",
+        "/model luna": "gpt-6-luna", "/model sol": "gpt-6.2-sol",
+      };
+      gptModel = { substrate: "gpt", model: models[body.text] };
     }
     return { json: async () => gptModel };
   };
@@ -108,21 +112,28 @@ describe("settings.js model section", () => {
     expect(r.fetched).toEqual(["GET /api/gpt-model"]);
   });
 
-  test("Claude Code with GPT backend: the card, choices and model switching stay unchanged", async () => {
-    const r = await runModelSection({ substrate: "gpt", model: "gpt-5.6-terra" });
+  test("Claude Code with GPT backend: the card selects the default and confirms each model switch", async () => {
+    const r = await runModelSection({ substrate: "gpt", model: "gpt-6.3-astra" });
     expect(r.document.getElementById("model-section")).toBe(r.section);
     expect(r.section.hidden).toBe(false);
     expect(r.field.hidden).toBe(false);
     expect(await r.render()).toContain('<h2 data-i18n="settings.model.heading">Model</h2>');
-    expect(r.buttons.map(b => b.dataset.model)).toEqual(["terra", "luna", "sol"]);
-    expect(r.hint.textContent).toBe("Current: gpt-5.6-terra");
-    expect(r.buttons.map(b => b.classes.has("active"))).toEqual([true, false, false]);
+    expect(r.buttons.map(b => b.dataset.model)).toEqual(["astra", "terra", "luna", "sol"]);
+    expect(r.hint.textContent).toBe("Current: gpt-6.3-astra");
+    expect(r.buttons.map(b => b.classes.has("active"))).toEqual([true, false, false, false]);
     expect(r.buttons.every((b) => (b.listeners.click ?? []).length === 1)).toBe(true);
-    await r.buttons[1].listeners.click[0]();
+    await r.buttons[2].listeners.click[0]();
     expect(r.sent).toEqual([{ text: "/model luna" }]);
     expect(r.fetched).toEqual(["GET /api/gpt-model", "POST /api/message", "GET /api/gpt-model"]);
-    expect(r.buttons.map(b => b.classes.has("active"))).toEqual([false, true, false]);
-    expect(r.hint.textContent).toBe("Current: gpt-5.6-luna");
+    expect(r.buttons.map(b => b.classes.has("active"))).toEqual([false, false, true, false]);
+    expect(r.hint.textContent).toBe("Current: gpt-6-luna");
+    for (const [name, id] of [["terra", "gpt-6.1-terra"], ["sol", "gpt-6.2-sol"], ["astra", "gpt-6.3-astra"]]) {
+      const button = r.buttons.find(b => b.dataset.model === name)!;
+      await button.listeners.click[0]();
+      expect(r.sent.at(-1)).toEqual({ text: `/model ${name}` });
+      expect(r.buttons.filter(b => b.classes.has("active"))).toEqual([button]);
+      expect(r.hint.textContent).toBe(`Current: ${id}`);
+    }
   });
 
   test("any other substrate, or an unreachable server: the section stays hidden as before", async () => {
@@ -143,8 +154,8 @@ describe("settings.js model section", () => {
 
   test("the changed settings asset and worker have fresh, matching stamps on every HTML reference", () => {
     const worker = readFileSync(join(APP, "public", "sw.js"), "utf8");
-    expect(readAssetStamp(HTML, "settings.js")).toBeGreaterThan(114);
-    expect(readCacheNumber(worker)).toBeGreaterThan(68);
+    expect(readAssetStamp(HTML, "settings.js")).toBeGreaterThan(118);
+    expect(readCacheNumber(worker)).toBeGreaterThan(83);
     const url = readAssetUrl(HTML, "settings.js");
     expect(readAssetUrl(worker, "settings.js")).toBe(url);
     for (const file of readdirSync(join(APP, "public")).filter(file => file.endsWith(".html"))) {

@@ -184,11 +184,11 @@ for (const config of [
     exports: { ANTHROPIC_BASE_URL: "https://api.minimax.io/anthropic", ANTHROPIC_AUTH_TOKEN: "test-minimax-key", API_TIMEOUT_MS: "3000000",
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000", WATCHDOG_WARN_TOKENS: "150000", WATCHDOG_CUT_TOKENS: "180000" },
     numbers: "150000 180000", kind: "own", window: 200000, log: "engine MiniMax (MiniMax-M2)" },
-  { engine: "gpt", env: {}, args: ["--model", "gpt-5.6-terra"],
+  { engine: "gpt", env: {}, args: ["--model", "gpt-6.3-astra"],
     exports: { ANTHROPIC_BASE_URL: "http://127.0.0.1:3041", ANTHROPIC_AUTH_TOKEN: "subscription-via-adapter", API_TIMEOUT_MS: "3000000",
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "1000000", WATCHDOG_WARN_TOKENS: "200000", WATCHDOG_CUT_TOKENS: "220000" },
     numbers: "200000 220000", kind: "own", window: 1000000,
-    log: "engine GPT (gpt-5.6-terra, ChatGPT subscription via local adapter :3041, 1000000-token window)" },
+    log: "engine GPT (gpt-6.3-astra, ChatGPT subscription via local adapter :3041, 1000000-token window)" },
 ]) {
   test(`${config.engine}: non-Kimi exports and log baseline unchanged by Kimi settings`, () => {
     const result = setup({ ...config.env, EMBERVY_BACKEND: config.engine,

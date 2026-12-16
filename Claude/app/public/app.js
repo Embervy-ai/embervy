@@ -3976,7 +3976,9 @@
         if (!head.available && !head.setupHidden && head.setup === "key" && Object.hasOwn(BM_KEY_SETUP, head.name)) brainMenuBody.append(bmKeySetup(head));
       }
       for (const kind of ["claude", "gpt", "agy"]) {
-        if (d.heads.some((h) => h.name === kind && !h.available && !h.current)) brainMenuBody.append(bmSignIn(kind));
+        if (d.heads.some((h) => h.name === kind && ((!h.available && !h.current) || h.catalog?.lastFailure?.kind === "auth"))) {
+          brainMenuBody.append(bmSignIn(kind));
+        }
       }
     } else if (!brainMenuLoading) {
       const heads = bmSection(t("brainMenu.headsTitle"));

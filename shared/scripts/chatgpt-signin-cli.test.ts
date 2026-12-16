@@ -21,7 +21,7 @@ for (const scenario of ["success", "wrong-state", "expired", "exchange-error", "
         if (["exchange-error", "existing-file"].includes(scenario)) return new Response(secret, { status: 400 });
         return Response.json({ access_token: secret, refresh_token: "private-refresh-token", id_token: idToken });
       }
-      expect(JSON.parse(init.body).model).toBe("gpt-5.6-terra");
+      expect(JSON.parse(init.body).model).toBe("gpt-6.3-astra");
       return scenario === "probe-error" ? new Response(secret, { status: 403 }) : new Response('data: {"type":"response.completed"}\n\n');
     }) as typeof fetch;
     try {
@@ -40,7 +40,7 @@ for (const scenario of ["success", "wrong-state", "expired", "exchange-error", "
       if (scenario === "success") {
         expect(statSync(auth).mode & 0o777).toBe(0o600);
         expect(JSON.parse(readFileSync(auth, "utf8")).tokens.access_token).toBe(secret);
-        expect(output.at(-1)).toBe("Signed in. ChatGPT answers (gpt-5.6-terra).");
+        expect(output.at(-1)).toBe("Signed in. ChatGPT answers (gpt-6.3-astra).");
         expect(readdirSync(dir)).toEqual(["auth.json"]);
         expect(requests).toBe(2);
       } else {

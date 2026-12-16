@@ -235,7 +235,7 @@ ensure_gpt_adapter() {
   if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
     echo "$(date -Iseconds) loop: invalid GPT adapter port — no start" >> "$LOG"; return 0
   fi
-  model="$(brain_trim "${BRAIN_GPT_MODEL:-}")"; model="${model:-gpt-5.6-terra}"
+  model="$(brain_trim "${BRAIN_GPT_MODEL:-}")"; model="${model:-gpt-6.3-astra}"
   identity="$(printf '%s' "gpt-adapter:$cache" | sha256sum | cut -c1-16)"
   unit="brain-gpt-adapter-${identity}.service"
   status="$(brain_adapter_health "$port" "$identity" 3 "$model")"

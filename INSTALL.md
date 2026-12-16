@@ -614,10 +614,10 @@ chmod 600 .env
 chmod -R go-w "$EMBERVY_HOME"
 ```
 
-Claude Code is only needed for the Claude Code harness, Brain's `claude`
-pipe transport (including other models run through that binary), or header
-enrichment. An API-only Brain house without header enrichment can skip
-Claude Code on the runtime VPS. The native installer above brings its own
+Claude Code is only needed for the Claude Code harness or Brain's `claude`
+pipe transport (including other models run through that binary). Under Brain,
+session archive header enrichment uses whichever head is active, so an API-only
+Brain house can skip Claude Code on the runtime VPS. The native installer above brings its own
 runtime, so Debian's Node version does not matter for the agent; the
 workstation's Node in step 0 only runs Wrangler.
 
@@ -2316,12 +2316,15 @@ Make the helper executable:
 chmod +x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh"
 ```
 
-The helper uses this house's `shared/subagents/auto-rag-header.md` as an
-inline agent definition, runs from `EMBERVY_HOME`, excludes user settings
-with `--setting-sources project,local`, and disables account connectors.
-It does not touch shared agent definitions. It needs a working Claude
-subscription login even for an API or GPT main head. On failure it says
-why and the full transcript still archives with placeholder header fields.
+Under Brain, the helper delegates to `shared/scripts/enrich-header-head.ts`
+and calls whichever head is currently active (`claude`, `gpt`, `kimi`, `glm`,
+`grok`, `api`, or local `agy` over ACP) with no fallback to another provider.
+When the active head is `claude` (or on a Claude Code house without Brain), it
+runs the `claude` CLI with this house's `shared/subagents/auto-rag-header.md`
+as an inline agent definition, excludes user settings with
+`--setting-sources project,local`, and disables account connectors. On failure
+it says why and the full transcript still archives with placeholder header
+fields.
 
 If calendar was enabled in step 5, also add
 `BRAIN_CALENDAR_FILE=/opt/embervy/Claude/app/data/calendar.json` and
@@ -2549,12 +2552,12 @@ ports, cache keys and sockets. Choose the branch for your harness:
   For manual ChatGPT sign-in without the app, run from the house folder:
 
   ```bash
-  bun shared/scripts/chatgpt-signin-cli.ts --auth-file "$EMBERVY_HOME/state/chatgpt-auth.json" --route codex --model gpt-5.6-terra
+  bun shared/scripts/chatgpt-signin-cli.ts --auth-file "$EMBERVY_HOME/state/chatgpt-auth.json" --route codex --model gpt-6.3-astra
   ```
 
   Set `CHATGPT_AUTH_FILE` to that same path in both `Claude/app/.env` and the root `.env`; keep an existing house's path instead of creating a second login.
   The command prints a sign-in URL and asks you to paste the whole address starting with `http://127.0.0.1:1455/` that your browser shows after sign-in, even if that address does not load.
-  Paste it into the command, not the app or a log; success prints `Signed in. ChatGPT answers (gpt-5.6-terra).`
+  Paste it into the command, not the app or a log; success prints `Signed in. ChatGPT answers (gpt-6.3-astra).`
   Use `--route official` only to opt into the official route, and use your chosen model slug with `--model`.
 - **Brain:** in `Brain/brain.env`, set `BRAIN_HEAD=gpt`,
   `BRAIN_GPT_TRANSPORT=pipe`, `BRAIN_GPT_MODEL` to your chosen model,
@@ -2575,12 +2578,12 @@ ports, cache keys and sockets. Choose the branch for your harness:
   For manual ChatGPT sign-in without the app, run from the house folder:
 
   ```bash
-  bun shared/scripts/chatgpt-signin-cli.ts --auth-file "$EMBERVY_HOME/Brain/state/chatgpt-auth.json" --route codex --model gpt-5.6-terra
+  bun shared/scripts/chatgpt-signin-cli.ts --auth-file "$EMBERVY_HOME/Brain/state/chatgpt-auth.json" --route codex --model gpt-6.3-astra
   ```
 
   Set `CHATGPT_AUTH_FILE` to that same path in `Brain/brain.env`, or use the house's existing path in the command.
   Open the printed sign-in URL, then paste the whole address starting with `http://127.0.0.1:1455/` from your browser back into the command, even if it does not load.
-  Success prints `Signed in. ChatGPT answers (gpt-5.6-terra).`; `--route official` opts in and `--model` selects your model slug.
+  Success prints `Signed in. ChatGPT answers (gpt-6.3-astra).`; `--route official` opts in and `--model` selects your model slug.
 
 The adapter's pipe front maps WebSearch to subscription search without a
 separate search key. On Brain's alternative API transport

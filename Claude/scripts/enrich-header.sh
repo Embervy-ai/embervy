@@ -19,8 +19,10 @@ EMBERVY_HOME="${EMBERVY_HOME:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." 
 export EMBERVY_HOME ENABLE_CLAUDEAI_MCP_SERVERS=false
 cd -- "$EMBERVY_HOME" || { echo "Header enrichment: cannot enter EMBERVY_HOME; keeping original." >&2; exit 2; }
 
-# Inline agents keep this invocation independent of the account's agent directory.
-AGENTS_JSON=$(python3 - "$EMBERVY_HOME/shared/subagents/auto-rag-header.md" <<'PY'
+ENRICH_HEAD="${EMBERVY_ENRICH_HEAD:-claude}"
+if [ "$ENRICH_HEAD" = claude ]; then
+  # Inline agents keep this invocation independent of the account's agent directory.
+  AGENTS_JSON=$(python3 - "$EMBERVY_HOME/shared/subagents/auto-rag-header.md" <<'PY'
 import json, pathlib, sys
 try:
     text = pathlib.Path(sys.argv[1]).read_text()
@@ -35,6 +37,7 @@ except Exception as e:
     sys.exit(2)
 PY
 ) || exit 2
+fi
 
 HEADER_LINE=$(grep -m1 '^# \[' "$MDFILE" || true)
 # The template may change the session type and name, so preserve the archive's SESSION line.
@@ -47,14 +50,16 @@ fi
 # Keep the backup until the caller confirms the replacement, so a bad header remains recoverable.
 cp "$MDFILE" "${MDFILE}.bak" || exit 1
 
-# CLI versions without inline agents must fail before any transcript is sent.
-CLI_HELP=$(claude --help </dev/null) || {
-  echo "Header enrichment: cannot read Claude CLI help; keeping original." >&2
-  exit 2
-}
-if ! grep -q -- '--agents' <<< "$CLI_HELP"; then
-  echo "Header enrichment: Claude CLI lacks --agents; keeping original." >&2
-  exit 2
+if [ "$ENRICH_HEAD" = claude ]; then
+  # CLI versions without inline agents must fail before any transcript is sent.
+  CLI_HELP=$(claude --help </dev/null) || {
+    echo "Header enrichment: cannot read Claude CLI help; keeping original." >&2
+    exit 2
+  }
+  if ! grep -q -- '--agents' <<< "$CLI_HELP"; then
+    echo "Header enrichment: Claude CLI lacks --agents; keeping original." >&2
+    exit 2
+  fi
 fi
 
 CONTENT=$(tail -n +9 "$MDFILE") || exit 1
@@ -75,17 +80,21 @@ $TRUNCATED
 EOF
 )
 
-# CLI output may arrive as result, assistant or delta events.
-NEW_HEADER=$(printf '%s' "$PROMPT" | claude -p \
-  --setting-sources project,local \
-  --no-session-persistence \
-  --agents "$AGENTS_JSON" --agent auto-rag-header \
-  --tools "" \
-  --strict-mcp-config \
-  --mcp-config '{"mcpServers":{}}' \
-  --disable-slash-commands \
-  --output-format stream-json --include-partial-messages --verbose \
-  | python3 -c '
+if [ "$ENRICH_HEAD" != claude ]; then
+  BUN_BIN="$(command -v bun 2>/dev/null || echo "${HOME:-/root}/.bun/bin/bun")"
+  NEW_HEADER=$(printf '%s' "$PROMPT" | "$BUN_BIN" run "$EMBERVY_HOME/shared/scripts/enrich-header-head.ts") || exit 2
+else
+  # CLI output may arrive as result, assistant or delta events.
+  NEW_HEADER=$(printf '%s' "$PROMPT" | claude -p \
+    --setting-sources project,local \
+    --no-session-persistence \
+    --agents "$AGENTS_JSON" --agent auto-rag-header \
+    --tools "" \
+    --strict-mcp-config \
+    --mcp-config '{"mcpServers":{}}' \
+    --disable-slash-commands \
+    --output-format stream-json --include-partial-messages --verbose \
+    | python3 -c '
 import json, sys
 result = ""
 deltas = []
@@ -107,16 +116,19 @@ for line in sys.stdin:
                 result = result or b["text"]
 print(result if result.strip() else "".join(deltas))
 ' | sed -e 's/^```markdown$//' -e 's/^```$//') || {
-  echo "Header enrichment: Claude invocation failed; keeping original." >&2
-  exit 2
-}
+    echo "Header enrichment: Claude invocation failed; keeping original." >&2
+    exit 2
+  }
+fi
 
 NEW_HEADER=$(echo "$NEW_HEADER" | sed -e '/./,$!d' | tac | sed -e '/./,$!d' | tac)
 
 if ! echo "$NEW_HEADER" | grep -q '^# \['; then
   echo "Subagent output missing '# [...]' header; keeping original." >&2
-  echo "Raw output (first 500 chars):" >&2
-  echo "$NEW_HEADER" | head -c 500 >&2
+  if [ "$ENRICH_HEAD" = claude ]; then
+    echo "Raw output (first 500 chars):" >&2
+    echo "$NEW_HEADER" | head -c 500 >&2
+  fi
   exit 2
 fi
 if ! echo "$NEW_HEADER" | grep -q '^THEMES='; then
@@ -125,7 +137,15 @@ if ! echo "$NEW_HEADER" | grep -q '^THEMES='; then
 fi
 
 # Model output can contain stray lines; select only the permitted fields.
-FIELDS=$(printf '%s\n' "$NEW_HEADER" | awk -F= '/^(THEMES|SUMMARY|EMOTIONAL_ARC|KEY_MOMENTS|DYNAMIC)=/ && !seen[$1]++ { line[$1] = $0 } END { n = split("THEMES SUMMARY EMOTIONAL_ARC KEY_MOMENTS DYNAMIC", k, " "); for (i = 1; i <= n; i++) if (k[i] in line) print line[k[i]] }')
+if command -v awk >/dev/null; then
+  FIELDS=$(printf '%s\n' "$NEW_HEADER" | awk -F= '/^(THEMES|SUMMARY|EMOTIONAL_ARC|KEY_MOMENTS|DYNAMIC)=/ && !seen[$1]++ { line[$1] = $0 } END { n = split("THEMES SUMMARY EMOTIONAL_ARC KEY_MOMENTS DYNAMIC", k, " "); for (i = 1; i <= n; i++) if (k[i] in line) print line[k[i]] }') || exit 2
+else
+  # Minimal installations without awk still need the first value of each field in order.
+  FIELDS=$(for key in THEMES SUMMARY EMOTIONAL_ARC KEY_MOMENTS DYNAMIC; do
+    grep -m1 "^${key}=" <<< "$NEW_HEADER" || true
+  done)
+fi
+[ -n "$FIELDS" ] || exit 2
 [ -n "$SESSION_LINE" ] || SESSION_LINE=$(printf '%s\n' "$NEW_HEADER" | grep -m1 '^SESSION=' || true)
 
 # A single checked write prevents a partial replacement from reaching the original.

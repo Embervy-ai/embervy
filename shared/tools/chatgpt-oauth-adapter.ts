@@ -21,7 +21,7 @@ import { createHash } from "crypto";
 
 const PORT = parseInt(process.env.ADAPTER_PORT ?? "3041", 10);
 const AUTH_FILE = process.env.CHATGPT_AUTH_FILE ?? `${homedir()}/.codex/auth.json`;
-const MODEL = process.env.ADAPTER_MODEL ?? "gpt-5.6-terra";
+const MODEL = process.env.ADAPTER_MODEL ?? "gpt-6.3-astra";
 const CACHE_KEY = process.env.ADAPTER_CACHE_KEY ?? `embervy-${MODEL}`;
 const IDENTITY = createHash("sha256").update(`gpt-adapter:${CACHE_KEY}`).digest("hex").slice(0, 16);
 function servedModel(resp: any): string {

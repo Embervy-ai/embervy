@@ -626,8 +626,9 @@ $("house-look-btn")?.addEventListener("click", () => {
   section.classList.remove("hidden");
   const hint = document.getElementById("model-hint");
   const buttons = [...document.querySelectorAll("#model-buttons button")];
+  const GPT_MODEL_IDS = { astra: "gpt-6.3-astra", terra: "gpt-6.1-terra", luna: "gpt-6-luna", sol: "gpt-6.2-sol" };
   function mark(model) {
-    buttons.forEach((b) => b.classList.toggle("active", model === `gpt-5.6-${b.dataset.model}`));
+    buttons.forEach((b) => b.classList.toggle("active", model === GPT_MODEL_IDS[b.dataset.model]));
   }
   mark(info.model);
   hint.textContent = info.model ? t("settings.model.current", { model: info.model }) : t("settings.model.unreachable");
@@ -640,7 +641,7 @@ $("house-look-btn")?.addEventListener("click", () => {
       for (let i = 0; i < 15; i++) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         const now = await (await fetch("/api/gpt-model", { credentials: "include" })).json();
-        if (now.model === `gpt-5.6-${b.dataset.model}`) { mark(now.model); hint.textContent = t("settings.model.current", { model: now.model }); return; }
+        if (now.model === GPT_MODEL_IDS[b.dataset.model]) { mark(now.model); hint.textContent = t("settings.model.current", { model: now.model }); return; }
       }
       hint.textContent = t("settings.model.unconfirmed");
     } catch { hint.textContent = t("settings.model.failed"); }

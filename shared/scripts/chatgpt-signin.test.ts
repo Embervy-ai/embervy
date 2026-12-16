@@ -194,6 +194,8 @@ describe("ChatGPT head settings for a Brain that started on Claude", () => {
 
   test("a file without a ChatGPT head gains every setting, with the adapter and auth file of this house", () => {
     const lines = gptHeadEnvLines({}, o);
+    expect(lines).toContain("BRAIN_GPT_MODEL=gpt-6.3-astra");
+    expect(gptHeadEnvLines({}, { ...o, model: "gpt-6.2-sol" })).toContain("BRAIN_GPT_MODEL=gpt-6.2-sol");
     expect(lines).toContain("BRAIN_GPT_CACHE_KEY=embervy-abc");
     expect(lines).toContain("BRAIN_GPT_ADAPTER=/opt/embervy/shared/tools/chatgpt-oauth-adapter.ts");
     expect(lines).toContain("CHATGPT_AUTH_FILE=/opt/embervy/Brain/state/chatgpt-auth.json");

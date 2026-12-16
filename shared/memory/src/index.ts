@@ -10,7 +10,7 @@ import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/le
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.15";
+export const PRODUCT_VERSION = "1.0.16";
 
 
 export interface Env {
@@ -2060,6 +2060,7 @@ async function toolWake(env: Env) {
      ORDER BY ts DESC LIMIT 5`,
   ).all<{ id: number; content: string; meta: string | null }>();
 
+  const maxShownSurfaces = 3;
   const activeSurfaces: { id: number; pattern: string; source_event_ids: number[]; show_count: number }[] = [];
   for (const s of openSurfaces.results) {
     const meta = safeJsonParse<any>(s.meta, {});
@@ -2072,12 +2073,13 @@ async function toolWake(env: Env) {
       continue;
     }
     activeSurfaces.push({ id: s.id, pattern: s.content, source_event_ids: sourceIds, show_count: meta.show_count ?? 0 });
+    if (activeSurfaces.length > maxShownSurfaces) continue;
     meta.show_count = (meta.show_count ?? 0) + 1;
     await env.DB.prepare(`UPDATE events_hot SET meta = ? WHERE id = ?`)
       .bind(JSON.stringify(meta), s.id)
       .run();
   }
-  const shownSurfaces = activeSurfaces.slice(0, 3);
+  const shownSurfaces = activeSurfaces.slice(0, maxShownSurfaces);
   const surfaceEvidence = new Map<number, { id: number; ts: string; content: string }[]>();
   for (const s of shownSurfaces) {
     const evidence: { id: number; ts: string; content: string }[] = [];

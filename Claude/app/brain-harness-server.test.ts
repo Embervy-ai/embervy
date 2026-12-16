@@ -46,7 +46,7 @@ async function startHouse(env: Record<string, string>): Promise<House> {
   mkdirSync(binDir, { recursive: true });
   mkdirSync(join(homeDir, "logs"), { recursive: true });
   mkdirSync(join(homeDir, "state"), { recursive: true });
-  writeFileSync(join(homeDir, ".env"), "EMBERVY_GPT_MODEL=gpt-5.6-terra\n");
+  writeFileSync(join(homeDir, ".env"), "EMBERVY_GPT_MODEL=gpt-6.3-astra\n");
   writeFileSync(
     join(homeDir, "state", "watchdog_state.json"),
     JSON.stringify({
@@ -77,7 +77,7 @@ async function startHouse(env: Record<string, string>): Promise<House> {
     fetch() {
       hits++;
       const started = existsSync(callsLog) && readFileSync(callsLog, "utf8").includes("setsid");
-      return Response.json({ ok: true, model: started ? "gpt-5.6-luna" : "gpt-5.6-terra" });
+      return Response.json({ ok: true, model: started ? "gpt-6-luna" : "gpt-6.3-astra" });
     },
   });
 
@@ -206,7 +206,7 @@ describe("Brain house (EMBERVY_HARNESS=brain) — GPT flags set on purpose, the 
     expect(house.adapterHits()).toBe(0);
     expect(house.calls()).toBe("");
     expect(house.decoyAlive()).toBe(true);
-    expect(readFileSync(join(house.homeDir, ".env"), "utf8")).toBe("EMBERVY_GPT_MODEL=gpt-5.6-terra\n");
+    expect(readFileSync(join(house.homeDir, ".env"), "utf8")).toBe("EMBERVY_GPT_MODEL=gpt-6.3-astra\n");
   });
 
   test("/watch is the one command the app still answers itself (it only reads the watchdog state file)", async () => {
@@ -335,7 +335,19 @@ describe("no EMBERVY_HARNESS: today's Claude Code behaviour holds", () => {
     afterAll(() => house?.stop());
 
     test("GET /api/gpt-model reports the substrate and the adapter's model", async () => {
-      expect((await house.get("/api/gpt-model")).body).toEqual({ substrate: "gpt", model: "gpt-5.6-terra" });
+      expect((await house.get("/api/gpt-model")).body).toEqual({ substrate: "gpt", model: "gpt-6.3-astra" });
+    });
+
+    test("/model lists the four choices and recognizes the active default without a restart", async () => {
+      for (const [command, reply] of [
+        ["/model", "Current model: gpt-6.3-astra. Switch with /model astra | terra | luna | sol."],
+        ["/model unknown", "Available: astra, terra, luna, sol."],
+        ["/model astra", "Already on gpt-6.3-astra."],
+      ]) {
+        expect((await house.message(command)).body.slash).toBe(true);
+        expect(house.jsonl("outbox.jsonl").at(-1).text).toContain(reply);
+      }
+      expect(house.calls()).not.toContain("setsid bun");
     });
 
     test("/model luna is intercepted: adapter replaced (old one killed, new one started), .env updated, answer in the outbox", async () => {
@@ -348,8 +360,8 @@ describe("no EMBERVY_HARNESS: today's Claude Code behaviour holds", () => {
       expect(calls).toContain("setsid bun");
       await until(() => !house.decoyAlive(), 3000);
       expect(house.decoyAlive()).toBe(false);
-      expect(readFileSync(join(house.homeDir, ".env"), "utf8")).toContain("EMBERVY_GPT_MODEL=gpt-5.6-luna");
-      expect(house.jsonl("outbox.jsonl").at(-1).text).toContain("Switched to gpt-5.6-luna");
+      expect(readFileSync(join(house.homeDir, ".env"), "utf8")).toContain("EMBERVY_GPT_MODEL=gpt-6-luna");
+      expect(house.jsonl("outbox.jsonl").at(-1).text).toContain("Switched to gpt-6-luna");
     });
 
     test("/exit and any other command still go to the inbox; POST /api/internal/model keeps its old refusal", async () => {

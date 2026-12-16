@@ -2384,16 +2384,45 @@ async function headerHelperOutput(stream?: ReadableStream<Uint8Array> | null): P
   return stream ? new Response(stream).text() : "";
 }
 
+export function headerEnrichEnv(head: HeadSpec, env: Record<string, string | undefined>): Record<string, string> {
+  const extra: Record<string, string> = {
+    EMBERVY_ENRICH_HEAD: head.name,
+    EMBERVY_ENRICH_TRANSPORT: head.transport,
+    EMBERVY_ENRICH_MODEL: head.model,
+    EMBERVY_ENRICH_ENDPOINT: head.name === "gpt" && head.transport === "pipe"
+      ? `${head.endpoint.replace(/\/+$/, "")}/v1/chat/completions` : head.endpoint,
+    EMBERVY_ENRICH_API_KEY: head.apiKey,
+  };
+  if (head.name === "agy") {
+    extra.EMBERVY_ENRICH_AGY_BIN = typeof head.pipeBinary === "string" ? head.pipeBinary : "";
+    extra.EMBERVY_ENRICH_AGY_GEMINI_DIR = env.BRAIN_AGY_GEMINI_DIR ?? "";
+    extra.EMBERVY_ENRICH_AGY_APP_DATA_DIR = env.BRAIN_AGY_APP_DATA_DIR ?? "";
+  }
+  return extra;
+}
+
 /** A session is never held back for its header: anything short of a real
  * header keeps the archive as it was. */
-export async function enrichArchiveHeader(name: string, markdown: string, opts: { cmd?: string; timeoutMs?: number } = {}): Promise<string> {
+export async function enrichArchiveHeader(name: string, markdown: string, opts: {
+  cmd?: string; timeoutMs?: number; head?: HeadSpec; env?: Record<string, string | undefined>;
+} = {}): Promise<string> {
   const cmd = opts.cmd ?? HEADER_ENRICH_CMD;
   if (!cmd) return markdown;
   const dir = mkdtempSync(join(tmpdir(), "brain-header-"));
   const file = join(dir, `${name.replace(/[^\w.-]/g, "_")}.md`);
   try {
     writeFileSync(file, markdown, { encoding: "utf8", mode: 0o600 });
-    const proc = Bun.spawn([cmd, file], { cwd: dir, stdout: "pipe", stderr: "pipe", env: { ...process.env, EMBERVY_BRAIN_SUBTURN: "1" } });
+    const env = opts.env ?? (shutdownState ? pipeEnvironment(shutdownState) : process.env);
+    let head = opts.head;
+    if (!head) {
+      try {
+        // Include live switches for deferred uploads; outside the loop use the startup selection.
+        head = shutdownState ? currentHead(shutdownState) : loadHeadState(headFile(env), env).head;
+      } catch { /* Leave the legacy helper environment intact if selection fails. */ }
+    }
+    const extraEnv = head ? headerEnrichEnv(head, env) : {};
+    const proc = Bun.spawn([cmd, file], { cwd: dir, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, ...extraEnv, EMBERVY_BRAIN_SUBTURN: "1" } });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const [code, stdout, stderr] = await Promise.race([
       Promise.all([proc.exited, headerHelperOutput(proc.stdout), headerHelperOutput(proc.stderr)]),
@@ -2418,8 +2447,9 @@ export async function enrichArchiveHeader(name: string, markdown: string, opts: 
     }
     logEvent({ type: "archive_header_enriched", name });
     return enriched;
-  } catch (error) {
-    logEvent({ type: "archive_header_kept", name, reason: String(error).slice(0, 200) });
+  } catch {
+    // Spawn errors may include child environment details.
+    logEvent({ type: "archive_header_kept", name, reason: "header helper or file operation failed" });
     return markdown;
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
@@ -2617,7 +2647,7 @@ async function archiveSessionLocked(state: RuntimeState, reason: string, strict:
     }
     const name = numbering?.name ?? await nextSessionName();
     const basicMarkdown = historyToMarkdown(state.history, { name, date: localDateKey(firstLoggedAt(state.history) ?? Date.now()) });
-    const markdown = deferUpload ? basicMarkdown : await enrichArchiveHeader(name, basicMarkdown);
+    const markdown = deferUpload ? basicMarkdown : await enrichArchiveHeader(name, basicMarkdown, { head: state.head, env: pipeEnvironment(state) });
     const localPath = join(SESSION_ARCHIVE_DIR, `${name}.md`);
     archiveReceipt(SESSION_ID, name, localPath, false, true);
     writeSessionArchive(name, markdown);
@@ -3184,22 +3214,38 @@ async function refreshWeather(): Promise<void> {
   } catch { /* fail-open: no weather line this time */ }
 }
 
-function currentPinsBlock(state: RuntimeState): string | null {
+function preparePinsBlock(state: RuntimeState) {
   const now = new Date();
-  pinsRefGlobal.current = loadPinsAny(PINS_FORMAT, PINS_FILE, now);
-  const block = PINS_FORMAT === "house" ? renderHousePinBlock(pinsRefGlobal.current, now) : renderPinBlock(pinsRefGlobal.current, now);
-  if (!block) { state.pinsShownSig = ""; return null; }
-  const signature = `${state.pipeBirths ?? 0}|${sha256Hex(block)}`;
-  if (state.pinsShownSig === signature) return null;
-  state.pinsShownSig = signature;
-  return block;
+  const previous = pinsRefGlobal.current;
+  const pins = loadPinsAny(PINS_FORMAT, PINS_FILE, now);
+  const block = PINS_FORMAT === "house" ? renderHousePinBlock(pins, now) : renderPinBlock(pins, now);
+  const signature = block ? `${state.pipeBirths ?? 0}|${sha256Hex(block)}` : "";
+  return {
+    block: state.pinsShownSig === signature ? null : block,
+    commit() {
+      // A tool may have updated the pins while retrieval was in flight.
+      if (pinsRefGlobal.current === previous) pinsRefGlobal.current = pins;
+      state.pinsShownSig = signature;
+    },
+  };
 }
 
 export async function buildContextBlock(state: RuntimeState, userText: string, inletEnabled: boolean): Promise<string | null> {
+  return (await prepareContextBlock(state, userText, inletEnabled)).block;
+}
+
+interface PreparedContext {
+  block: string | null;
+  commit: () => void;
+}
+
+export async function prepareContextBlock(state: RuntimeState, userText: string, inletEnabled: boolean, clearFlagInlet = true): Promise<PreparedContext> {
   const parts: string[] = [];
   approvalSettings?.();
-  const pins = currentPinsBlock(state);
-  if (pins) parts.push(pins);
+  const pins = preparePinsBlock(state);
+  if (pins.block) parts.push(pins.block);
+  const drift = state.pendingDriftMarker;
+  let sense: ReturnType<typeof renderSense> | undefined;
   if (SENSE_ON) {
     const head = currentHead(state);
     const reminders = readPendingReminders(REMINDERS_PENDING);
@@ -3207,7 +3253,7 @@ export async function buildContextBlock(state: RuntimeState, userText: string, i
     const delivered = state.servedModel ?? head.model;
     const previous = state.senseState && head.name === "gpt" && gptServedModelMatches(head.model, delivered)
       && gptServedModelMatches(head.model, state.senseState.model) ? { ...state.senseState, model: delivered } : state.senseState;
-    const sense = renderSense({
+    sense = renderSense({
       now: new Date(),
       model: delivered,
       effort: head.name === "gpt" && head.transport === "pipe" ? effortLabel(state) : state.effort ?? null,
@@ -3219,18 +3265,31 @@ export async function buildContextBlock(state: RuntimeState, userText: string, i
       weather: readWeather(),
       reminders,
       warning,
-      drift: state.pendingDriftMarker ?? null,
+      drift: drift ?? null,
     });
-    state.senseState = sense.state;
-    state.pendingDriftMarker = null;
-    if (sense.deliveredReminderIds.length) markRemindersDelivered(REMINDERS_PENDING, sense.deliveredReminderIds, "sense", new Date());
     if (sense.text) parts.push(sense.text);
   }
-  if (inletEnabled) {
-    const inlet = await runInlet(userText, recentTurnsText(state.history.slice(state.sessionStartIndex ?? 0)));
-    if (inlet) { parts.push(inlet); state.flagInletBlock = inlet; }
-  }
-  return parts.length ? parts.join("\n\n---\n\n") : null;
+  const inlet = inletEnabled ? await runInlet(userText, recentTurnsText(state.history.slice(state.sessionStartIndex ?? 0))) : null;
+  if (inlet) parts.push(inlet);
+  let committed = false;
+  return {
+    block: parts.length ? parts.join("\n\n---\n\n") : null,
+    commit() {
+      if (committed) return;
+      committed = true;
+      pins.commit();
+      if (inlet) state.flagInletBlock = inlet;
+      else if (clearFlagInlet) state.flagInletBlock = undefined;
+      if (!sense) return;
+      state.senseState = sense.state;
+      if (state.pendingDriftMarker === drift) state.pendingDriftMarker = null;
+      if (sense.deliveredReminderIds.length) {
+        // A receipt failure must not turn an accepted write into a resend.
+        try { markRemindersDelivered(REMINDERS_PENDING, sense.deliveredReminderIds, "sense", new Date()); }
+        catch (error) { logEvent({ type: "reminder_receipt_failed", error: String(error) }); }
+      }
+    },
+  };
 }
 
 let cutInProgress = false;
@@ -4104,13 +4163,17 @@ async function executeToolCall(state: RuntimeState, toolCall: ToolCall, executio
   return result;
 }
 
-async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null, usageSource: "turn" | "internal" = "turn", images = new AppImageTurn(appImageConfig(), head.transport)): Promise<string> {
+async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: PreparedContext, usageSource: "turn" | "internal" = "turn", images = new AppImageTurn(appImageConfig(), head.transport)): Promise<string> {
   if (head.unavailable) throw new Error(`head ${head.name} unavailable: ${head.unavailable}`);
+  const { block } = preparedContext;
   const recovery: GptRecoveryBudget = { used: false, epoch: adapterGate.epoch() };
   const systemPrompt = await apiSystemPrompt(state);
   const check = takeHouseCheck();
-  const initialVisible = currentVisibleMessages(state, block);
   const contextIndex = state.history.findLastIndex((message) => message.role === "user");
+  const hadInletBlock = contextIndex >= 0 && Object.prototype.hasOwnProperty.call(state.inletBlocks, contextIndex);
+  const prevInletBlock = hadInletBlock ? state.inletBlocks[contextIndex] : undefined;
+  let contextCommitted = false;
+  const initialVisible = currentVisibleMessages(state, block);
   const contextMessage = initialVisible.findLast(message => message.role === "user");
   // Snapshot this turn's context once, including non-persistent inlet and
   // one-shot repair instructions. Rolling must not rerun retrieval or promote
@@ -4173,6 +4236,10 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null
         () => chatRequest(head.model, requestMessages, toolsForHead(state, head), head, undefined, requestEffort(head, state.effort), usageSource, images), recovery);
       const choice = response.choices?.[0];
       if (!choice?.message) throw new Error("model returned no message");
+      if (hop === 0) {
+        preparedContext.commit();
+        contextCommitted = true;
+      }
       state.modelAnswers = (state.modelAnswers ?? 0) + 1;
       const projectedPromptTokens = estimatePromptTokens(requestMessages);
       const promptTokens = response.usage?.prompt_tokens ?? projectedPromptTokens;
@@ -4235,6 +4302,10 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, block: string | null
     ending = note;
     return note;
   } finally {
+    if (!contextCommitted && contextIndex >= 0) {
+      if (hadInletBlock) state.inletBlocks[contextIndex] = prevInletBlock!;
+      else delete state.inletBlocks[contextIndex];
+    }
     state.apiTool = null;
     writeWatchdogState(state, state.lastPromptTokens);
     // Every exit: answer, limit, error. Replies already taken never go twice.
@@ -4354,8 +4425,11 @@ async function runTurnAttempt(state: RuntimeState, userText: string, inletEnable
   if (drift.recycle) await stopPipe(state, drift.recycle);
 
   if (head.transport === "api") await maybeRollToRag(state);
-  if (opts.flagBlock === undefined) state.flagInletBlock = undefined;
-  const block = opts.flagBlock !== undefined ? opts.flagBlock : await buildContextBlock(state, userText, inletEnabled && !opts.skipInlet);
+  // A held turn reuses context already acknowledged on the first write.
+  const preparedContext = opts.flagBlock === undefined
+    ? await prepareContextBlock(state, userText, inletEnabled && !opts.skipInlet)
+    : { block: opts.flagBlock, commit() {} };
+  const { block } = preparedContext;
   state.flagContextBlock = block;
   const refs = [...(opts.source === "app" ? opts.appImages ?? [] : [])];
   const lateItems: QueueItem[] = [];
@@ -4383,7 +4457,11 @@ async function runTurnAttempt(state: RuntimeState, userText: string, inletEnable
     return pipeTurn(state, head, userText, block, userMessage, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn", {
       // As on the Claude pipe, a person's interjection reaches every running turn, self-started ones included; only the cache ping stays closed.
       messageId: opts.messageId, appImages: refs,
-      onWritten: () => { opts.onWritten?.(); for (const item of lateItems) commitAppItem(item); },
+      onWritten: () => {
+        preparedContext.commit();
+        opts.onWritten?.();
+        for (const item of lateItems) commitAppItem(item);
+      },
     });
   }
   opts.onWritten?.();
@@ -4397,7 +4475,7 @@ async function runTurnAttempt(state: RuntimeState, userText: string, inletEnable
     return hint;
   }
   try {
-    return await apiTurn(state, head, block, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn", images);
+    return await apiTurn(state, head, preparedContext, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn", images);
   } finally { images.clear(); }
 }
 
@@ -5301,7 +5379,8 @@ async function drainQueuedUsers(state: RuntimeState): Promise<void> {
  * closed or replaced turn leaves the item queued for normal delivery. */
 async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<boolean> {
   const pipe = state.pipe;
-  const block = await buildContextBlock(state, item.text, inletOn && !item.skipInlet);
+  const preparedContext = await prepareContextBlock(state, item.text, inletOn && !item.skipInlet, false);
+  const { block } = preparedContext;
   const outgoing = pipeOutgoingText(currentHead(state).model, item.text);
   const hold = nativeFlagHold(currentHead(state), pipeEnvironment(state));
   const uuid = randomUUID();
@@ -5318,6 +5397,7 @@ async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<b
     // fallible observers. A later bookkeeping error must never resend it.
     queue.splice(queue.indexOf(item), 1);
     commitAppItem(item);
+    preparedContext.commit();
     const message: Message = { role: "user", content: item.text };
     personInputTimes.set(message, item.personTimes ?? []);
     if (hold) {

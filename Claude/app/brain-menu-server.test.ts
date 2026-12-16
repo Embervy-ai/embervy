@@ -185,8 +185,8 @@ const HEADS = {
       { id: "claude-opus-5-5[1m]", label: "Default (recommended)", group: "catalog", family: "Opus", version: "Opus 5.5 (1M)", aliases: ["default"] },
       { id: "claude-sonnet-5", label: "Sonnet", group: "catalog", family: "Sonnet", version: "Sonnet 5" },
     ] },
-    { name: "gpt", label: "ChatGPT", model: "gpt-5.6-terra", available: true, reason: null, models: [
-      { id: "gpt-5.6-terra", label: "gpt-5.6-terra", group: "catalog", family: "Terra", version: "gpt-5.6-terra" },
+    { name: "gpt", label: "ChatGPT", model: "gpt-6.3-astra", available: true, reason: null, models: [
+      { id: "gpt-6.3-astra", label: "gpt-6.3-astra", group: "catalog", family: "Astra", version: "gpt-6.3-astra" },
     ] },
     { name: "grok", label: "Grok", model: "grok-4.7", available: false, reason: "XAI_API_KEY is not set", models: [] },
   ],
@@ -221,9 +221,9 @@ test("switch handler uses authenticated heads separately from request metadata",
       { state: unsuffixed, body: base, command: "/head claude claude-fable-5-2", fetches: 1 },
       { state: HEADS, body: base, command: "/head claude claude-fable-5-2", fetches: 1 },
       { state: CURRENT_HEADS, body: { ...base, model: "claude-fable-5-2[1m]" }, command: "/head claude claude-fable-5-2[1m]", fetches: 1 },
-      { state: CURRENT_HEADS, body: { ...base, head: "gpt", model: "gpt-5.6-terra" }, command: "/head gpt gpt-5.6-terra", fetches: 1 },
+      { state: CURRENT_HEADS, body: { ...base, head: "gpt", model: "gpt-6.3-astra" }, command: "/head gpt gpt-6.3-astra", fetches: 1 },
       { state: CURRENT_HEADS, body: { ...base, move: true }, command: "/move claude claude-fable-5-2", fetches: 0 },
-      { state: CURRENT_HEADS, body: { ...base, head: "gpt", model: "gpt-5.6-terra", move: true }, command: "/move gpt gpt-5.6-terra", fetches: 0 },
+      { state: CURRENT_HEADS, body: { ...base, head: "gpt", model: "gpt-6.3-astra", move: true }, command: "/move gpt gpt-6.3-astra", fetches: 0 },
       { state: unsuffixed, body: { ...base, current: CURRENT_HEADS.current, heads: CURRENT_HEADS.heads, menu: shapeBrainHeads(CURRENT_HEADS) }, command: "/head claude claude-fable-5-2", fetches: 1 },
       { state: CURRENT_HEADS, body: { ...base, current: unsuffixed.current, heads: HEADS.heads, menu: shapeBrainHeads(HEADS) }, command: "/head claude claude-fable-5-2[1m]", fetches: 1 },
     ];
@@ -460,7 +460,7 @@ describe("Brain house (EMBERVY_HARNESS=brain): the Brain menu", () => {
     expect(brain.asked()).toEqual([`GET /heads Bearer ${CONTROL_TOKEN}`]);
     expect(r.body.current).toMatchObject({ head: "claude", headLabel: "Claude", modelLabel: "Opus 5.5 (1M)", family: "Opus", effort: "high", supportsEffort: true });
     expect(r.body.heads.map((h: any) => [h.name, h.available, h.current])).toEqual([["claude", true, true], ["gpt", true, false], ["grok", false, false]]);
-    expect(r.body.heads[1].families[0].models[0]).toMatchObject({ id: "gpt-5.6-terra", kind: "head", effortLevels: ["low", "medium", "high", "xhigh"] });
+    expect(r.body.heads[1].families[0].models[0]).toMatchObject({ id: "gpt-6.3-astra", kind: "head", effortLevels: ["low", "medium", "high", "xhigh"] });
     expect(r.body.heads[2].reason).toBe("XAI_API_KEY is not set");
     expect(r.body.bridge).toEqual({ mode: "sessions", count: 3 });
     expect(r.raw).not.toContain(CONTROL_TOKEN);
@@ -524,8 +524,8 @@ describe("Brain house (EMBERVY_HARNESS=brain): the Brain menu", () => {
   test("POST /api/brain/command: each choice lands in the inbox as exactly one Brain command", async () => {
     const before = house.inbox().length;
     const cases: Array<[unknown, string]> = [
-      [{ action: "switch", head: "gpt", model: "gpt-5.6-terra", move: true, effort: "high" }, "/move gpt gpt-5.6-terra effort=high"],
-      [{ action: "switch", head: "gpt", model: "gpt-5.6-terra", move: true }, "/move gpt gpt-5.6-terra"],
+      [{ action: "switch", head: "gpt", model: "gpt-6.3-astra", move: true, effort: "high" }, "/move gpt gpt-6.3-astra effort=high"],
+      [{ action: "switch", head: "gpt", model: "gpt-6.3-astra", move: true }, "/move gpt gpt-6.3-astra"],
       [{ action: "switch", head: "claude", model: "claude-sonnet-5", move: false }, "/head claude claude-sonnet-5"],
       [{ action: "effort", level: "low" }, "/effort low"],
       [{ action: "effort", level: "default" }, "/effort default"],

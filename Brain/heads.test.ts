@@ -1,8 +1,51 @@
 import { expect, test } from "bun:test";
-import { agyLoginAvailable, headChoices, pipeUnsetEnv, resolveHead, visibleHeadNames } from "./heads";
+import { agyLoginAvailable, gptLoginAvailable, headChoices, pipeUnsetEnv, resolveHead, visibleHeadNames } from "./heads";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+test("the GPT head uses the default only when neither model setting is present", () => {
+  const env = { BRAIN_GPT_CACHE_KEY: "fixture" };
+  expect(resolveHead("gpt", env).model).toBe("gpt-6.3-astra");
+  const fallback = { ...env, EMBERVY_GPT_MODEL: "gpt-6.1-terra" };
+  expect(resolveHead("gpt", fallback).model).toBe("gpt-6.1-terra");
+  expect(resolveHead("gpt", { ...fallback, BRAIN_GPT_MODEL: "gpt-6.2-sol" }).model).toBe("gpt-6.2-sol");
+});
+
+test("a configured adapter login file is required for both transports", () => {
+  const home = mkdtempSync(join(tmpdir(), "adapter-login-"));
+  try {
+    const file = join(home, "custom.json");
+    const env = { HOME: home, BRAIN_GPT_CACHE_KEY: "fixture", CHATGPT_AUTH_FILE: ` ${file} ` };
+    expect(gptLoginAvailable(env)).toBe(false);
+    expect(resolveHead("gpt", { ...env, BRAIN_GPT_CACHE_KEY: "" }).unavailable).toContain("BRAIN_GPT_CACHE_KEY");
+    for (const transport of ["api", "pipe"] as const) {
+      expect(resolveHead("gpt", env, transport).unavailable).toBe("ChatGPT is not logged in on this server");
+    }
+    expect(resolveHead("gpt", { ...env, BRAIN_GPT_LOGIN_CHECK: "0" }).unavailable).toBeNull();
+    writeFileSync(file, "{}");
+    expect(gptLoginAvailable(env)).toBe(true);
+    for (const transport of ["api", "pipe"] as const) {
+      expect(resolveHead("gpt", env, transport).unavailable).toBeNull();
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the default adapter login file check is opt-in and respects explicit paths", () => {
+  const home = mkdtempSync(join(tmpdir(), "adapter-default-"));
+  try {
+    const env = { HOME: home, BRAIN_GPT_CACHE_KEY: "fixture" };
+    expect(resolveHead("gpt", env).unavailable).toBeNull();
+    const checked = { ...env, BRAIN_GPT_LOGIN_CHECK: "1" };
+    expect(gptLoginAvailable(checked)).toBe(false);
+    expect(resolveHead("gpt", checked).unavailable).not.toBeNull();
+    mkdirSync(join(home, ".codex"));
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
+    expect(gptLoginAvailable(checked)).toBe(true);
+    expect(resolveHead("gpt", checked).unavailable).toBeNull();
+    expect(resolveHead("gpt", { ...checked, CHATGPT_AUTH_FILE: join(home, "missing") }).unavailable).not.toBeNull();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test("Gemini is visible before setup, labeled correctly, and unavailable without login", () => {
   const home = mkdtempSync(join(tmpdir(), "agy-head-"));
@@ -93,15 +136,26 @@ test("Kimi is the Anthropic-compatible coding pipe, not the OpenAI API transport
   expect(pipeUnsetEnv(head)).toContain("ANTHROPIC_API_KEY");
 });
 
-test("Kimi k3.1-pro, k3.1-pro-highspeed and k3 default to 1M context while 256k models stay at 262144", () => {
-  for (const model of ["kimi-for-coding", "k3", "k3.1-pro", "k3.1-pro-highspeed"]) {
+test("active coding models use the same context window for the head and the pipe", () => {
+  for (const model of ["kimi-for-coding", "k3.1-pro", "k3.1-pro-highspeed"]) {
     const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: model });
     expect(head.contextWindow).toBe(1_048_576);
     expect(head.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1048576");
   }
-  for (const model of ["k3-256k", "kimi-for-coding-highspeed"]) {
-    const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: model });
-    expect(head.contextWindow).toBe(262_144);
-    expect(head.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
+  const fast = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "kimi-for-coding-highspeed" });
+  expect(fast.contextWindow).toBe(262_144);
+  expect(fast.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
+});
+
+test("gptLoginAvailable expands ~/ in CHATGPT_AUTH_FILE against HOME", () => {
+  const home = mkdtempSync(join(tmpdir(), "gpt-tilde-"));
+  try {
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
+    const env = { HOME: home, BRAIN_GPT_CACHE_KEY: "test-key", CHATGPT_AUTH_FILE: "~/.codex/auth.json" };
+    expect(gptLoginAvailable(env)).toBe(true);
+    expect(resolveHead("gpt", env).unavailable).toBeNull();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

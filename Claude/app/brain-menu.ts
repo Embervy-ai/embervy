@@ -63,7 +63,17 @@ export interface MenuModel {
   effortLevels: string[];
 }
 export interface MenuFamily { name: string; current: boolean; models: MenuModel[] }
-export interface MenuHead { name: string; label: string; available: boolean; reason: string | null; setup?: "key"; setupHidden?: boolean; current: boolean; families: MenuFamily[] }
+export interface MenuHead {
+  name: string;
+  label: string;
+  available: boolean;
+  reason: string | null;
+  setup?: "key";
+  setupHidden?: boolean;
+  catalog?: { lastFailure: { kind: "auth" } };
+  current: boolean;
+  families: MenuFamily[];
+}
 export interface BrainMenu {
   current: {
     head: string;
@@ -164,6 +174,7 @@ export function shapeBrainHeads(raw: unknown, labels: { otherFamily?: string; no
       reason: h?.available === true ? null : (str(h?.reason, 200) ?? labels.notSetUp ?? NOT_SET_UP),
       ...(h?.available !== true && h?.setup === "key" ? { setup: "key" as const } : {}),
       ...(h?.setupHidden === true ? { setupHidden: true } : {}),
+      ...(h?.catalog?.lastFailure?.kind === "auth" ? { catalog: { lastFailure: { kind: "auth" as const } } } : {}),
       current: isCurrentHead,
       families,
     });

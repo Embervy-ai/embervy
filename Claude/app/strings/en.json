@@ -379,6 +379,7 @@
   "settings.backLabel": "Back",
   "settings.model.heading": "Model",
   "settings.model.label": "Which model runs your agent (switches mid-session)",
+  "settings.model.astra": "Astra (default)",
   "settings.model.terra": "Terra (fast)",
   "settings.model.luna": "Luna (balanced)",
   "settings.model.sol": "Sol (deep)",
@@ -491,8 +492,8 @@
   "watch.unreadable": "/watch: State file not readable ({path}). Watchdog is likely down or just starting. {error}",
 
   "model.onlyGpt": "Model switching via /model is only available on the GPT substrate.",
-  "model.current": "Current model: {model}. Switch with /model terra | luna | sol.",
-  "model.unknown": "Unknown model \"{model}\". Available: terra, luna, sol.",
+  "model.current": "Current model: {model}. Switch with /model astra | terra | luna | sol.",
+  "model.unknown": "Unknown model \"{model}\". Available: astra, terra, luna, sol.",
   "model.already": "Already on {model}.",
   "model.switched": "Switched to {model} — mid-session, your agent keeps its context. The next thought runs on the new model.",
   "model.unconfirmed": "Switch written, but the adapter did not report {model} within 12s — check logs/chatgpt-oauth-adapter.log.",

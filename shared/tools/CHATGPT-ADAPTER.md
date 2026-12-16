@@ -105,7 +105,7 @@ use the official route".
 
 ```sh
 ADAPTER_PORT=3041 \
-ADAPTER_MODEL=gpt-5.6-terra \
+ADAPTER_MODEL=gpt-6.3-astra \
 ADAPTER_CACHE_KEY=my-agent \
 bun shared/tools/chatgpt-oauth-adapter.ts
 ```
@@ -115,7 +115,7 @@ bun shared/tools/chatgpt-oauth-adapter.ts
 | `ADAPTER_PORT` | `3041` | Listen port (localhost only). One adapter per agent is the simple setup. |
 | `CHATGPT_AUTH_FILE` | `~/.codex/auth.json` | Token file of the subscription login. |
 | `CHATGPT_ROUTE` | `codex` | Sign-in selection: `official` opts in; other values use `codex`. Existing credentials select inference independently. |
-| `ADAPTER_MODEL` | `gpt-5.6-terra` | Backend model for **every** request; the model name the client sends is ignored. |
+| `ADAPTER_MODEL` | `gpt-6.3-astra` | Backend model for **every** request; the model name the client sends is ignored. |
 | `ADAPTER_EFFORT` | unset | Reasoning effort: `low`, `medium`, `high`, `xhigh`. The adapter's value wins over whatever the client displays. |
 | `ADAPTER_CACHE_KEY` | `embervy-<model>` | Stable cache key and session seed. **Give every agent its own.** |
 | `ADAPTER_REASONING_REPLAY` | on | `0` disables replay of encrypted reasoning items (see below). |
@@ -149,7 +149,7 @@ results), **WebSearch** and WebFetch, cache figures in the status line.
 ```sh
 BRAIN_ENDPOINT=http://127.0.0.1:3041/v1/chat/completions \
 BRAIN_API_KEY=unused \
-BRAIN_MODEL=gpt-5.6-terra \
+BRAIN_MODEL=gpt-6.3-astra \
 bun Brain/brain.ts
 ```
 

@@ -217,8 +217,8 @@ export function capabilityFacts(config: CapabilityConfig): Capability[] {
   add("House doctor", "Check house configuration health", true, "always on");
   if (b) {
     const checked = validateHeadState(config.headState);
-    const defaultHead = resolveHeadChoice(brain.BRAIN_HEAD ?? "api", { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0" });
-    const head = checked.ok ? resolveHeadChoice(checked.value.head, { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0" }, {
+    const defaultHead = resolveHeadChoice(brain.BRAIN_HEAD ?? "api", { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0", BRAIN_GPT_LOGIN_CHECK: "0" });
+    const head = checked.ok ? resolveHeadChoice(checked.value.head, { ...brain, BRAIN_CLAUDE_LOGIN_CHECK: "0", BRAIN_GPT_LOGIN_CHECK: "0" }, {
       model: checked.value.model, contextWindow: checked.value.window, transport: checked.value.transport,
     }) : defaultHead;
     const switchedHead = checked.ok && checked.value.head !== defaultHead.name;
@@ -574,7 +574,11 @@ function cloudflareSignIn(home: string, env: Env): { present: boolean; secrets: 
   return { present: secrets.length === 2 && granted.length === scopes.length && scopes.every(s => granted.includes(s)), secrets };
 }
 
-export function localPublicIPv4(interfaces = networkInterfaces(), routes = (() => {
+export function availableInterfaces(read = networkInterfaces): ReturnType<typeof networkInterfaces> {
+  try { return read(); } catch { return {}; }
+}
+
+export function localPublicIPv4(interfaces = availableInterfaces(), routes = (() => {
   try { return readFileSync("/proc/net/route", "utf8"); } catch { return ""; }
 })()): string | undefined {
   const primary = routes.split("\n").slice(1).map(line => line.trim().split(/\s+/))

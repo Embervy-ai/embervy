@@ -54,23 +54,44 @@ function nextMidnight(now: Date, timeZone: string): Date {
   return new Date(naiveNextMidnightUTC - offsetMinutes * 60_000);
 }
 
-function timeZoneOffsetMinutes(date: Date, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  }).formatToParts(date);
-  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  const asUTC = Date.UTC(
-    Number(values.year), Number(values.month) - 1, Number(values.day),
-    Number(values.hour) === 24 ? 0 : Number(values.hour), Number(values.minute), Number(values.second),
-  );
-  return (asUTC - date.getTime()) / 60_000;
+function utcTimestamp(y: number, mo: number, d: number, h: number, mi: number, s = 0): number {
+  if (y >= 100) return Date.UTC(y, mo - 1, d, h, mi, s, 0);
+  // Date.UTC treats years below 100 as offsets from 1900.
+  const date = new Date(0);
+  date.setUTCFullYear(y, mo - 1, d);
+  return date.setUTCHours(h, mi, s, 0);
 }
 
-function localDateTimeToUtc(y: number, mo: number, d: number, h: number, mi: number, timeZone: string): Date {
-  const naiveUTC = Date.UTC(y, mo - 1, d, h, mi, 0, 0);
-  const offsetMinutes = timeZoneOffsetMinutes(new Date(naiveUTC), timeZone);
-  return new Date(naiveUTC - offsetMinutes * 60_000);
+function localTimeAsUtc(date: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return utcTimestamp(
+    Number(values.year), Number(values.month), Number(values.day),
+    Number(values.hour), Number(values.minute), Number(values.second),
+  );
+}
+
+function timeZoneOffsetMinutes(date: Date, timeZone: string): number {
+  return (localTimeAsUtc(date, timeZone) - date.getTime()) / 60_000;
+}
+
+function localDateTimeToUtc(y: number, mo: number, d: number, h: number, mi: number, timeZone: string): Date | undefined {
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return undefined;
+  const guess = utcTimestamp(y, mo, d, h, mi);
+  const probe = new Date(guess);
+  if (probe.getUTCDate() !== d) return undefined;
+
+  const off1 = timeZoneOffsetMinutes(probe, timeZone);
+  let t = guess - off1 * 60_000;
+  const off2 = timeZoneOffsetMinutes(new Date(t), timeZone);
+  if (off2 !== off1) t = guess - off2 * 60_000;
+
+  // A skipped local time cannot round-trip through the target zone.
+  const result = new Date(t);
+  return localTimeAsUtc(result, timeZone) === guess ? result : undefined;
 }
 
 export function parsePinTtl(raw: string | undefined, now: Date, timeZone = brainTimezone()): Date {
@@ -85,10 +106,9 @@ export function parsePinTtl(raw: string | undefined, now: Date, timeZone = brain
   }
   const absoluteMatch = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(value);
   if (absoluteMatch) {
-    const [, y, mo, d, h, mi] = absoluteMatch.map(Number as unknown as (s: string) => number);
+    const [, y, mo, d, h, mi] = absoluteMatch.map(Number);
     const parsed = localDateTimeToUtc(y, mo, d, h, mi, timeZone);
-    if (Number.isNaN(parsed.getTime())) throw new PinTtlError(value);
-    return parsed;
+    if (parsed) return parsed;
   }
   throw new PinTtlError(value);
 }

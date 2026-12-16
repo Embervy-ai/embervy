@@ -88,8 +88,8 @@ const RAW = {
       { id: "claude-fable-5", label: "Fable 5", group: "more", family: "Fable", version: "Fable 5" },
       { id: "bad id; rm", label: "x", group: "more", family: "Opus", version: "x" },
     ] },
-    { name: "gpt", label: "ChatGPT", model: "gpt-5.6-terra", available: true, reason: null, models: [
-      { id: "gpt-5.6-terra", label: "gpt-5.6-terra", group: "catalog", family: "Terra", version: "gpt-5.6-terra" },
+    { name: "gpt", label: "ChatGPT", model: "gpt-6.3-astra", available: true, reason: null, models: [
+      { id: "gpt-6.3-astra", label: "gpt-6.3-astra", group: "catalog", family: "Astra", version: "gpt-6.3-astra" },
     ] },
     { name: "grok", label: "Grok", model: "grok-4.7", available: false, reason: "XAI_API_KEY (or BRAIN_GROK_API_KEY) is not set", models: [
       { id: "grok-4.7", label: "grok-4.7", group: "catalog", family: "Other", version: "grok-4.7" },
@@ -173,9 +173,9 @@ describe("window-aware model switches", () => {
     expect(brainMenuCommand(body, unsuffixed)?.cmd).toBe("/head claude claude-fable-5-2");
     expect(brainMenuCommand(body, shapeBrainHeads(RAW))?.cmd).toBe("/head claude claude-fable-5-2");
     expect(brainMenuCommand({ ...body, model: "claude-fable-5-1[1m]" }, shapeBrainHeads(RAW))?.cmd).toBe("/head claude claude-fable-5-1[1m]");
-    expect(brainMenuCommand({ ...body, head: "gpt", model: "gpt-5.6-terra" }, menu)?.cmd).toBe("/head gpt gpt-5.6-terra");
+    expect(brainMenuCommand({ ...body, head: "gpt", model: "gpt-6.3-astra" }, menu)?.cmd).toBe("/head gpt gpt-6.3-astra");
     expect(brainMenuCommand({ ...body, move: true }, menu)?.cmd).toBe("/move claude claude-fable-5-2");
-    expect(brainMenuCommand({ ...body, head: "gpt", model: "gpt-5.6-terra", move: true }, menu)?.cmd).toBe("/move gpt gpt-5.6-terra");
+    expect(brainMenuCommand({ ...body, head: "gpt", model: "gpt-6.3-astra", move: true }, menu)?.cmd).toBe("/move gpt gpt-6.3-astra");
   });
 
   test("a suffix anywhere in the same catalog prevents implicit window selection", () => {
@@ -198,6 +198,17 @@ describe("window-aware model switches", () => {
 
 describe("shapeBrainHeads", () => {
   const menu = shapeBrainHeads(RAW)!;
+
+  test("only the authentication marker survives catalog projection", () => {
+    const project = (catalog?: unknown) => shapeBrainHeads({
+      current: { head: "api" }, heads: [{ name: "api", available: true, catalog }],
+    })!.heads[0]!;
+    const failure = (kind: string) => ({ raw: "internal", lastFailure: { kind, message: "private" } });
+    expect(project(failure("auth")).catalog).toEqual({ lastFailure: { kind: "auth" } });
+    for (const catalog of [failure("network"), failure("timeout"), { lastFailure: null }, undefined]) {
+      expect(project(catalog)).not.toHaveProperty("catalog");
+    }
+  });
 
   test("status: head, model as its version, family, thinking level with the running model's levels", () => {
     expect(menu.current).toEqual({
@@ -324,7 +335,7 @@ describe("targetEffortLevels", () => {
 describe("commands from the menu", () => {
   test("another head = /move (the configured bridge depth: no bridge= override); a model of the same head stays live", () => {
     expect(brainSwitchCommand("claude", "claude-opus-4-8[1m]", true)).toEqual({ head: "claude", model: "claude-opus-4-8[1m]", move: true, cmd: "/move claude claude-opus-4-8[1m]" });
-    expect(brainSwitchCommand("GPT", " gpt-5.6-terra ", true)?.cmd).toBe("/move gpt gpt-5.6-terra");
+    expect(brainSwitchCommand("GPT", " gpt-6.3-astra ", true)?.cmd).toBe("/move gpt gpt-6.3-astra");
     expect(brainSwitchCommand("claude", "opus[1m]", false)).toEqual({ head: "claude", model: "opus[1m]", move: false, cmd: "/head claude opus[1m]" });
     expect(brainSwitchCommand("claude", "opus[1m]")?.cmd).toBe("/head claude opus[1m]");
     for (const [h, m] of [["claude", "x; /stop"], ["claude", "a b"], ["claude", "m;"], ["claude", ""], ["claude", "bridge=50"], ["../x", "m"], ["claude pipe", "m"], [1, "m"], ["claude", null]] as const) {
@@ -334,8 +345,8 @@ describe("commands from the menu", () => {
 
   test("the thinking level belongs to the target head: effort= only with a move, empty = the level last used there", () => {
     expect(brainSwitchCommand("claude", "claude-opus-5-5[1m]", true, "xhigh")?.cmd).toBe("/move claude claude-opus-5-5[1m] effort=xhigh");
-    expect(brainSwitchCommand("gpt", "gpt-5.6-sol", true, "")?.cmd).toBe("/move gpt gpt-5.6-sol");
-    expect(brainSwitchCommand("gpt", "gpt-5.6-sol", true, null)?.cmd).toBe("/move gpt gpt-5.6-sol");
+    expect(brainSwitchCommand("gpt", "gpt-6.2-sol", true, "")?.cmd).toBe("/move gpt gpt-6.2-sol");
+    expect(brainSwitchCommand("gpt", "gpt-6.2-sol", true, null)?.cmd).toBe("/move gpt gpt-6.2-sol");
     for (const bad of ["x; /stop", "High", "a b", "effort=max", 3, {}]) expect(brainSwitchCommand("claude", "opus[1m]", true, bad)).toBeNull();
     expect(brainSwitchCommand("claude", "opus[1m]", false, "high")).toBeNull();
   });
@@ -348,8 +359,8 @@ describe("commands from the menu", () => {
   });
 
   test("POST body → exactly one command; restart is /respawn; nothing ever yields /stop", () => {
-    expect(brainMenuCommand({ action: "switch", head: "gpt", model: "gpt-5.6-terra", move: true, effort: "high" }))
-      .toEqual({ action: "switch", cmd: "/move gpt gpt-5.6-terra effort=high", move: true });
+    expect(brainMenuCommand({ action: "switch", head: "gpt", model: "gpt-6.3-astra", move: true, effort: "high" }))
+      .toEqual({ action: "switch", cmd: "/move gpt gpt-6.3-astra effort=high", move: true });
     expect(brainMenuCommand({ action: "switch", head: "claude", model: "claude-sonnet-5" })).toEqual({ action: "switch", cmd: "/head claude claude-sonnet-5", move: false });
     expect(brainMenuCommand({ action: "effort", level: "low" })).toEqual({ action: "effort", cmd: "/effort low" });
     expect(brainMenuCommand({ action: "restart" })).toEqual({ action: "restart", cmd: "/respawn" });
@@ -694,7 +705,7 @@ describe("Brain menu refresh surface", () => {
     pending = ui.refresh.listeners.click!();
     ui.requests.at(-1)!.resolve(Response.json(fresh));
     await pending;
-    expect(ui.controls.selection()).toMatchObject({ head: "gpt", family: "Terra", model: "gpt-5.6-terra" });
+    expect(ui.controls.selection()).toMatchObject({ head: "gpt", family: "Astra", model: "gpt-6.3-astra" });
     fresh.heads = fresh.heads.filter(h => h.name !== "gpt");
     pending = ui.refresh.listeners.click!();
     ui.requests.at(-1)!.resolve(Response.json(fresh));

@@ -127,3 +127,54 @@ test("only the five fields come from the subagent; first line and SESSION line s
   ]);
   expect(lines.join("\n")).toContain("**User**\n\nGood morning");
 });
+
+for (const status of [200, 500]) test(`gateway without a CLI: HTTP ${status} ${status === 200 ? "replaces the archive atomically" : "preserves the original"}`, async () => {
+  const root = mkdtempSync(join(dir, "gateway-"));
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  for (const command of ["dirname", "basename", "grep", "head", "cp", "tail", "cat", "sed", "tac", "mv"]) {
+    const path = Bun.which(command);
+    if (!path) throw new Error(`Missing test utility: ${command}`);
+    symlinkSync(path, join(bin, command));
+  }
+  const awk = Bun.which("awk");
+  if (awk) symlinkSync(awk, join(bin, "awk"));
+  symlinkSync(process.execPath, join(bin, "bun"));
+  const file = join(root, "input.md");
+  const body = "a".repeat(150000) + "not sent";
+  const original = `# [Input]\n\nSESSION=original\nTHEMES=—\nSUMMARY=—\nEMOTIONAL_ARC=—\nKEY_MOMENTS=—\nDYNAMIC=—\n${body}\n`;
+  writeFileSync(file, original);
+  const before = (await Bun.file(file).stat()).ino;
+  const prompts: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    if (req.headers.has("authorization")) return new Response(null, { status: 401 });
+    const request = await req.json() as { messages: { content: string }[] };
+    prompts.push(request.messages[1]!.content);
+    const content = "```markdown\n# [Changed]\nSESSION=changed\nSUMMARY=Short\nTHEMES=real\nOTHER=ignored\nTHEMES=duplicate\nEMOTIONAL_ARC=calm\nKEY_MOMENTS=one\nDYNAMIC=steady\n```";
+    return Response.json({ choices: [{ message: { content } }] }, { status });
+  } });
+  try {
+    const child = Bun.spawn(["/bin/bash", join(import.meta.dir, "enrich-header.sh"), file], {
+      env: { PATH: bin, HOME: root, EMBERVY_HOME: resolve(import.meta.dir, "../.."), EMBERVY_ENRICH_HEAD: "api",
+        EMBERVY_ENRICH_MODEL: "model", EMBERVY_ENRICH_ENDPOINT: server.url.href },
+      stdout: "pipe", stderr: "pipe", timeout: 4000,
+    });
+    const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(code).toBe(status === 200 ? 0 : 2);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("# [Input]");
+    expect(prompts[0]!.split("Transcript:\n---\n")[1]).toBe("a".repeat(150000) + "\n---");
+    expect(readFileSync(file + ".bak", "utf8")).toBe(original);
+    expect(existsSync(file + ".new")).toBe(false);
+    const after = (await Bun.file(file).stat()).ino;
+    if (status === 200) {
+      expect(after).not.toBe(before);
+      expect(out).toContain("Header enriched");
+      expect(readFileSync(file, "utf8")).toBe(`# [Input]\n\nSESSION=original\nTHEMES=real\nSUMMARY=Short\nEMOTIONAL_ARC=calm\nKEY_MOMENTS=one\nDYNAMIC=steady\n\n${body}\n`);
+    } else {
+      expect(after).toBe(before);
+      expect(err).toContain("HTTP 500");
+      expect(readFileSync(file, "utf8")).toBe(original);
+    }
+  } finally { server.stop(true); }
+});

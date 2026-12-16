@@ -31,7 +31,7 @@ import { checkEmailBlacklist } from "./config/email-blacklist";
 import { loadStrings, t as translate, clientScript, pageVersion, escapeHtml as escapeText } from "./strings";
 import { AGY_HEAD_ENV_KEYS, agyHeadEnvLines, agySignedIn, startAgySignIn, finishAgySignIn, validAgyCode } from "../../shared/scripts/agy-signin";
 import { claudeSignedIn, finishClaudeSignIn, localRunner, startClaudeSignIn, claudeScreenExpired, needsClaudeLogin, parseClaudeAuth, claudeProfile } from "../../shared/scripts/claude-signin";
-import { chatgptAuthJson, exchangeChatGptCode, GPT_HEAD_ENV_KEYS, gptHeadEnvLines, probeChatGpt, startChatGptSignIn, type ChatGptSignInAttempt } from "../../shared/scripts/chatgpt-signin";
+import { chatgptAuthJson, DEFAULT_CHATGPT_MODEL, exchangeChatGptCode, GPT_HEAD_ENV_KEYS, gptHeadEnvLines, probeChatGpt, startChatGptSignIn, type ChatGptSignInAttempt } from "../../shared/scripts/chatgpt-signin";
 import { ansiToHtml } from "./ansi";
 import { mapTerminalInput, terminalInputActivityDetail, type TerminalInput } from "./terminal-input";
 import { brainLogEntries, claudeLogEntries, claudeProjectDir, logHistoryPage, type LogEntry, type LogLabels } from "./terminal-log";
@@ -1442,9 +1442,10 @@ async function handleSlashCommand(text: string): Promise<string | null> {
 // The adapter pins the model, so switching restarts the adapter with a new
 // value, never the agent's session.
 const GPT_MODELS: Record<string, string> = {
-  terra: "gpt-5.6-terra",
-  luna: "gpt-5.6-luna",
-  sol: "gpt-5.6-sol",
+  astra: "gpt-6.3-astra",
+  terra: "gpt-6.1-terra",
+  luna: "gpt-6-luna",
+  sol: "gpt-6.2-sol",
 };
 
 async function handleGptModelSwitch(args: string): Promise<string> {
@@ -1795,7 +1796,7 @@ app.post("/api/brain/chatgpt-signin/code", async (c) => {
     const tokens = await exchangeChatGptCode(pasted, waiting);
     const { env, stateDir, authFile: currentAuthFile } = chatgptHouseSettings();
     const authFile = waiting.authFile || currentAuthFile;
-    const model = env.BRAIN_GPT_MODEL?.trim() || "gpt-5.6-sol";
+    const model = env.BRAIN_GPT_MODEL?.trim() || DEFAULT_CHATGPT_MODEL;
     const probe = await probeChatGpt(tokens, model);
     if (!probe.ok && !(tokens.client_id && !tokens.plan_usage_enabled)) return c.json({ error: probe.detail }, 424);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });

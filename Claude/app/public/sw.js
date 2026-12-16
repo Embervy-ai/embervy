@@ -1,7 +1,7 @@
 // Handles push notifications and caches static assets.
 
-const CACHE_NAME = "embervy-v82";
-const CACHE_URLS = ["/style.css?v=133", "/app.js?v=161", "/settings.js?v=118", "/house-look.js?v=2", "/i18n.js?v=4", "/games.js?v=1", "/manifest.json"];
+const CACHE_NAME = "embervy-v84";
+const CACHE_URLS = ["/style.css?v=134", "/app.js?v=162", "/settings.js?v=119", "/house-look.js?v=2", "/i18n.js?v=4", "/games.js?v=1", "/manifest.json"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

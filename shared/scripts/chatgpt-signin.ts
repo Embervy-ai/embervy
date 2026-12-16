@@ -42,7 +42,7 @@ export const REDIRECT_URI = "http://127.0.0.1:1455/auth/callback";
 const SCOPE = "openid profile email offline_access";
 const BACKEND = "https://chatgpt.com/backend-api/codex/responses";
 
-export const DEFAULT_CHATGPT_MODEL = "gpt-5.6-terra";
+export const DEFAULT_CHATGPT_MODEL = "gpt-6.3-astra";
 
 export interface ChatGptSignInAttempt {
   signInUrl: string;
@@ -398,7 +398,7 @@ export function gptHeadEnvLines(
 ): string[] {
   const want: Array<[string, string]> = [
     ["BRAIN_GPT_TRANSPORT", "pipe"],
-    ["BRAIN_GPT_MODEL", o.model ?? "gpt-5.6-sol"],
+    ["BRAIN_GPT_MODEL", o.model ?? DEFAULT_CHATGPT_MODEL],
     ["BRAIN_GPT_CONTEXT", "1000000"],
     ["BRAIN_GPT_WATCHDOG_WARN", "200000"],
     ["BRAIN_GPT_WATCHDOG_CUT", "220000"],

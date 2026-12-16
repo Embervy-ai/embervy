@@ -2,6 +2,29 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.16 (2026-12-16)
+
+### Heads and reliability
+
+- **Active-head chronicle header enrichment under Brain.** `enrich-header.sh` now delegates to `shared/scripts/enrich-header-head.ts` when Brain passes the active head, so session archive headers are written by whichever head is running (`claude`, `gpt`, `kimi`, `glm`, `grok`, `api`, or local `agy` over ACP) with no fallback to another provider. The ACP helper runs in an empty working directory, and custom messages endpoints no longer double `/v1`. `PRIVACY.md` and the manual install guide are updated to match.
+- **GPT 6.x defaults and ChatGPT login check.** House defaults, Brain model choices, settings UI, adapter defaults, documentation and the installer now default to `gpt-6.3-astra`, move the `/model` and settings aliases to the 6.x line (`gpt-6.1-terra`, `gpt-6-luna`, `gpt-6.2-sol`), and drop the retired `gpt-5.6-sol` entry. Brain now marks the `gpt` head unavailable when `CHATGPT_AUTH_FILE` is set and the file is missing (expanding `~/` against `HOME`); set `BRAIN_GPT_LOGIN_CHECK=0` (honoured by `Brain/heads.ts` and `shared/tools/house-docs.ts`) to opt out.
+- **Re-sign-in prompt in the Brain menu on expired ChatGPT auth.** When the ChatGPT catalog fails with an authentication error, `shapeBrainHeads` preserves the auth failure state and the app offers a direct sign-in action from the head menu instead of a dead error line.
+- **Deferred context delivery acknowledgement.** Brain marks reminders, pins, wake data and drift markers as delivered only once a pipe accepts the write (for pipes and mid-turn steering) or after the model answers (for API turns, rolling back unacknowledged context blocks on failure so retries neither drop nor duplicate reminders).
+- **Kimi `k3` default context window.** `BRAIN_KIMI_MODEL=k3` now defaults to a 262,144-token window (matching K3's limit, while `kimi-for-coding` and `k3.1*` remain at 1,048,576 tokens) unless `BRAIN_KIMI_CONTEXT` is set explicitly.
+
+### Fixes
+
+- **Wake surface counters.** `toolWake` in the memory worker now increments `show_count` only for the three surfaces actually shown, not for hidden overflow candidates.
+- **Pin expiry dates.** `parsePinTtl` rejects nonexistent DST spring-forward local times and calendar overflows (such as February 29 on non-leap years) instead of silently shifting them.
+- **House docs on restricted network environments.** `localPublicIPv4` catches `os.networkInterfaces()` errors gracefully instead of failing startup doc generation.
+- **Test naming cleanup.** Renamed `Brain/schnitt-schneller.test.ts` to `Brain/fast-cut.test.ts`.
+
+### What you need to do
+
+- **Memory worker:** Deploy `shared/memory` to pick up `PRODUCT_VERSION` `1.0.16` and the wake surface counter fix.
+- **Houses on ChatGPT (`gpt`):** Existing houses pinned to an older model (such as `gpt-5.6-terra`) keep their setting until switched, while `/model terra` now targets `gpt-6.1-terra`. If your ChatGPT login expired, use the sign-in button directly in the head menu.
+- **Houses pinned to `BRAIN_KIMI_MODEL=k3`:** Set `BRAIN_KIMI_CONTEXT` explicitly if you rely on a window larger than 262,144 tokens, or switch to `kimi-for-coding` / `k3.1-pro`.
+
 ## 1.0.15 (2026-12-12)
 
 ### Security and privacy hardening
@@ -21,7 +44,7 @@ Embervy uses [semantic versioning](https://semver.org/). The current version is 
 
 ### Documentation
 
-- **Full documentation alignment.** `PRIVACY.md`, `SECURITY.md`, `.env.example`, `README.md`, `INSTALL.md`, `Brain/brain.env.example` and `shared/memory/wrangler.toml` were updated to match the hardened code: `OPENROUTER_API_KEY` is documented as OpenRouter-only on house routes, `BFL_API_KEY`/`XAI_API_KEY` are documented as memory worker secrets, `PRIVACY.md` covers `EMBERVY_PEERS`, `BRAIN_APP_IMAGES`, key-field retention, browser dictation, room/peer metadata and all new off switches, and `SECURITY.md` separates app UUID uploads from D1 sequential memory image IDs and clarifies `/health`, RAG fail-closed behaviour and role-based app auth.
+- **Full documentation alignment.** `PRIVACY.md`, `SECURITY.md`, `.env.example`, the repository README, the manual install guide, `Brain/brain.env.example` and `shared/memory/wrangler.toml` were updated to match the hardened code: `OPENROUTER_API_KEY` is documented as OpenRouter-only on house routes, `BFL_API_KEY`/`XAI_API_KEY` are documented as memory worker secrets, `PRIVACY.md` covers `EMBERVY_PEERS`, `BRAIN_APP_IMAGES`, key-field retention, browser dictation, room/peer metadata and all new off switches, and `SECURITY.md` separates app UUID uploads from D1 sequential memory image IDs and clarifies `/health`, RAG fail-closed behaviour and role-based app auth.
 
 ### What you need to do
 

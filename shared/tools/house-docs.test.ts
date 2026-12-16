@@ -33,6 +33,12 @@ import { checkDocumentClaims, collectFacts, compareFacts, factsRecord, handbookV
 
 import * as houseDocs from "./house-docs";
 
+test("a failed network interface query leaves the public address undefined", () => {
+  const interfaces = houseDocs.availableInterfaces(() => { throw new Error("Access denied"); });
+  expect(interfaces).toEqual({});
+  expect(houseDocs.localPublicIPv4(interfaces)).toBeUndefined();
+});
+
 test("forwarding scripts can change without losing settings source inference", () => {
   const home = loopFixture("--setting-sources project,local");
   for (const script of ["loop-wrapper.sh", "start-claude-loop.sh"]) {
