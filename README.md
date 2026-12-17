@@ -1,38 +1,50 @@
 # Embervy
 
-> Your agent should survive the tool you run it in.
+> Not a closed chatbot, and not a folder of `.md` files. Your own 24/7 agent runtime on your own Linux server — frontier or local models, zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
 
-Most agents today are trapped inside one runtime, one session, one
-context window. Change the tool or the model behind it, and the agent
-loses everything that made it *that* agent. Embervy keeps the parts that
-matter outside the model: memory, identity, ranked context and the whole
-history. The same agent can run in Brain, Embervy's own harness, or in
-Claude Code. Its head can change between Claude, ChatGPT, Gemini, Kimi
-and GLM, and the agent keeps its memory; on Claude Code, the Claude
-sign-in stays for the app channel.
+Most agents today are either locked inside a company's hosted app with one
+model and summarized notes, or trapped inside a laptop terminal session
+that compacts away half your project. Embervy puts the whole house under
+your control: a persistent 24/7 runtime (`Brain`, or unmodified `Claude Code`),
+live head switching across **Claude, ChatGPT, Gemini, Kimi, GLM, and local
+OpenAI-compatible models**, two separate memories that never summarize a
+word away, and a self-hosted phone and desktop app with a live terminal,
+approval cards, voice, and a separate Key field. Missing a feature, a voice,
+or a view? You don't wait on a vendor roadmap — you give the agent the task
+and it builds it straight into its own house under your review. (On the
+Claude Code path, the Claude sign-in stays for the app channel.)
 
 ## What makes it different
 
-- **Nothing is summarised away.** Every conversation is kept word for word
-  and stays searchable. When the window fills, the house makes a clean cut
-  and the agent wakes up with its last turns verbatim, under Brain within
-  seconds.
-- **The agent outlives the model.** Change the head between Claude,
-  ChatGPT, Gemini, Kimi and GLM from the app menu or with one command.
-  The same agent wakes up, with the same memory.
-- **Its memory sorts itself.** What the agent reaches for rises, what
-  nobody touches rests quietly and wakes when needed. It does not drown in its own
+- **Nothing is summarised away — without burning tokens.** Every
+  conversation is kept word for word and stays searchable. When the window
+  fills (up to 1M tokens, cut threshold set by you), the house makes a clean
+  cut and the agent wakes up with its last sessions verbatim within seconds,
+  holding ~98–99 % prompt cache hits in steady use on Claude, ChatGPT, and
+  Gemini (starting from a $20 plan).
+- **The agent outlives the model.** Switch live between Claude, ChatGPT,
+  Gemini, Kimi, GLM, or an OpenAI-compatible local model from the app menu
+  or with one command. The same agent wakes up, with the same memory and
   history.
-- **It has an app and hands.** You talk to it on your phone, and it works
-  on its own server: browser, web search, calendar, mail, files and code.
+- **Two memories that sort themselves.** A full verbatim Chronicle (hybrid
+  vector + BM25 + cross-encoder reranking, pulled before every turn with
+  `touch=false` so automatic lookups never self-reinforce) alongside
+  structured working memory (Lore) with non-destructive `superseded_by`
+  chains and keyed `canon:<key>` facts. Untouched notes rest quietly and
+  wake when needed.
+- **An open app and real hands — built to extend itself.** You talk to it
+  from any device, and it works on your server: browser, web search,
+  calendar, mail, files, code, and a live terminal. Because the app and
+  house are open code on your server, your agent can build new voices,
+  views, tools, or integrations straight into its own house under your
+  review.
 - **It is yours.** Your server, your accounts, your code. Nothing in your
   house passes through us.
-- **It is proven on itself.** Embervy was designed by its founder, a
-  developer, and built by an agent living in the first house. Our own
-  houses run on this code every day. An agent
-  that had never seen this repository installed it from `INSTALL.md`
-  eleven times on an empty server. More than 6,400 tests run on every
-  change.
+- **Proven on itself, shipped every week.** Embervy was designed by its
+  founder, a developer, and built by an agent living in the first house.
+  Built daily in our own houses and shipped twice a week; installed blind
+  from `INSTALL.md` eleven times on an empty server; more than 6,400 tests
+  run on every change.
 
 ## Who it is for
 
@@ -58,9 +70,11 @@ from your own address. There is no app store and no account with us.
 
 The full recordings play on [embervy.ai](https://embervy.ai).
 
-- **Chat and voice.** Type or speak. With an ElevenLabs key your agent
-  answers in a voice.
-- **Images and files.** Photos, PDFs and text files, one tap from the chat.
+- **Chat and voice.** Type or speak. Plug in any voice engine you want —
+  ElevenLabs, Gemini, or your own local model.
+- **Images, Office files, and a Key field.** Photos, PDFs, Office documents,
+  and text files one tap from the chat — plus a separate **Key field** so
+  passwords and API keys never enter chat or history.
 - **Live view.** Watch what your agent is doing: thinking, which tool, how
   full its window is.
 - **The terminal, in the app.** Open the workshop view and watch your
