@@ -83,7 +83,7 @@ import { isScheduledTurn, roomUserSpeaker, outreachSpeech, mailSpeech, isMailCal
 import { jumpSeamFromEnv } from "./jump";
 import { ALIASES } from "./aliases";
 import { checkParallel, claimLock, lockFileFromEnv } from "./lock";
-import { loadMcpConfig, prefixedToolName, splitPrefixedToolName, StdioMcpClient } from "./mcp-stdio";
+import { formatMcpContent, loadMcpConfig, prefixedToolName, splitPrefixedToolName, StdioMcpClient } from "./mcp-stdio";
 import { houseCapabilities, houseMapExtra, renderHouseMap } from "./house-map";
 import { loadSystemPromptExtras } from "./system-prompt";
 import { controlTokenUnusableReason, startAuthenticatedControlEndpoint } from "./control-endpoint";
@@ -919,8 +919,7 @@ async function memoryListTools(): Promise<OpenAIToolDef[]> {
 
 async function memoryToolCall(name: string, args: Record<string, unknown>): Promise<string> {
   const result = await memoryCall("tools/call", { name, arguments: args });
-  const parts = Array.isArray(result?.content) ? result.content : [];
-  return parts.map((part: any) => typeof part?.text === "string" ? part.text : JSON.stringify(part)).join("\n");
+  return formatMcpContent(result?.content);
 }
 
 function localToolDefs(): OpenAIToolDef[] {

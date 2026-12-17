@@ -58,6 +58,51 @@ export function splitPrefixedToolName(name: string): { server: string; tool: str
   return match ? { server: match[1], tool: match[2] } : null;
 }
 
+const MCP_PART_FALLBACK_MAX_CHARS = 16_000;
+const MCP_BLOB_REDACT_CHARS = 1024;
+const BINARY_KEY_RE = /^(data|blob|image_data|audio|base64)$/i;
+
+function approxBase64Kb(b64: string): number {
+  return Math.max(1, Math.round((b64.length * 3) / 4 / 1024));
+}
+
+/**
+ * Format MCP `content` blocks for text-only tool results (API heads).
+ * Never dumps raw base64 image/audio/blob payloads into the model's text window.
+ */
+export function formatMcpContent(content: unknown): string {
+  const parts = Array.isArray(content) ? content : [];
+  return parts.map((part: any) => {
+    if (!part || typeof part !== "object") return String(part ?? "");
+    if ((part.type === "text" || part.type === undefined) && typeof part.text === "string") return part.text;
+    if (part.type === "image" || part.type === "audio") {
+      const mime = typeof part.mimeType === "string" && part.mimeType.trim() ? part.mimeType.trim() : part.type;
+      if (typeof part.data === "string" && part.data.length > 0) {
+        return `[${part.type} omitted: ${mime}, ~${approxBase64Kb(part.data)} KB — binary data is not inlined as text]`;
+      }
+      return `[${part.type} omitted: ${mime}]`;
+    }
+    if (part.type === "resource" && part.resource && typeof part.resource === "object") {
+      if (typeof part.resource.text === "string") return part.resource.text;
+      if (typeof part.resource.blob === "string") {
+        const uri = typeof part.resource.uri === "string" && part.resource.uri.trim() ? `${part.resource.uri.trim()}, ` : "";
+        const mime = typeof part.resource.mimeType === "string" && part.resource.mimeType.trim() ? part.resource.mimeType.trim() : "application/octet-stream";
+        return `[resource blob omitted: ${uri}${mime}, ~${approxBase64Kb(part.resource.blob)} KB — binary data is not inlined as text]`;
+      }
+    }
+    const serialized = JSON.stringify(part, (key, value) => {
+      if (typeof value === "string" && value.length > MCP_BLOB_REDACT_CHARS && BINARY_KEY_RE.test(key)) {
+        return `[binary omitted: ~${approxBase64Kb(value)} KB]`;
+      }
+      return value;
+    }) ?? "";
+    if (serialized.length > MCP_PART_FALLBACK_MAX_CHARS) {
+      return `${serialized.slice(0, MCP_PART_FALLBACK_MAX_CHARS)}… [truncated ${serialized.length - MCP_PART_FALLBACK_MAX_CHARS} chars]`;
+    }
+    return serialized;
+  }).join("\n");
+}
+
 export class StdioMcpClient {
   private proc: Subprocess | null = null;
   private nextId = 1;
@@ -92,8 +137,7 @@ export class StdioMcpClient {
 
   async callTool(tool: string, args: Record<string, unknown>, timeoutMs = 600_000): Promise<string> {
     const result = await this.request("tools/call", { name: tool, arguments: args }, timeoutMs);
-    const parts = Array.isArray(result?.content) ? result.content : [];
-    const text = parts.map((part: any) => typeof part?.text === "string" ? part.text : JSON.stringify(part)).join("\n");
+    const text = formatMcpContent(result?.content);
     return result?.isError ? `error: ${text}` : text;
   }
 

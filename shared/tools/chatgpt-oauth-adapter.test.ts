@@ -11,7 +11,7 @@ import { join } from "node:path";
 // own loopback Host, no Origin or cross-site fetch metadata, and JSON bodies.
 // Invalid JSON keeps these tests from reaching the backend even if a guard fails.
 
-import { adapterModels, callBackend, chatgptRouteHealth, officialRequest, refreshTokens, chatToResponsesInput, chatToResponsesTools, anthropicToResponsesInput, anthropicToResponsesTools, responsesToChatCompletion, responsesToAnthropic } from "./chatgpt-oauth-adapter";
+import { adapterModels, callBackend, chatgptRouteHealth, formatResponseFailed, officialRequest, refreshTokens, chatToResponsesInput, chatToResponsesTools, anthropicToResponsesInput, anthropicToResponsesTools, responsesToChatCompletion, responsesToAnthropic } from "./chatgpt-oauth-adapter";
 import { OFFICIAL_RESOURCE, OFFICIAL_TOKEN, readOfficialResponse } from "../scripts/chatgpt-signin";
 import { statSync } from "node:fs";
 
@@ -312,4 +312,29 @@ test("chat completions report the cached share of the prompt, so clients do not 
   const resp = { output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }], usage: { input_tokens: 1000, output_tokens: 5, total_tokens: 1005, input_tokens_details: { cached_tokens: 960 } } };
   expect(responsesToChatCompletion(resp, "model").usage.prompt_tokens_details).toEqual({ cached_tokens: 960 });
   expect(responsesToChatCompletion({ output: [], usage: { input_tokens: 10 } }, "model").usage.prompt_tokens_details).toEqual({ cached_tokens: 0 });
+});
+
+test("formatResponseFailed surfaces response.error before metadata so context_length_exceeded is never truncated", () => {
+  const event = {
+    type: "response.failed",
+    response: {
+      id: "resp_063b7d8574c88ec1016b238e4e4fbc87d2bbbf88d1d5357b4a",
+      object: "response",
+      created_at: 1797492306,
+      status: "failed",
+      access_programs: { cyber: "standard", extra_metadata: "x".repeat(400) },
+      background: false,
+      completed_at: null,
+      error: {
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model.",
+      },
+    },
+  };
+  const msg = formatResponseFailed(event);
+  expect(msg).toContain("context_length_exceeded");
+  expect(msg).toContain("invalid_request_error");
+  expect(msg).toContain("resp_063b7d8574c88ec1016b238e4e4fbc87d2bbbf88d1d5357b4a");
+  expect(msg.indexOf("context_length_exceeded")).toBeLessThan(120);
 });

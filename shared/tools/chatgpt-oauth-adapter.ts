@@ -241,7 +241,7 @@ export async function callBackend(body: any, sessionId = "", retry = true, authF
           const e = JSON.parse(line.slice(5));
           if (e.type === "response.output_item.done" && e.item) items.push(e.item);
           if (e.type === "response.completed") completed = e.response;
-          if (e.type === "response.failed") throw new Error(`backend response.failed: ${JSON.stringify(e).slice(0, 400)}`);
+          if (e.type === "response.failed") throw new Error(formatResponseFailed(e));
         } catch (err) { if (err instanceof Error && err.message.startsWith("backend")) throw err; }
       }
       if (completed) break;
@@ -252,6 +252,17 @@ export async function callBackend(body: any, sessionId = "", retry = true, authF
   } catch (err) {
     throw Object.assign(err instanceof Error ? err : new Error(String(err)), { providerStatus: res.status });
   }
+}
+
+// Surface response.error before response metadata so error codes like
+// context_length_exceeded are never truncated out of logs or watchdog checks.
+export function formatResponseFailed(event: any): string {
+  const err = event?.response?.error;
+  if (err && typeof err === "object") {
+    const id = typeof event?.response?.id === "string" && event.response.id ? ` (id=${event.response.id})` : "";
+    return `backend response.failed: ${JSON.stringify(err).slice(0, 480)}${id}`;
+  }
+  return `backend response.failed: ${JSON.stringify(event).slice(0, 400)}`;
 }
 
 // Diagnostics/count estimates must never serialize image payloads as text.
