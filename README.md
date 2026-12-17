@@ -1,13 +1,14 @@
 # Embervy
 
-> Not a closed chatbot, and not a folder of `.md` files. Your own 24/7 agent runtime on your own Linux server — frontier or local models, zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
+> Not a closed chatbot, and not a folder of `.md` files. Your own 24/7 agent runtime on your own Linux server — five live-tested frontier providers (plus an OpenAI-compatible API head), zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
 
 Most agents today are either locked inside a company's hosted app with one
 model and summarized notes, or trapped inside a laptop terminal session
 that compacts away half your project. Embervy puts the whole house under
 your control: a persistent 24/7 runtime (`Brain`, or unmodified `Claude Code`),
-live head switching across **Claude, ChatGPT, Gemini, Kimi, GLM, and local
-OpenAI-compatible models**, two separate memories that never summarize a
+live head switching across **Claude, ChatGPT, Gemini, Kimi, and GLM**
+(plus Brain's OpenAI-compatible `api` head for own API keys or DIY local
+model servers), two separate memories that never summarize a
 word away, and a self-hosted phone and desktop app with a live terminal,
 approval cards, voice, and a separate Key field. Missing a feature, a voice,
 or a view? You don't wait on a vendor roadmap — you give the agent the task
@@ -23,9 +24,10 @@ Claude Code path, the Claude sign-in stays for the app channel.)
   holding ~98–99 % prompt cache hits in steady use on Claude, ChatGPT, and
   Gemini (starting from a $20 plan).
 - **The agent outlives the model.** Switch live between Claude, ChatGPT,
-  Gemini, Kimi, GLM, or an OpenAI-compatible local model from the app menu
-  or with one command. The same agent wakes up, with the same memory and
-  history.
+  Gemini, Kimi, and GLM from the app menu or with one command — or wire
+  Brain's `api` head to an OpenAI-compatible endpoint (own API key or DIY
+  local server; see *Heads* below). The same agent wakes up, with the same
+  memory and history.
 - **Two memories that sort themselves.** A full verbatim Chronicle (hybrid
   vector + BM25 + cross-encoder reranking, pulled before every turn with
   `touch=false` so automatic lookups never self-reinforce) alongside
@@ -461,9 +463,10 @@ Source-available, **not** open source in the OSI sense. See
 In daily use. Both ways to run the agent are in this repository and in
 the installer. Brain, Embervy's own harness, is what our own houses run
 on today and the way we recommend: it keeps the agent's history itself,
-and the agent's head can change between Claude and GPT (a ChatGPT
-subscription) without the agent losing its memory. The Claude Code path
-came first and carried our houses for months before Brain.
+and the agent's head can switch live between Claude, ChatGPT, Gemini,
+Kimi, and GLM (or an OpenAI-compatible `api` endpoint) without losing
+memory or history. The Claude Code path came first and carried our houses
+for months before Brain.
 
 ## Roadmap
 
@@ -479,10 +482,14 @@ came first and carried our houses for months before Brain.
    Code's reported quota windows for the cache-ping guard and the signed-in
    app route `/api/claude-limits`. Setup preserves a house's own statusline;
    figures are only as fresh as its last update, with no subscription polling.
-3. **Full support for GLM, Kimi, MiniMax and Grok.** GLM and Kimi run
-   under Brain in our own houses; the installer offers Claude Code with Claude, and other heads can be connected afterwards while keeping the Claude sign-in for the app channel. MiniMax (Claude Code path) and Grok
-   (Brain) are wired but have not run in a real house yet; until they
-   have, they stay labelled beta.
+3. **Additional heads and local end-to-end verification.** Under Brain,
+   the installer and app menu ship five live-tested heads (**Claude,
+   ChatGPT, Gemini, Kimi, and GLM**). **Grok** (Brain) and **MiniMax**
+   (Claude Code path) are wired and stay labelled beta until run end to
+   end in a real house; DIY local OpenAI-compatible model servers
+   (vLLM, Ollama, llama.cpp via Brain's `api` head) are next for
+   end-to-end verification. On the Claude Code path, additional heads
+   keep the Claude sign-in for the app channel.
 4. **Community-contributed adapters.** The memory core is
    substrate-independent; pull requests that bind it to another runtime
    are welcome.
