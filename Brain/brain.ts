@@ -2407,9 +2407,10 @@ export async function enrichArchiveHeader(name: string, markdown: string, opts: 
 } = {}): Promise<string> {
   const cmd = opts.cmd ?? HEADER_ENRICH_CMD;
   if (!cmd) return markdown;
-  const dir = mkdtempSync(join(tmpdir(), "brain-header-"));
-  const file = join(dir, `${name.replace(/[^\w.-]/g, "_")}.md`);
+  let dir = "";
   try {
+    dir = mkdtempSync(join(tmpdir(), "brain-header-"));
+    const file = join(dir, `${name.replace(/[^\w.-]/g, "_")}.md`);
     writeFileSync(file, markdown, { encoding: "utf8", mode: 0o600 });
     const env = opts.env ?? (shutdownState ? pipeEnvironment(shutdownState) : process.env);
     let head = opts.head;
@@ -2451,7 +2452,7 @@ export async function enrichArchiveHeader(name: string, markdown: string, opts: 
     logEvent({ type: "archive_header_kept", name, reason: "header helper or file operation failed" });
     return markdown;
   } finally {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 }
 

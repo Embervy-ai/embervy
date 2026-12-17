@@ -61,3 +61,17 @@ printf '# [Input]\\nTHEMES=%s\\n---\\nTranscript\\n' "$EMBERVY_ENRICH_MODEL" > "
   expect(logs).toContain("archive_header_enriched");
   expect(logs).not.toContain(env.BRAIN_API_KEY);
 });
+
+test("enrichArchiveHeader falls back to original markdown when tmpdir is unavailable", async () => {
+  const cmd = join(dir, "noop.sh");
+  writeFileSync(cmd, "#!/bin/bash\nexit 0\n", { mode: 0o700 });
+  const original = "# [Input]\nTHEMES=—\n---\nTranscript\n";
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = join(dir, "missing-tmp-dir", "nested");
+  try {
+    expect(await enrichArchiveHeader("unwritable-tmp", original, { cmd, env })).toBe(original);
+  } finally {
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
+  }
+});
