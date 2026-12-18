@@ -9,14 +9,14 @@ import { houseFeatureDefaults } from "./feature-defaults";
 import { mediaPolicy } from "./send-file";
 import { inQuietHours } from "./quiet-hours";
 import { acceptedPushEndpoint } from "./push-endpoint";
-import { tmuxCommand, tmuxSocket, brainTmuxSocket, videoBackendUrl, housePids, ownsProcess, chatgptAuthFile } from "../../shared/scripts/house-runtime";
-import { join } from "node:path";
+import { tmuxCommand, tmuxSocket, brainTmuxSocket, videoBackendUrl, housePids, ownsProcess, chatgptAuthFile, resolveChatGptAuthFile } from "../../shared/scripts/house-runtime";
+import { dirname, join } from "node:path";
 import { execSync, spawn } from "node:child_process";
 import { positiveFiniteSetting } from "./security-config";
 import { websocketOriginAllowed } from "./ws-origin";
 import { HouseLookStore, HouseLookInputError, readLookBody, MAX_LOOK_BODY_BYTES } from "./house-look";
 import { parseEnv } from "../../shared/scripts/env-file";
-import { withCredentialLock, writePrivateText } from "../../shared/scripts/credential-store";
+import { withCredentialLock, writePrivateJson } from "../../shared/scripts/credential-store";
 import { KeySetupError, keySetupHead, keySetupLabel, saveHeadKey } from "./brain-key-setup";
 import { createHash, timingSafeEqual as bufferTimingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
@@ -31,7 +31,9 @@ import { checkEmailBlacklist } from "./config/email-blacklist";
 import { loadStrings, t as translate, clientScript, pageVersion, escapeHtml as escapeText } from "./strings";
 import { AGY_HEAD_ENV_KEYS, agyHeadEnvLines, agySignedIn, startAgySignIn, finishAgySignIn, validAgyCode } from "../../shared/scripts/agy-signin";
 import { claudeSignedIn, finishClaudeSignIn, localRunner, startClaudeSignIn, claudeScreenExpired, needsClaudeLogin, parseClaudeAuth, claudeProfile } from "../../shared/scripts/claude-signin";
-import { chatgptAuthJson, DEFAULT_CHATGPT_MODEL, exchangeChatGptCode, GPT_HEAD_ENV_KEYS, gptHeadEnvLines, probeChatGpt, startChatGptSignIn, type ChatGptSignInAttempt } from "../../shared/scripts/chatgpt-signin";
+import { chatgptAuthData, chatgptRoute, DEFAULT_CHATGPT_MODEL, DEVICE_UNAVAILABLE, exchangeChatGptCode, GPT_HEAD_ENV_KEYS,
+  gptHeadEnvLines, probeChatGpt, startChatGptSignIn, startChatGptDeviceSignIn, pollChatGptDeviceSignIn,
+  type ChatGptSignInAttempt, type ChatGptDeviceSignInAttempt, type ChatGptTokens } from "../../shared/scripts/chatgpt-signin";
 import { ansiToHtml } from "./ansi";
 import { mapTerminalInput, terminalInputActivityDetail, type TerminalInput } from "./terminal-input";
 import { brainLogEntries, claudeLogEntries, claudeProjectDir, logHistoryPage, type LogEntry, type LogLabels } from "./terminal-log";
@@ -43,6 +45,10 @@ import { brainControlFrom, brainDirFor, brainHeadsError, brainMenuCommand, envVa
 import { readClaudeLimits } from "./claude-limits";
 import { parseRoomState, pollRoom, roomConfigsFromEnv, roomMessagePrefix, roomStateFileName, sendToRoom } from "./room-door";
 import { peerConfigsFromEnv, registerPeerRoutes } from "./peer-door";
+import {
+  GEMINI_DEFAULT_MODEL, GEMINI_DEFAULT_VOICE, GEMINI_FALLBACK_MODEL, GEMINI_VOICE_ID_RE,
+  chunkSpeechText, resolveVoiceEngine, synthesizeGemini,
+} from "./gemini-tts";
 import { envValue, houseHome, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH, SESSION_COOKIE } from "../../shared/scripts/legacy-names";
 
 const EMAIL_SENDER_URL = process.env.EMAIL_SENDER_URL || "";
@@ -255,6 +261,16 @@ const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || "";
 const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || "";
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:agent@example.com";
 const ELEVENLABS_KEY = process.env.ELEVENLABS_API_KEY || "";
+const VOICE_ENGINE = (() => {
+  try { return resolveVoiceEngine(process.env.VOICE_ENGINE); }
+  catch (error) { return error instanceof Error ? error : new Error("Invalid VOICE_ENGINE"); }
+})();
+const geminiOptions = {
+  apiKey: process.env.GEMINI_API_KEY?.trim() || "",
+  voice: process.env.GEMINI_VOICE_ID?.trim() || GEMINI_DEFAULT_VOICE,
+  model: process.env.GEMINI_TTS_MODEL?.trim() || GEMINI_DEFAULT_MODEL,
+  fallbackModel: process.env.GEMINI_TTS_FALLBACK_MODEL?.trim() ?? GEMINI_FALLBACK_MODEL,
+};
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
 const APP_SESSION_SECRET = process.env.APP_SESSION_SECRET || "";
 const EXTERNAL_PUSH_TOKEN = process.env.EXTERNAL_PUSH_TOKEN || "";
@@ -1766,11 +1782,122 @@ function chatgptHouseSettings() {
   for (const file of BRAIN_ENV_FILES) {
     try { text += `${readFileSync(file, "utf8")}\n`; } catch { /* Try the next house settings file. */ }
   }
-  const env = envValues(text, ["BRAIN_STATE_DIR", "CHATGPT_AUTH_FILE", "CHATGPT_ROUTE", ...GPT_HEAD_ENV_KEYS]);
+  const env = envValues(text, ["HOME", "BRAIN_STATE_DIR", "CHATGPT_AUTH_FILE", "CHATGPT_ROUTE", ...GPT_HEAD_ENV_KEYS]);
   const stateDir = env.BRAIN_STATE_DIR?.trim() || join(BRAIN_DIR, "state");
-  const authFile = env.CHATGPT_AUTH_FILE?.trim() || process.env.CHATGPT_AUTH_FILE || join(stateDir, "chatgpt-auth.json");
+  const authFile = resolveChatGptAuthFile({ HOME: env.HOME || process.env.HOME,
+    CHATGPT_AUTH_FILE: env.CHATGPT_AUTH_FILE?.trim() || process.env.CHATGPT_AUTH_FILE?.trim() || join(stateDir, "chatgpt-auth.json") });
   return { env, stateDir, authFile };
 }
+
+type DeviceAttempt = {
+  attemptId: string; authFile: string; controller: AbortController;
+  cancelled: boolean; polling: boolean; consumed: boolean; code?: ChatGptDeviceSignInAttempt;
+};
+let chatgptDeviceAttempt: DeviceAttempt | null = null;
+const DEVICE_CANCELLED = "Device sign-in attempt was cancelled or replaced. Request a new code.";
+function currentDeviceAttempt(attempt: DeviceAttempt) {
+  return !attempt.cancelled && chatgptDeviceAttempt === attempt;
+}
+function cancelDeviceAttempt(attemptId?: string) {
+  const attempt = chatgptDeviceAttempt;
+  if (!attempt || (attemptId !== undefined && attempt.attemptId !== attemptId)) return;
+  attempt.cancelled = true;
+  attempt.controller.abort();
+  chatgptDeviceAttempt = null;
+}
+
+async function finishChatGptSignIn(tokens: ChatGptTokens, pinnedFile?: string, attempt?: DeviceAttempt) {
+  function checkAttempt() {
+    if (attempt && !currentDeviceAttempt(attempt)) throw new Error(DEVICE_CANCELLED);
+  }
+  checkAttempt();
+  const { env, stateDir, authFile: currentFile } = chatgptHouseSettings();
+  const authFile = pinnedFile || currentFile;
+  const model = env.BRAIN_GPT_MODEL?.trim() || DEFAULT_CHATGPT_MODEL;
+  const probe = await probeChatGpt(tokens, model, { signal: attempt?.controller.signal });
+  checkAttempt();
+  if (!probe.ok && !(tokens.client_id && !tokens.plan_usage_enabled)) return { status: 424, detail: probe.detail } as const;
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(authFile), { recursive: true, mode: 0o700 });
+  await withCredentialLock(authFile, () => {
+    // The attempt may have been cancelled while waiting for the credential lock.
+    checkAttempt();
+    return writePrivateJson(authFile, chatgptAuthData(tokens));
+  });
+  if (!probe.ok) return { status: 403, detail: probe.detail } as const;
+  const lines = gptHeadEnvLines(env, {
+    home: EMBERVY_HOME_DIR, authFile, model,
+    cacheKey: `embervy-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
+  });
+  if (lines.length) appendFileSync(BRAIN_ENV_FILES[0]!, `\n${lines.join("\n")}\n`, { mode: 0o600 });
+  return { status: 200, detail: probe.detail } as const;
+}
+
+app.post("/api/brain/chatgpt-signin/device/start", async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
+  const { env, authFile } = chatgptHouseSettings();
+  if (chatgptRoute(env.CHATGPT_ROUTE ?? process.env.CHATGPT_ROUTE) === "official") {
+    return c.json({ ok: false, error: "Device code sign-in is only available on the default ChatGPT route; use the sign-in link instead." }, 400);
+  }
+  cancelDeviceAttempt();
+  const attempt: DeviceAttempt = {
+    attemptId: crypto.randomUUID(), authFile, controller: new AbortController(),
+    cancelled: false, consumed: false, polling: false,
+  };
+  chatgptDeviceAttempt = attempt;
+  try {
+    attempt.code = await startChatGptDeviceSignIn({ signal: attempt.controller.signal });
+    if (!currentDeviceAttempt(attempt)) return c.json({ ok: false, error: DEVICE_CANCELLED }, 409);
+    const { verificationUrl, userCode, intervalSec, expiresAt } = attempt.code;
+    return c.json({ ok: true, attemptId: attempt.attemptId, verificationUrl, userCode, intervalSec, expiresInSec: Math.ceil((expiresAt - Date.now()) / 1000) });
+  } catch (error) {
+    if (!currentDeviceAttempt(attempt)) return c.json({ ok: false, error: DEVICE_CANCELLED }, 409);
+    cancelDeviceAttempt(attempt.attemptId);
+    return c.json({ ok: false, error: error instanceof Error && error.message === DEVICE_UNAVAILABLE ? DEVICE_UNAVAILABLE
+      : "Could not request a device code. Try again or use the redirect link instead." }, 502);
+  }
+});
+app.post("/api/brain/chatgpt-signin/device/cancel", async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
+  const text = await c.req.text();
+  let body;
+  try { body = text ? JSON.parse(text) : {}; } catch { body = null; }
+  if (!body || typeof body !== "object" || Array.isArray(body) || (body.attemptId !== undefined && typeof body.attemptId !== "string")) {
+    return c.json({ ok: false, error: "Invalid device cancellation request." }, 400);
+  }
+  cancelDeviceAttempt(body.attemptId);
+  return c.json({ ok: true });
+});
+app.post("/api/brain/chatgpt-signin/device/poll", async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
+  const body = await c.req.json().catch(() => null);
+  const attempt = chatgptDeviceAttempt;
+  const cancelled = () => c.json({ ok: false, error: DEVICE_CANCELLED }, 409);
+  if (!attempt?.code || attempt.attemptId !== body?.attemptId || !currentDeviceAttempt(attempt)) return cancelled();
+  if (attempt.polling) return c.json({ ok: true, status: "pending" });
+  attempt.polling = true;
+  try {
+    const result = await pollChatGptDeviceSignIn(attempt.code, { signal: attempt.controller.signal });
+    if (!currentDeviceAttempt(attempt)) return cancelled();
+    if (result.status === "pending") return c.json({ ok: true, status: "pending" });
+    attempt.consumed = true;
+    if (result.status === "expired") return c.json({ ok: false, status: "expired", error: "Device code expired. Request a new code." }, 410);
+    const { status, detail } = await finishChatGptSignIn(result.tokens, attempt.authFile, attempt);
+    if (!currentDeviceAttempt(attempt)) return cancelled();
+    if (status !== 200) return c.json({ ok: false, error: detail }, status);
+    return c.json({ ok: true, status: "ok", detail });
+  } catch {
+    if (!currentDeviceAttempt(attempt)) return cancelled();
+    attempt.consumed = true;
+    return c.json({ ok: false, error: "Device sign-in failed. Request a new code or use the redirect link instead." }, 502);
+  } finally {
+    attempt.polling = false;
+    if (attempt.consumed && attempt === chatgptDeviceAttempt) chatgptDeviceAttempt = null;
+  }
+});
 app.post("/api/brain/chatgpt-signin/start", async (c) => {
   c.header("Cache-Control", "no-store");
   if (!BRAIN_HARNESS) return c.json({ error: "not brain" }, 404);
@@ -1794,24 +1921,11 @@ app.post("/api/brain/chatgpt-signin/code", async (c) => {
   const askedAt = chatgptAttempt!.at;
   try {
     const tokens = await exchangeChatGptCode(pasted, waiting);
-    const { env, stateDir, authFile: currentAuthFile } = chatgptHouseSettings();
-    const authFile = waiting.authFile || currentAuthFile;
-    const model = env.BRAIN_GPT_MODEL?.trim() || DEFAULT_CHATGPT_MODEL;
-    const probe = await probeChatGpt(tokens, model);
-    if (!probe.ok && !(tokens.client_id && !tokens.plan_usage_enabled)) return c.json({ error: probe.detail }, 424);
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    await withCredentialLock(authFile, () => writePrivateText(authFile, chatgptAuthJson(tokens)));
-    if (!probe.ok) {
-      chatgptAttempt = null;
-      return c.json({ error: probe.detail, signed_in: true, plan_usage_enabled: false }, 403);
-    }
-    const lines = gptHeadEnvLines(env, {
-      home: EMBERVY_HOME_DIR, authFile, model,
-      cacheKey: `embervy-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
-    });
-    if (lines.length) appendFileSync(BRAIN_ENV_FILES[0]!, `${lines.join("\n")}\n`);
+    const { status, detail } = await finishChatGptSignIn(tokens, waiting.authFile);
+    if (status === 424) return c.json({ error: detail }, 424);
     chatgptAttempt = null;
-    return c.json({ ok: true, detail: probe.detail });
+    if (status === 403) return c.json({ error: detail, signed_in: true, plan_usage_enabled: false }, 403);
+    return c.json({ ok: true, detail });
   } catch (error) {
     // How long ago the link was asked for tells a stale code from a refused one.
     const minutes = Math.round((Date.now() - askedAt) / 60_000);
@@ -2079,10 +2193,12 @@ function visibleMessages() {
     .map((m) => sanitizeMessageForClient({ ...m, role: m.source === "email" ? "email" : "user" }));
   const outbox = outboxHistory.read().map((m) => {
     if (m.type === "voice" && !m.audio_url && m.id && isSafeMessageId(m.id)) {
-      const mp3 = `/api/images/${m.id}.mp3`;
-      const mp3Path = join(IMAGES_DIR, `${m.id}.mp3`);
-      if (existsSync(mp3Path)) {
-        m.audio_url = mp3;
+      for (const ext of ["mp3", "wav"]) {
+        const filename = `${m.id}.${ext}`;
+        if (existsSync(join(IMAGES_DIR, filename))) {
+          m.audio_url = `/api/images/${filename}`;
+          break;
+        }
       }
     }
     return sanitizeMessageForClient({ ...m, role: "assistant" });
@@ -2428,6 +2544,7 @@ app.get("/api/images/:filename", async (c) => {
     if (!servedInline(filename)) return new Response(file, { headers: { ...headers, ...DOWNLOAD_HEADERS } });
     const ext = filename.slice(filename.lastIndexOf(".") + 1).toLowerCase();
     if (filename.endsWith(".mp3")) headers["Content-Type"] = "audio/mpeg";
+    else if (filename.endsWith(".wav")) headers["Content-Type"] = "audio/wav";
     else if (filename.endsWith(".webm")) headers["Content-Type"] = "audio/webm";
     else if (filename.endsWith(".pdf")) headers["Content-Type"] = "application/pdf";
     else if (RAW_TEXT_TYPES[ext]) headers["Content-Type"] = RAW_TEXT_TYPES[ext];
@@ -3269,22 +3386,8 @@ app.post("/api/brain/command", async (c) => {
 // with the API key, at another path.
 const VOICE_ID_RE = /^[A-Za-z0-9]{1,64}$/;
 
-app.post("/api/tts", async (c) => {
-  const body = await c.req.json().catch(() => null);
-  if (!body || typeof body !== "object") return c.json({ error: "JSON body required" }, 400);
-  // Checked before anything else, the key included: a refused id never
-  // depends on how the server is configured.
-  const askedVoice = body.voice_id;
-  if (askedVoice !== undefined && askedVoice !== null && askedVoice !== "" && !(typeof askedVoice === "string" && VOICE_ID_RE.test(askedVoice))) {
-    return c.json({ error: "voice_id: letters and digits only, at most 64" }, 400);
-  }
-  if (!ELEVENLABS_KEY) return c.json({ error: "no API key" }, 500);
-
-  const text = typeof body.text === "string" ? body.text.trim() : "";
-  const voiceId = askedVoice || process.env.ELEVENLABS_VOICE_ID || "onwK4e9ZLuTAKqWW03F9";
-  if (!text) return c.json({ error: "text required" }, 400);
-
-  const cleanText = text
+function cleanSpeechText(text: string) {
+  return text
     .replace(/!\[.*?\]\(.*?\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/```[\s\S]*?```/g, "")
@@ -3293,32 +3396,63 @@ app.post("/api/tts", async (c) => {
     .replace(/\*([^*]+)\*/g, "$1")
     .replace(/#+\s/g, "")
     .trim();
+}
 
-  if (!cleanText) return c.json({ error: "no speakable text" }, 400);
-
-  try {
+async function requestElevenLabs(cleanText: string, askedVoice?: string) {
+  const voiceId = askedVoice || process.env.ELEVENLABS_VOICE_ID || "onwK4e9ZLuTAKqWW03F9";
+  const frames: Buffer[] = [];
+  const signal = AbortSignal.timeout(110_000);
+  for (const text of chunkSpeechText(cleanText, 4800)) {
     const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-      method: "POST",
-      headers: {
-        "xi-api-key": ELEVENLABS_KEY,
-        "Content-Type": "application/json",
-      },
+      method: "POST", signal,
+      headers: { "xi-api-key": ELEVENLABS_KEY, "Content-Type": "application/json" },
       body: JSON.stringify({
-        text: cleanText.slice(0, 5000),
-        model_id: "eleven_v3",
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.75,
-        },
+        text, model_id: "eleven_v3",
+        voice_settings: { stability: 0.5, similarity_boost: 0.75 },
       }),
     });
-
     if (!res.ok) {
-      const err = await res.text();
-      return c.json({ error: `11Labs: ${res.status} ${err}` }, 500);
+      await res.body?.cancel();
+      throw new Error(`ElevenLabs: HTTP ${res.status}`);
     }
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (!audio.length) throw new Error("ElevenLabs: empty audio");
+    frames.push(audio);
+  }
+  return Buffer.concat(frames);
+}
 
-    return new Response(res.body, {
+app.post("/api/tts", async (c) => {
+  if (VOICE_ENGINE instanceof Error) return c.json({ error: VOICE_ENGINE.message }, 500);
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object") return c.json({ error: "JSON body required" }, 400);
+  // Check the requested voice before the key, regardless of provider.
+  const askedVoice = body.voice_id;
+  const voicePattern = VOICE_ENGINE === "gemini" ? GEMINI_VOICE_ID_RE : VOICE_ID_RE;
+  if (askedVoice !== undefined && askedVoice !== null && askedVoice !== "" && !(typeof askedVoice === "string" && voicePattern.test(askedVoice))) {
+    return c.json({ error: VOICE_ENGINE === "gemini"
+      ? "voice_id: letters, digits, underscores and hyphens only, at most 64"
+      : "voice_id: letters and digits only, at most 64" }, 400);
+  }
+  if (VOICE_ENGINE === "gemini") {
+    if (!geminiOptions.apiKey) return c.json({ error: "no Gemini API key" }, 500);
+  } else if (!ELEVENLABS_KEY) return c.json({ error: "no API key" }, 500);
+
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) return c.json({ error: "text required" }, 400);
+  const cleanText = cleanSpeechText(text);
+  if (!cleanText) return c.json({ error: "no speakable text" }, 400);
+
+  if (VOICE_ENGINE === "gemini") {
+    const register = typeof body.register === "string" ? body.register : "normal";
+    const result = await synthesizeGemini(cleanText, register, { ...geminiOptions, voice: askedVoice || geminiOptions.voice });
+    if (!result.ok) return c.json({ error: result.error }, result.error === "no speakable text" ? 400 : 500);
+    return new Response(result.wav, { headers: { "Content-Type": "audio/wav", "Cache-Control": "public, max-age=3600" } });
+  }
+
+  try {
+    const audio = await requestElevenLabs(cleanText, askedVoice);
+    return new Response(audio, {
       headers: {
         "Content-Type": "audio/mpeg",
         "Cache-Control": "public, max-age=3600",
@@ -3330,7 +3464,8 @@ app.post("/api/tts", async (c) => {
 });
 
 app.post("/api/internal/voice-broadcast", async (c) => {
-  const { text, id: msgId, reply_to: replyId } = await c.req.json();
+  if (VOICE_ENGINE instanceof Error) return c.json({ error: VOICE_ENGINE.message }, 500);
+  const { text, id: msgId, reply_to: replyId, register } = await c.req.json();
   const replyTo = replyId === undefined ? undefined : replyQuoteFromId(replyId, readInboxEntries(true), readNewOutboxEntries(undefined, true));
   if (!text) return c.json({ error: "text required" }, 400);
   // The id names the audio file and the stored message, so it follows the
@@ -3339,49 +3474,33 @@ app.post("/api/internal/voice-broadcast", async (c) => {
   if (msgId !== undefined && msgId !== null && msgId !== "" && !isSafeMessageId(msgId)) {
     return c.json({ ok: false, error: "id: letters, digits and . _ : - only, at most 64" }, 400);
   }
-  if (!ELEVENLABS_KEY) return c.json({ error: "no 11Labs key" }, 500);
+  if (VOICE_ENGINE === "gemini") {
+    if (!geminiOptions.apiKey) return c.json({ error: "no Gemini API key" }, 500);
+    if (typeof text !== "string") return c.json({ error: "text required" }, 400);
+  } else if (!ELEVENLABS_KEY) return c.json({ error: "no 11Labs key" }, 500);
 
-  const voiceId = process.env.ELEVENLABS_VOICE_ID || "onwK4e9ZLuTAKqWW03F9";
-
-  const cleanText = text
-    .replace(/!\[.*?\]\(.*?\)/g, "")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/`[^`]+`/g, "")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/#+\s/g, "")
-    .trim();
-
+  const cleanText = cleanSpeechText(text);
   if (!cleanText) return c.json({ error: "no speakable text" }, 400);
 
   try {
-    const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-      method: "POST",
-      headers: {
-        "xi-api-key": ELEVENLABS_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        text: cleanText.slice(0, 5000),
-        model_id: "eleven_v3",
-        voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-      }),
-    });
-
-    if (!ttsRes.ok) {
-      const err = await ttsRes.text();
-      return c.json({ error: `11Labs: ${ttsRes.status} ${err}` }, 500);
+    let audio: Buffer;
+    let duration: number;
+    let extension: string;
+    if (VOICE_ENGINE === "gemini") {
+      const result = await synthesizeGemini(cleanText, typeof register === "string" ? register : "normal", geminiOptions);
+      if (!result.ok) return c.json({ error: result.error }, result.error === "no speakable text" ? 400 : 500);
+      audio = result.wav;
+      duration = result.duration;
+      extension = "wav";
+    } else {
+      audio = await requestElevenLabs(cleanText);
+      const words = cleanText.split(/\s+/).length;
+      duration = Math.max(1, Math.round(words / 2.5));
+      extension = "mp3";
     }
-
     const id = msgId ? String(msgId) : generateId();
-    const filename = `${id}.mp3`;
-    const filepath = join(IMAGES_DIR, filename);
-    const audioBuffer = await ttsRes.arrayBuffer();
-    writeFileSync(filepath, Buffer.from(audioBuffer));
-
-    const words = cleanText.split(/\s+/).length;
-    const duration = Math.max(1, Math.round(words / 2.5));
+    const filename = `${id}.${extension}`;
+    writeFileSync(join(IMAGES_DIR, filename), audio);
 
     const msg = {
       id,
@@ -3636,9 +3755,13 @@ const server = Bun.serve({
     // An online doctor run can take longer than Bun's 10 s idle timeout (the
     // claude -p canary alone), which would cut the answer to the doctor button.
     if (url.pathname === "/api/internal/doctor") server.timeout(req, 120);
+    // Both providers may need several sequential requests for one voice message.
+    if (url.pathname === "/api/tts" || url.pathname === "/api/internal/voice-broadcast") server.timeout(req, 120);
     // The peer's bounded wait must finish before Bun closes the internal request.
     if (PEERS.length && url.pathname === "/api/internal/peer/send") server.timeout(req, 30);
     if (url.pathname.startsWith("/api/brain/claude-signin/")) server.timeout(req, 120);
+    // A device check and exchange can each take 10 seconds before the 20-second probe.
+    if (url.pathname.startsWith("/api/brain/chatgpt-signin/")) server.timeout(req, 50);
     if (url.pathname.startsWith("/api/brain/agy-signin/")) server.timeout(req, 180);
     // Let the 10 s provider deadline return its safe error before HTTP idles out.
     if (url.pathname.startsWith("/api/brain/key-setup/")) server.timeout(req, 20);

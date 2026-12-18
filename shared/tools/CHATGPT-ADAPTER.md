@@ -119,6 +119,7 @@ bun shared/tools/chatgpt-oauth-adapter.ts
 | `ADAPTER_EFFORT` | unset | Reasoning effort: `low`, `medium`, `high`, `xhigh`. The adapter's value wins over whatever the client displays. |
 | `ADAPTER_CACHE_KEY` | `embervy-<model>` | Stable cache key and session seed. **Give every agent its own.** |
 | `ADAPTER_REASONING_REPLAY` | on | `0` disables replay of encrypted reasoning items (see below). |
+| `ADAPTER_SYSTEM_PLACEMENT` | `instructions` | Where the system text travels: `instructions` or `developer` (case does not matter; any other value logs a warning and uses `instructions`). `developer` sends it as one leading developer message and keeps `instructions` to a one-line pointer; empty system text gets no such message. On the Astra line the backend does not serve `instructions` from the prompt cache; measured on 17 December 2026 with a fixed 33.8k-token system text and 17 tool definitions on `gpt-6.3-astra`, the second request cached 5,157 of 39,022 input tokens with `instructions` and, in a separate run, 38,915 of 38,958 with `developer`. `gpt-6.2-astra` behaved the same without tools; `gpt-5.6-sol` and `gpt-6.1-sol` cached both forms. Not yet run in a lived-in house. Things to know: the value is read when the adapter starts, so a change takes effect with the next adapter start (under Brain: choose the head again), and `/health` shows the running value as `system_placement`. With `developer`, a client that changes its system text mid-conversation rewrites the first input item, which shows in the cache diagnostics as `HISTORY-REWRITTEN at #0` instead of `INSTRUCTIONS-CHANGED` and costs the cached prefix. |
 | `ADAPTER_WEB_SEARCH` | off | `1` gives Front A the backend's built-in web search. Front B needs no switch. |
 
 Done-gate: `curl -s localhost:3041/health` answers `{"ok":true,…}`.
@@ -287,7 +288,7 @@ things decide whether the cache holds in an agentic tool loop:
    body.* With only `prompt_cache_key`, byte-identical prefixes bounced
    between 0 % and 90 % cached from one call to the next. The adapter
    therefore sends a stable `session_id` / `conversation_id` per
-   conversation. After that change: 94–100 % cached on consecutive calls.
+   conversation. After that change: 94–100 % cached on consecutive calls on the 5.6 / 6.1 models (on the Astra line, see `ADAPTER_SYSTEM_PLACEMENT` above: the backend does not cache the `instructions` field by default).
 2. *Reasoning models want their own reasoning items back.* The adapter
    requests `reasoning.encrypted_content`, keeps the items in memory and
    re-inserts them before the matching tool call or assistant message.

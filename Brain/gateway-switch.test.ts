@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifyReplyOrNote, firstTurnItem, gatewayPlan, gatewayRoomReply, isRoomTurn, isScheduledTurn, migrateReplyGateway, pipeTurnSpeech, replyClassifierConfig, replyGatewayOffPath, settleTurnSpeech } from "./brain";
+import {
+  classifyReplyOrNote, firstTurnItem, gatewayPlan, gatewayRoomReply, historyFromConversationLog, historyToMarkdown,
+  isHousePrompt, isRoomTurn, isScheduledTurn, joinLateAppMessages, migrateReplyGateway, pipeTurnSpeech,
+  replyClassifierConfig, replyClassifierSnippet, replyGatewayOffPath, settleTurnSpeech, takeTurnItem,
+} from "./brain";
 import { ALIASES } from "./aliases";
 import { CLI_NO_OUTPUT_PROMPT, isCliNoOutputPrompt, PipeVisibleContext, TurnAccumulator } from "./claude-pipe";
 
@@ -13,6 +17,50 @@ function temporary(run: (dir: string) => void): void {
 
 const roomPrompt = '<channel source="app" kind="room" room="work">\nQuestion\n</channel>';
 const prose = { replied: false, prose: "Answer", missing: ["Missing reply"] };
+
+test("classifier snippets keep complete code points within the UTF-8 budget", () => {
+  for (const text of ["short message", "a".repeat(1600), "é".repeat(800)]) expect(replyClassifierSnippet(text)).toBe(text);
+  for (const text of ["é".repeat(1600), "€".repeat(800), "🔥".repeat(500), `a${"🔥".repeat(500)}b`]) {
+    const snippet = replyClassifierSnippet(text);
+    expect(Buffer.byteLength(snippet, "utf8")).toBeLessThanOrEqual(1600);
+    expect(Buffer.from(snippet, "utf8").toString("utf8")).toBe(snippet);
+    expect(snippet).not.toContain("\uFFFD");
+    const parts = snippet.split("\n[…]\n");
+    expect(parts).toHaveLength(2);
+    expect(parts.every(part => part.length > 0)).toBe(true);
+    expect(text.startsWith(parts[0]) && text.endsWith(parts[1])).toBe(true);
+  }
+});
+
+test("app batches do not merge a person's message with a scheduled prompt", () => {
+  const human = { source: "app", kind: "user", text: "[gateway:silent] quoted example" } as const;
+  const scheduled = { ...human, selfKind: "scheduled", text: "house prompt" } as const;
+  for (const [first, next] of [[human, scheduled], [scheduled, human]] as const) {
+    const queue = [first, next];
+    expect(takeTurnItem(queue)).toEqual(first);
+    expect(joinLateAppMessages(queue, first.text, first).items).toEqual([]);
+    expect(queue).toEqual([next]);
+  }
+});
+
+test("both archives preserve human quotations after log recovery but omit house prompts and bridge context", () => {
+  const quotes = ["[bridge — test]", "[gateway:silent] Beispiel"];
+  const records = [
+    ...quotes.map(content => ({ role: "user", content, human_input: true })),
+    { role: "user", content: "synthetic instruction", internal_input: true },
+    { role: "user", content: "[gateway:silent] legacy nudge" },
+    { role: "user", content: "[bridge — prior session context]" },
+    { role: "user", content: '<channel kind="scheduled">scheduled prompt</channel>' },
+  ];
+  const history = historyFromConversationLog(records.map(record => JSON.stringify(record)).join("\n"));
+  expect(isHousePrompt(history[1], quotes[1])).toBe(false);
+  expect(isHousePrompt(history[2], "synthetic instruction")).toBe(true);
+  for (const style of ["brain", "house"] as const) {
+    const output = historyToMarkdown(history, { name: "Session_37", date: "2026-03-05" }, style);
+    for (const quote of quotes) expect(output).toContain(quote);
+    for (const record of records.slice(2)) expect(output).not.toContain(record.content);
+  }
+});
 
 describe("live reply gateway", () => {
   test("only the default classifier endpoint inherits the shared key", async () => {

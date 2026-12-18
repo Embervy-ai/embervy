@@ -141,6 +141,21 @@ test("facts record contains capability booleans and no credential values", () =>
   expect(text.includes("fixture-secret")).toBe(false);
 });
 
+test("Voice replies capability recognises Gemini TTS and never leaks GEMINI_API_KEY", () => {
+  const geminiOn = house("brain", "VOICE_ENGINE=gemini\nGEMINI_API_KEY=fixture-gemini-secret");
+  expect(state(render(geminiOn), "Voice replies")).toBe("on");
+  expect(run(geminiOn, "--write").exitCode).toBe(0);
+  const factsText = readFileSync(join(geminiOn, "state/house-docs-facts.json"), "utf8");
+  const record = JSON.parse(factsText);
+  expect(record.capabilities["Voice replies"]).toBe(true);
+  expect(record.credentials.GEMINI_API_KEY).toBe(true);
+  expect(factsText.includes("fixture-gemini-secret")).toBe(false);
+  const geminiMissingKey = house("brain", "VOICE_ENGINE=gemini\nELEVENLABS_API_KEY=unused");
+  expect(state(render(geminiMissingKey), "Voice replies")).toBe("off");
+  const unknownEngine = house("brain", "VOICE_ENGINE=unknown\nELEVENLABS_API_KEY=unused");
+  expect(state(render(unknownEngine), "Voice replies")).toBe("off");
+});
+
 test("capabilities destination cannot escape the house through a symlink", () => {
   const home = house();
   const outside = join(temp, "outside.md");

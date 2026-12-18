@@ -1,4 +1,4 @@
-// Signs in to a ChatGPT subscription using PKCE and a pasted callback URL.
+// Signs in to a ChatGPT subscription using a device code or a pasted PKCE callback URL.
 // No local callback listener runs; the browser's failed redirect still carries the authorization code.
 
 import { readFileSync } from "node:fs";
@@ -170,7 +170,10 @@ export async function exchangeChatGptCode(pasted: string, attempt: ChatGptSignIn
     body: tokenRequestBody(code, attempt),
   });
   if (!res.ok) throw new Error(tokenExchangeError(res.status, await res.text()));
-  const t = (await res.json()) as any;
+  return codexTokens(await res.json());
+}
+
+function codexTokens(t: any): ChatGptTokens {
   if (!t.access_token || !t.refresh_token) throw new Error("token exchange answered without access/refresh token");
   const claims = t.id_token ? jwtClaims(t.id_token) : {};
   const auth = claims["https://api.openai.com/auth"] ?? {};
@@ -180,6 +183,73 @@ export async function exchangeChatGptCode(pasted: string, attempt: ChatGptSignIn
 }
 
 const ISSUER = "https://auth.openai.com";
+export const DEVICE_VERIFY_URL = `${ISSUER}/codex/device`;
+export const DEVICE_CALLBACK_URI = `${ISSUER}/deviceauth/callback`;
+export const DEVICE_UNAVAILABLE = "Device code sign-in is not available on this server; use the redirect link instead.";
+
+export interface ChatGptDeviceSignInAttempt {
+  deviceAuthId: string;
+  userCode: string;
+  verificationUrl: string;
+  intervalSec: number;
+  expiresAt: number;
+}
+interface DeviceOptions {
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
+  issuer?: string;
+  signal?: AbortSignal;
+}
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number) {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+function devicePost(opts: DeviceOptions, path: string, data: Record<string, string> | URLSearchParams) {
+  opts.signal?.throwIfAborted();
+  const form = data instanceof URLSearchParams;
+  return (opts.fetch ?? fetch)(`${(opts.issuer ?? ISSUER).replace(/\/+$/, "")}${path}`, {
+    method: "POST", redirect: "error", signal: withTimeout(opts.signal, 10_000),
+    headers: { "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json" },
+    body: form ? data.toString() : JSON.stringify(data),
+  });
+}
+function deviceField(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new Error("Invalid device sign-in response");
+  return value.trim();
+}
+export async function startChatGptDeviceSignIn(opts: DeviceOptions = {}): Promise<ChatGptDeviceSignInAttempt> {
+  const res = await devicePost(opts, "/api/accounts/deviceauth/usercode", { client_id: OAUTH_CLIENT_ID });
+  if (res.status === 404) throw new Error(DEVICE_UNAVAILABLE);
+  if (res.status !== 200) throw new Error(`Device code request failed: HTTP ${res.status}`);
+  const data = await res.json() as Record<string, unknown>;
+  const raw = data.interval;
+  const interval = typeof raw === "string" && raw.trim() ? Number(raw) : typeof raw === "number" ? raw : 5;
+  return {
+    deviceAuthId: deviceField(data.device_auth_id), userCode: deviceField(data.user_code ?? data.usercode),
+    verificationUrl: DEVICE_VERIFY_URL, expiresAt: Date.now() + 15 * 60_000,
+    intervalSec: Number.isFinite(interval) ? Math.min(30, Math.max(1, interval)) : 5,
+  };
+}
+
+// One check only. Callers schedule subsequent checks and serialize the one-time exchange.
+export async function pollChatGptDeviceSignIn(attempt: ChatGptDeviceSignInAttempt, opts: DeviceOptions = {}): Promise<
+  { status: "expired" } | { status: "pending" } | { status: "ok"; tokens: ChatGptTokens }
+> {
+  if (Date.now() >= attempt.expiresAt) return { status: "expired" };
+  const res = await devicePost(opts, "/api/accounts/deviceauth/token", {
+    device_auth_id: attempt.deviceAuthId, user_code: attempt.userCode,
+  });
+  if (res.status === 403 || res.status === 404) return { status: "pending" };
+  if (res.status !== 200) throw new Error(`Device code check failed: HTTP ${res.status}`);
+  const data = await res.json() as Record<string, unknown>;
+  deviceField(data.code_challenge);
+  const token = await devicePost(opts, "/oauth/token", new URLSearchParams({
+    grant_type: "authorization_code", code: deviceField(data.authorization_code), redirect_uri: DEVICE_CALLBACK_URI,
+    client_id: OAUTH_CLIENT_ID, code_verifier: deviceField(data.code_verifier),
+  }));
+  if (token.status !== 200) throw new Error(`Device token exchange failed: HTTP ${token.status}`);
+  return { status: "ok", tokens: codexTokens(await token.json()) };
+}
+
 const DISCOVERY = `${ISSUER}/.well-known/openid-configuration`;
 const JWKS = `${ISSUER}/.well-known/jwks.json`;
 let keyCache: { keys: any[]; until: number } | undefined;
@@ -258,8 +328,8 @@ async function exchangeOfficialCode(pasted: string, attempt: ChatGptSignInAttemp
     saved_at: new Date().toISOString(), plan_usage_enabled: planEnabled };
 }
 
-export async function chatgptModels(accessToken: string): Promise<Array<{ slug: string; display_name: string }>> {
-  const res = await fetch(`${OFFICIAL_RESOURCE}/models`, { headers: { Authorization: `Bearer ${accessToken}` }, redirect: "error", signal: AbortSignal.timeout(30_000) });
+export async function chatgptModels(accessToken: string, signal = AbortSignal.timeout(30_000)): Promise<Array<{ slug: string; display_name: string }>> {
+  const res = await fetch(`${OFFICIAL_RESOURCE}/models`, { headers: { Authorization: `Bearer ${accessToken}` }, redirect: "error", signal });
   if (!res.ok) throw new ChatGptRouteError(res.status, "model_catalog_unavailable");
   const data: any = await res.json();
   if (!Array.isArray(data.models)) throw new Error("Invalid ChatGPT model catalog");
@@ -294,13 +364,38 @@ export function officialRouteError(status: number, body: any, requestId?: string
   error.upstream = shape(body);
   return error;
 }
-export async function readOfficialResponse(res: Response): Promise<any> {
-  const requestId = res.headers.get("x-request-id") ?? res.headers.get("openai-request-id") ?? undefined;
-  if (!res.ok) throw officialRouteError(res.status, await res.json().catch(() => null), requestId);
+async function* responseLines(res: Response, signal?: AbortSignal) {
   if (!res.body) throw new ChatGptRouteError(502, "stream_missing");
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "", data: string[] = [];
+  // Cancel pending reads even for streams that do not follow the fetch signal.
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  let buffer = "";
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      buffer += decoder.decode(value, { stream: !done });
+      let index: number;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        yield buffer.slice(0, index).replace(/\r$/, "");
+        buffer = buffer.slice(index + 1);
+      }
+      if (done) return;
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
+export async function readOfficialResponse(res: Response, signal?: AbortSignal): Promise<any> {
+  const requestId = res.headers.get("x-request-id") ?? res.headers.get("openai-request-id") ?? undefined;
+  if (!res.ok) throw officialRouteError(res.status, await res.json().catch(() => null), requestId);
+  let data: string[] = [];
   const items = new Map<number, any>();
   function event(): any {
     if (!data.length) return;
@@ -316,40 +411,41 @@ export async function readOfficialResponse(res: Response): Promise<any> {
       return { ...e.response, output: items.size ? [...items.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item) : e.response.output ?? [] };
     }
   }
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done });
-      let index: number;
-      while ((index = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, index).replace(/\r$/, ""); buffer = buffer.slice(index + 1);
-        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-        else if (!line) { const completed = event(); if (completed) return completed; }
-      }
-      if (done) break;
-    }
-    throw new ChatGptRouteError(502, "stream_interrupted", undefined, requestId);
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  for await (const line of responseLines(res, signal)) {
+    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    else if (!line) { const completed = event(); if (completed) return completed; }
+  }
+  throw new ChatGptRouteError(502, "stream_interrupted", undefined, requestId);
 }
 
 // A valid login may lack access to the chosen model, so probe that model before accepting the setup.
-export async function probeChatGpt(tokens: ChatGptTokens, model = DEFAULT_CHATGPT_MODEL): Promise<{ ok: boolean; detail: string }> {
-  if (tokens.client_id) {
-    if (!tokens.scopes?.includes("chatgpt.tokens.use.direct")) return { ok: false, detail: "Signed in, but ChatGPT plan usage is disabled; authorize plan usage before inference" };
-    try {
-      const models = await chatgptModels(tokens.access_token);
+export async function probeChatGpt(tokens: ChatGptTokens, model = DEFAULT_CHATGPT_MODEL,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<{ ok: boolean; detail: string }> {
+  const signal = withTimeout(options.signal, options.timeoutMs ?? 20_000);
+  try {
+    signal.throwIfAborted();
+    if (tokens.client_id) {
+      if (!tokens.scopes?.includes("chatgpt.tokens.use.direct")) return { ok: false, detail: "Signed in, but ChatGPT plan usage is disabled; authorize plan usage before inference" };
+      const models = await chatgptModels(tokens.access_token, signal);
       if (!models.some(m => m.slug === model)) return { ok: false, detail: "The selected model is not in this account's visible ChatGPT model catalog" };
       const res = await fetch(OFFICIAL_RESPONSES, {
         method: "POST", headers: { Authorization: `Bearer ${tokens.access_token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ model, instructions: "Reply with the single word: ok", input: [{ role: "user", content: "ok?" }], store: false, stream: true }),
-        redirect: "error",
+        redirect: "error", signal,
       });
-      await readOfficialResponse(res);
+      await readOfficialResponse(res, signal);
       return { ok: true, detail: `ChatGPT subscription answers (${model}, official route)` };
-    } catch (error) { return { ok: false, detail: error instanceof ChatGptRouteError ? error.message : "ChatGPT official probe failed" }; }
+    }
+    return await probeCodex(tokens, model, signal);
+  } catch (error) {
+    if (signal.aborted) return { ok: false, detail: options.signal?.aborted ? "ChatGPT probe cancelled" : "ChatGPT probe timed out" };
+    return { ok: false, detail: error instanceof ChatGptRouteError ? error.message : "ChatGPT probe failed" };
   }
+}
+
+async function probeCodex(tokens: ChatGptTokens, model: string, signal: AbortSignal) {
   const res = await fetch(BACKEND, {
-    method: "POST",
+    method: "POST", signal,
     headers: {
       Authorization: `Bearer ${tokens.access_token}`,
       "chatgpt-account-id": tokens.account_id,
@@ -367,23 +463,27 @@ export async function probeChatGpt(tokens: ChatGptTokens, model = DEFAULT_CHATGP
       reasoning: { effort: "low" },
     }),
   });
-  if (!res.ok) return { ok: false, detail: `subscription backend HTTP ${res.status}` };
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    return { ok: false, detail: `subscription backend HTTP ${res.status}` };
+  }
   // HTTP success alone does not prove generation succeeded; the stream must confirm completion.
-  const reader = res.body!.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    if (buf.includes("response.completed")) return { ok: true, detail: `ChatGPT subscription answers (${model})` };
-    if (buf.includes("response.failed")) return { ok: false, detail: "backend refused the probe" };
+  for await (const line of responseLines(res, signal)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    const parsed = JSON.parse(data);
+    if (parsed?.type === "response.completed") return { ok: true, detail: `ChatGPT subscription answers (${model})` };
+    if (parsed?.type === "response.failed" || parsed?.type === "error") return { ok: false, detail: "backend refused the probe" };
   }
   return { ok: false, detail: "probe stream ended without completion" };
 }
 
+export function chatgptAuthData(tokens: ChatGptTokens, now = new Date()) {
+  return { auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens, last_refresh: now.toISOString() };
+}
 export function chatgptAuthJson(tokens: ChatGptTokens, now = new Date()): string {
-  return JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens, last_refresh: now.toISOString() }, null, 2);
+  return JSON.stringify(chatgptAuthData(tokens, now), null, 2);
 }
 
 export const GPT_HEAD_ENV_KEYS = [

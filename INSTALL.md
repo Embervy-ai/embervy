@@ -598,7 +598,7 @@ export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
 export EDITOR="${EDITOR:-nano}"
 bun --version
 
-# Only if using the Claude Code harness, a claude pipe head, or header enrichment:
+# Only for the CLI harness or a pipe head that uses the same binary:
 # Anthropic's native installer, no Node or npm needed; it puts `claude` in ~/.local/bin.
 # curl -fsSL https://claude.ai/install.sh | bash
 
@@ -737,7 +737,7 @@ Brain adds a separate local control token in step 6b.
   Generate with `bunx web-push generate-vapid-keys`. Skip if you don't
   need browser push notifications.
 - An own mail address for the agent is an Embervy Quickstart add-on that sets `EMAIL_SENDER_URL`, `EMAIL_SENDER_AUTH` and `EMAIL_WORKER_TOKEN` itself; leave them empty otherwise.
-- `ELEVENLABS_API_KEY` — TTS for `voice_reply`. Skip for text-only.
+- Voice replies and text-to-speech use ElevenLabs by default (`ELEVENLABS_API_KEY`). For Gemini 3.8 Flash TTS instead, set `VOICE_ENGINE=gemini` and `GEMINI_API_KEY`. Skip both for text-only.
 - `ALLOWED_IMAGE_EXTS` / `MAX_IMAGE_BYTES` — which files the app takes as
   uploads and the agent can send back with `send_file`. The default is images,
   PDF, text, CSV and Office files up to 20 MB; SVG stays off unless you add it.
@@ -795,7 +795,10 @@ Brain adds a separate local control token in step 6b.
   `Claude/.claude/skills/browser/SKILL.md` — copy it to
   `.claude/skills/browser/SKILL.md` in the directory Claude Code runs in
   (the installer does both). Costs about 500 MB RAM while the browser runs
-  (it starts on first use) and about 600 MB disk. Details:
+  (it starts on first use) and about 600 MB disk. The web renderer passes
+  browser settings, not general app credentials. Use `BROWSE_IDLE_MINUTES`
+  and `BROWSE_MAX_MB` for the daemon limits, and `EMBERVY_BROWSER_PROFILE`
+  and `EMBERVY_BROWSER_PORT` for profile and port overrides. Details:
   `shared/tools/browser/README.md`.
 
 Generate the session secret with `openssl rand -base64 48` (the server
@@ -2319,8 +2322,10 @@ chmod +x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh"
 Under Brain, the helper delegates to `shared/scripts/enrich-header-head.ts`
 and calls whichever head is currently active (`claude`, `gpt`, `kimi`, `glm`,
 `grok`, `api`, or local `agy` over ACP) with no fallback to another provider.
-When the active head is `claude` (or on a Claude Code house without Brain), it
-runs the `claude` CLI with this house's `shared/subagents/auto-rag-header.md`
+Without Brain, the running Claude Code backend takes precedence over later
+changes in `.env`. Header enrichment uses the local adapter for `gpt` or the
+configured provider for `kimi`, `glm` or `minimax`, without falling back to
+`claude`. Only the `claude` backend runs the `claude` CLI with this house's `shared/subagents/auto-rag-header.md`
 as an inline agent definition, excludes user settings with
 `--setting-sources project,local`, and disables account connectors. On failure
 it says why and the full transcript still archives with placeholder header

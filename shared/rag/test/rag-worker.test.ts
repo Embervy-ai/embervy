@@ -269,6 +269,89 @@ describe("deletion regressions", () => {
     return worker.fetch(new Request("https://rag.test/upload", { method: "POST", headers: auth, body: form }), env);
   }
 
+  for (const failure of ["second embedding batch", "second chunk write"]) {
+    test(`a failed replacement preserves the previous archive: ${failure}`, async () => {
+      const worker = await load(), env = fakeEnv(), filename = "orchard.md";
+      const original = "The pear tree was planted in spring.";
+      await upload(worker, env, filename, original);
+      for (const dst of ["memory:42", "memory:43"]) {
+        const edge = { src: `${filename}_chunk_0`, dst, type: "CORRECTED_BY", confirmed: 1, note: "Old snapshot" };
+        expect((await worker.fetch(post("/edge", edge), env)).status).toBe(200);
+      }
+      const rows = (table: string) => env.FTS.db.query(`SELECT * FROM ${table}`).all();
+      const before = [rows("chunk_edges"), rows("chunks"), rows("files")];
+      const inventory = rows("chunk_map");
+      const objects = new Map(env.R2.objects), vectors = new Map(env.VECTORIZE.vectors);
+      let calls = 0;
+      if (failure === "second embedding batch") {
+        const run = env.AI.run.bind(env.AI);
+        env.AI.run = async (model, input) => {
+          if (++calls === 2) throw new Error("Embedding unavailable");
+          return run(model, input);
+        };
+      } else {
+        const put = env.R2.put.bind(env.R2);
+        env.R2.put = async (key, value) => {
+          if (key.startsWith("chunks/") && ++calls === 2) throw new Error("Chunk unavailable");
+          return put(key, value);
+        };
+      }
+      const response = await sendUpload(worker, env, filename, "Replacement plums. ".repeat(1000));
+      expect(response.status).toBe(500);
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(await (await worker.fetch(get(`/original?filename=${filename}`), env)).text()).toBe(original);
+      expect([rows("chunk_edges"), rows("chunks"), rows("files")]).toEqual(before);
+      const search = await worker.fetch(post("/search", { query: "pear", mode: "bm25" }), env);
+      expect((await search.json()).results).toMatchObject([{ filename, content: original }]);
+      if (failure === "second embedding batch") {
+        expect(rows("chunk_map")).toEqual(inventory);
+        expect(env.R2.objects).toEqual(objects);
+        expect(env.VECTORIZE.vectors).toEqual(vectors);
+      } else {
+        expect(rows("chunk_map").length).toBeGreaterThan(20);
+      }
+    });
+  }
+
+  for (const phase of ["embedding", "chunk", "original"]) {
+    test(`a completed delete fences an upload paused during ${phase}`, async () => {
+      const worker = await load(), env = fakeEnv(), filename = "orchard.md";
+      const paused = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+      const pause = async () => { paused.resolve(); await resume.promise; };
+      const run = env.AI.run.bind(env.AI), put = env.R2.put.bind(env.R2);
+      const upsert = env.VECTORIZE.upsert.bind(env.VECTORIZE);
+      const writes: string[] = [];
+      env.AI.run = async (model, input) => {
+        if (phase === "embedding") await pause();
+        return run(model, input);
+      };
+      env.VECTORIZE.upsert = async vectors => { writes.push("vectors"); return upsert(vectors); };
+      env.R2.put = async (key, value) => {
+        if (key.startsWith(`${phase}s/`)) await pause();
+        writes.push(key);
+        return put(key, value);
+      };
+      const pending = sendUpload(worker, env, filename, "Apricot orchard. ".repeat(1100));
+      await paused.promise;
+      const deletion = await (await load()).fetch(post("/delete", { filename }), env);
+      expect(await deletion.json()).toMatchObject({ success: true });
+      resume.resolve();
+      const response = await pending;
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ success: false, error: "Upload aborted: concurrent deletion or newer update" });
+      if (phase === "embedding") expect(writes).toEqual([]);
+      if (phase === "chunk") expect(writes).not.toContain(`originals/${filename}`);
+      expect(env.VECTORIZE.vectors.size).toBe(0);
+      expect(env.R2.objects.size).toBe(0);
+      for (const table of ["chunks", "files", "chunk_map", "chunk_edges", "rag_deletions"]) {
+        expect(env.FTS.db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+      }
+      expect((await worker.fetch(get(`/original?filename=${filename}`), env)).status).toBe(404);
+      const search = await worker.fetch(post("/search", { query: "Apricot" }), env);
+      expect(await search.json()).toMatchObject({ results: [], counts: { vector: 0, bm25: 0 } });
+    });
+  }
+
   test("an open deletion rejects the longer upload before it can stale the plan", async () => {
     const worker = await load(), env = fakeEnv(), filename = "Audit_001.md";
     await upload(worker, env, filename, "Short original.");
@@ -287,12 +370,15 @@ describe("deletion regressions", () => {
     const worker = await load(), env = fakeEnv(), filename = "interrupted.md";
     const put = env.R2.put.bind(env.R2);
     env.R2.put = async (key, value) => {
-      if (key.startsWith("chunks/")) throw new Error("chunk storage outage");
+      if (key.endsWith("_chunk_20")) throw new Error("chunk storage outage");
       return put(key, value);
     };
-    expect((await sendUpload(worker, env, filename, "private words ".repeat(400))).status).toBe(500);
+    expect((await sendUpload(worker, env, filename, "private words ".repeat(1800))).status).toBe(500);
     expect(env.VECTORIZE.vectors.size).toBeGreaterThan(1);
-    expect([...env.R2.objects.keys()]).toEqual([`originals/${filename}`]);
+    expect(env.R2.objects.size).toBe(0);
+    const mapped = new Set((env.FTS.db.query("SELECT vectorize_id FROM chunk_map").all() as { vectorize_id: string }[]).map(r => r.vectorize_id));
+    for (const id of env.VECTORIZE.vectors.keys()) expect(mapped.has(id)).toBe(true);
+    expect(env.FTS.db.query("SELECT * FROM chunks").all()).toEqual([]);
     env.R2.put = put;
     if (shorterRetry) {
       await upload(await load(), env, filename, "Short replacement.");
@@ -346,10 +432,44 @@ describe("deletion regressions", () => {
 
   test("deleting a missing file says it was absent, not that something was removed", async () => {
     const env = fakeEnv();
-    const res = await (await load()).fetch(post("/delete", { filename: "missing.md" }), env);
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ success: true, absent: true, deleted: false });
+    env.FTS.db.exec("DROP TABLE rag_generations"); // Simulate an existing database before the migration.
+    for (const gen of [1, 2]) {
+      const res = await (await load()).fetch(post("/delete", { filename: "missing.md" }), env);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true, absent: true, deleted: false });
+      expect(env.FTS.db.query("SELECT * FROM rag_generations").all()).toEqual([{ filename: "missing.md", gen, deleted: 1 }]);
+    }
   });
+});
+
+describe("lazy ghost repair", () => {
+  for (const failure of ["Vectorize", "D1"]) {
+    test(`only a completed repair is counted after a ${failure} failure`, async () => {
+      const worker = await load(), env = fakeEnv(), filename = "orchard.md";
+      const id = `${filename}_chunk_0`;
+      await upload(worker, env, filename, "An apricot tree.");
+      await env.R2.delete(`chunks/${id}`);
+      const search = async () => {
+        const response = await worker.fetch(post("/search", { query: "apricot" }), env);
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      const remove = env.VECTORIZE.deleteByIds.bind(env.VECTORIZE);
+      if (failure === "Vectorize") {
+        env.VECTORIZE.deleteByIds = async () => { throw new Error("Vectorize unavailable"); };
+      } else {
+        env.FTS.db.exec("CREATE TRIGGER refuse_cleanup BEFORE DELETE ON chunk_map BEGIN SELECT RAISE(ABORT, 'outage'); END");
+      }
+      expect(await search()).toMatchObject({ results: [], ghosts_repaired: 0 });
+      if (failure === "Vectorize") expect(env.VECTORIZE.vectors.has(id)).toBe(true);
+      for (const table of ["chunks", "chunk_map"]) expect(env.FTS.db.query(`SELECT chunk_id FROM ${table}`).all()).toEqual([{ chunk_id: id }]);
+      env.VECTORIZE.deleteByIds = remove;
+      env.FTS.db.exec("DROP TRIGGER IF EXISTS refuse_cleanup");
+      expect(await search()).toMatchObject({ results: [], ghosts_repaired: 1 });
+      expect(env.VECTORIZE.vectors.has(id)).toBe(false);
+      for (const table of ["chunks", "chunk_map"]) expect(env.FTS.db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+    });
+  }
 });
 
 describe("durable deletion", () => {
@@ -477,5 +597,100 @@ describe("the token", () => {
     const src = await Bun.file(new URL("../src/index.ts", import.meta.url)).text();
     expect(src).toContain("safeEqual(authHeader, `Bearer ${env.RAG_AUTH_TOKEN}`)");
     expect(src).not.toMatch(/[!=]==\s*`Bearer \$\{env\.RAG_AUTH_TOKEN\}`/);
+  });
+});
+
+describe("upload/delete/search concurrency hardening (R1/R2/R3)", () => {
+  const sendUpload = (worker: any, env: any, filename: string, content: string) => {
+    const form = new FormData();
+    form.append("file", new File([content], filename, { type: "text/markdown" }));
+    return worker.fetch(new Request("https://rag.test/upload", {
+      method: "POST", headers: auth, body: form,
+    }), env);
+  };
+  test("R1: stale upload abort never destroys a newer committed re-upload after delete", async () => {
+    const worker = await load(), env = fakeEnv(), filename = "orchard.md";
+    const oldText = "Apricot orchard old. ".repeat(1600);
+    const newText = "Cherry blossom new. ".repeat(1600);
+    const origPut = env.R2.put.bind(env.R2);
+    let pauseHit!: () => void, resumeOld!: () => void;
+    const paused = new Promise<void>(r => { pauseHit = r; });
+    const release = new Promise<void>(r => { resumeOld = r; });
+    let intercepted = false;
+    env.R2.put = async (key, value) => {
+      if (!intercepted && key === `originals/${filename}` && value === oldText) {
+        intercepted = true;
+        pauseHit();
+        await release;
+      }
+      return origPut(key, value);
+    };
+    const uploadA = sendUpload(worker, env, filename, oldText);
+    await paused;
+    expect((await worker.fetch(post("/delete", { filename }), env)).status).toBe(200);
+    const resC = await sendUpload(worker, env, filename, newText);
+    expect(resC.status).toBe(200);
+    const cBody = await resC.json() as any;
+    resumeOld();
+    const resA = await uploadA;
+    expect(resA.status).toBe(409);
+    expect(await env.R2.get(`originals/${filename}`)).not.toBeNull();
+    expect(env.VECTORIZE.vectors.size).toBe(cBody.chunks);
+    const searchRes = await worker.fetch(post("/search", { query: "Cherry blossom", limit: 5 }), env);
+    const searchBody = await searchRes.json() as any;
+    expect(searchBody.ghosts_repaired ?? 0).toBe(0);
+    expect(searchBody.results.length).toBeGreaterThan(0);
+  });
+
+  test("R2: search during an active upload causes zero lazy ghost repairs", async () => {
+    const worker = await load(), env = fakeEnv(), filename = "inprogress.md";
+    const text = "Lantern harbor waves. ".repeat(1800);
+    const origUpsert = env.VECTORIZE.upsert.bind(env.VECTORIZE);
+    let batches = 0;
+    let searchRes: any = null;
+    env.VECTORIZE.upsert = async (vecs) => {
+      const out = await origUpsert(vecs);
+      batches++;
+      if (batches === 1) {
+        const res = await worker.fetch(post("/search", { query: "Lantern harbor", limit: 10 }), env);
+        searchRes = await res.json();
+      }
+      return out;
+    };
+    const res = await sendUpload(worker, env, filename, text);
+    expect(res.status).toBe(200);
+    const body = await res.json() as any;
+    expect(searchRes?.ghosts_repaired ?? 0).toBe(0);
+    expect(env.VECTORIZE.vectors.size).toBe(body.chunks);
+  });
+
+  test("R3: overlapping uploads of the same filename fence the older writer with 409 without stripping the newer", async () => {
+    const worker = await load(), env = fakeEnv(), filename = "overlap.md";
+    const longText = "Long draft section. ".repeat(1800);
+    const shortText = "Short final text for overlap verification.";
+    const origUpsert = env.VECTORIZE.upsert.bind(env.VECTORIZE);
+    let pauseHit!: () => void, resumeA!: () => void;
+    const paused = new Promise<void>(r => { pauseHit = r; });
+    const release = new Promise<void>(r => { resumeA = r; });
+    let first = true;
+    env.VECTORIZE.upsert = async (vecs) => {
+      const out = await origUpsert(vecs);
+      if (first) {
+        first = false;
+        pauseHit();
+        await release;
+      }
+      return out;
+    };
+    const uploadA = sendUpload(worker, env, filename, longText);
+    await paused;
+    const resB = await sendUpload(worker, env, filename, shortText);
+    expect(resB.status).toBe(200);
+    resumeA();
+    const resA = await uploadA;
+    expect(resA.status).toBe(409);
+    const d1Rows = env.FTS.db.query("SELECT chunk_id FROM chunks WHERE filename = ?").all(filename) as any[];
+    expect(d1Rows.length).toBe(1);
+    expect(env.VECTORIZE.vectors.size).toBe(1);
   });
 });

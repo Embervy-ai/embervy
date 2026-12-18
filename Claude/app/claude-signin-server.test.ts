@@ -28,7 +28,7 @@ test("Claude, ChatGPT and Gemini sign-in routes require a human session and a tr
   });
   try {
     const viaTunnel = { "cf-ray": "test-ray", "cf-connecting-ip": "203.0.113.9" };
-    for (const path of ["/api/brain/claude-signin/start", "/api/brain/claude-signin/code", "/api/brain/chatgpt-signin/start", "/api/brain/chatgpt-signin/code", "/api/brain/agy-signin/start", "/api/brain/agy-signin/code"]) {
+    for (const path of ["/api/brain/claude-signin/start", "/api/brain/claude-signin/code", "/api/brain/chatgpt-signin/start", "/api/brain/chatgpt-signin/code", "/api/brain/chatgpt-signin/device/start", "/api/brain/chatgpt-signin/device/poll", "/api/brain/agy-signin/start", "/api/brain/agy-signin/code"]) {
       const bare = await fetch(`${base}${path}`, { method: "POST", headers: viaTunnel });
       expect([path, bare.status]).toEqual([path, 401]);
       const agent = await fetch(`${base}${path}`, { method: "POST", headers: { ...viaTunnel, authorization: "Bearer agent-bearer-for-tests", "content-type": "application/json" }, body: JSON.stringify({ code: "aBcD1234#XyZ" }) });

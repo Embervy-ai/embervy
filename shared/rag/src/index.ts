@@ -132,7 +132,7 @@ function dayDiff(a: string, b: string): number {
 }
 
 // Check both neighbouring parts so links do not depend on upload order.
-async function writeFileGraph(env: Env, filename: string, head: string, totalChunks: number): Promise<number> {
+async function prepareFileGraph(env: Env, filename: string, head: string, totalChunks: number, replace: boolean) {
   await ensureGraphSchema(env);
   const parsed = parseFilename(filename);
   const prefix = parsed?.prefix ?? filename.replace(/\.md$/, "");
@@ -148,8 +148,10 @@ async function writeFileGraph(env: Env, filename: string, head: string, totalChu
        ON CONFLICT(filename) DO UPDATE SET prefix=excluded.prefix, session=excluded.session,
          part=excluded.part, date=excluded.date, total_chunks=excluded.total_chunks, updated_at=excluded.updated_at`,
     ).bind(filename, prefix, session, part, date, totalChunks, now),
-    env.FTS.prepare(
-      `DELETE FROM chunk_edges WHERE type='NEXT' AND origin='ingest' AND (src_file = ? OR dst_file = ?)`,
+    // A replacement invalidates positional references; backfill only rebuilds NEXT links.
+    env.FTS.prepare(replace
+      ? "DELETE FROM chunk_edges WHERE src_file = ? OR dst_file = ?"
+      : "DELETE FROM chunk_edges WHERE type='NEXT' AND origin='ingest' AND (src_file = ? OR dst_file = ?)"
     ).bind(filename, filename),
   ];
 
@@ -182,11 +184,7 @@ async function writeFileGraph(env: Env, filename: string, head: string, totalChu
     }
   }
 
-  const BATCH = 50;
-  for (let i = 0; i < stmts.length; i += BATCH) {
-    await env.FTS.batch(stmts.slice(i, i + BATCH));
-  }
-  return edges;
+  return { stmts, edges };
 }
 
 // A narrow span avoids merging many unrelated sessions on days with frequent context cuts.
@@ -393,6 +391,50 @@ export default {
   }
 };
 
+async function ensureDeletionSchema(env: Env) {
+  await env.FTS.batch([
+    env.FTS.prepare("CREATE TABLE IF NOT EXISTS rag_deletions (filename TEXT PRIMARY KEY, plan TEXT NOT NULL)"),
+    env.FTS.prepare("CREATE TABLE IF NOT EXISTS rag_generations (filename TEXT PRIMARY KEY, gen INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)"),
+  ]);
+  try {
+    await env.FTS.prepare("ALTER TABLE rag_generations ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0").run();
+  } catch (error) {
+    if (!String(error).toLowerCase().includes("duplicate column")) throw error;
+  }
+}
+
+// Read all conditions in the same D1 snapshot, including for a never-seen filename.
+const FILE_STATE = `SELECT COALESCE((SELECT gen FROM rag_generations WHERE filename = ?1), 0) AS gen,
+  COALESCE((SELECT deleted FROM rag_generations WHERE filename = ?1), 0) AS deleted,
+  EXISTS(SELECT 1 FROM rag_deletions WHERE filename = ?1) AS pending`;
+
+async function uploadGeneration(env: Env, filename: string): Promise<number | null> {
+  const state = await env.FTS.prepare(FILE_STATE).bind(filename).first<{ gen: number; pending: number }>();
+  if (!state) throw new Error("Missing upload state");
+  return state.pending ? null : state.gen;
+}
+
+// Claim a unique generation per upload atomically while refusing files with a pending deletion.
+async function claimUploadGeneration(env: Env, filename: string): Promise<number | null> {
+  const row = await env.FTS.prepare(
+    `INSERT INTO rag_generations (filename, gen, deleted)
+     SELECT ?1, 1, 0 WHERE NOT EXISTS (SELECT 1 FROM rag_deletions WHERE filename = ?1)
+     ON CONFLICT(filename) DO UPDATE SET gen = gen + 1, deleted = 0
+     RETURNING gen`
+  ).bind(filename).first<{ gen: number }>();
+  return row ? row.gen : null;
+}
+
+async function isFileDeletedOrPending(env: Env, filename: string): Promise<boolean> {
+  const state = await env.FTS.prepare(FILE_STATE).bind(filename).first<{ deleted: number; pending: number }>();
+  return Boolean(state && (state.deleted || state.pending));
+}
+
+async function bestEffort(work: () => Promise<unknown>) {
+  try { await work(); }
+  catch (error) { console.error("rag: upload cleanup failed:", error); }
+}
+
 async function handleUpload(request: Request, env: Env, corsHeaders: Record<string, string>): Promise<Response> {
   const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
   // Multipart framing must fit too, without reducing the existing file limit.
@@ -471,88 +513,122 @@ async function handleUpload(request: Request, env: Env, corsHeaders: Record<stri
     start = end - overlap;
   }
 
-  await env.FTS.prepare("CREATE TABLE IF NOT EXISTS rag_deletions (filename TEXT PRIMARY KEY, plan TEXT NOT NULL)").run();
-  const pending = await env.FTS.prepare("SELECT plan FROM rag_deletions WHERE filename = ?").bind(filename).first();
-  if (pending) return new Response(JSON.stringify({ success: false, error: "Deletion pending; retry /delete before uploading this filename" }), {
-    status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
+  await ensureDeletionSchema(env);
+  const startGen = await claimUploadGeneration(env, filename);
+  if (startGen === null) return Response.json({ success: false, error: "Deletion pending; retry /delete before uploading this filename" }, {
+    status: 409, headers: corsHeaders,
   });
 
-  // The existing map inventories every possible vector before any external write.
-  for (let i = 0; i < chunks.length; i += 50) {
-    await env.FTS.batch(chunks.slice(i, i + 50).map((_, j) => {
-      const id = `${filename}_chunk_${i + j}`;
-      return env.FTS.prepare("INSERT OR IGNORE INTO chunk_map (filename, chunk_id, vectorize_id) VALUES (?, ?, ?)").bind(filename, id, id);
-    }));
+  // Compute every batch before touching the archive. Keep the vectors in Vectorize's float32 format.
+  const batchSize = 20;
+  const embeddings: Float32Array[] = [];
+  for (let i = 0; i < chunks.length; i += batchSize) {
+    const text = chunks.slice(i, i + batchSize);
+    const { data } = await env.AI.run(embedModel(env), { text }) as { data: number[][] };
+    if (!Array.isArray(data) || data.length !== text.length) throw new Error("Incomplete embedding batch");
+    for (const values of data) {
+      if (!Array.isArray(values) || !values.length || !values.every(Number.isFinite)) throw new Error("Invalid embedding");
+      embeddings.push(new Float32Array(values));
+    }
   }
-  // Old graph references disappear before positional IDs acquire replacement content.
-  await ensureGraphSchema(env);
-  await env.FTS.prepare("DELETE FROM chunk_edges WHERE src_file = ? OR dst_file = ?").bind(filename, filename).run();
-  await env.R2.put(`originals/${filename}`, content);
 
+  const stale = async () => await uploadGeneration(env, filename) !== startGen;
+  const conflict = () => Response.json({ success: false, error: "Upload aborted: concurrent deletion or newer update" }, {
+    status: 409, headers: corsHeaders,
+  });
+  if (await stale()) return conflict();
 
-  const ftsStmts: D1PreparedStatement[] = [
-    env.FTS.prepare("DELETE FROM chunks WHERE filename = ?").bind(filename),
-  ];
-
-  const headDate = parseHeaderDate(content.slice(0, 600));
+  // Close the check-to-write gap inside each D1 transaction. This inserts no rows
+  // when current; a stale writer hits gen's NOT NULL constraint and rolls back.
+  const guard = env.FTS.prepare(`INSERT INTO rag_generations (filename, gen)
+    SELECT ?1, NULL FROM (${FILE_STATE}) WHERE gen <> ?2 OR pending`).bind(filename, startGen);
+  const ids = chunks.map((_, i) => chunkId(filename, i));
+  const head = content.slice(0, 600);
+  const headDate = parseHeaderDate(head);
   const parsedName = parseFilename(filename);
   const extraMetadata: Pick<ChunkMetadata, "date" | "session"> = {};
   if (headDate) extraMetadata.date = headDate;
   if (parsedName) extraMetadata.session = parsedName.session;
 
-  // The embedding API accepts at most 20 texts per batch.
-  const batchSize = 20;
-  for (let batchStart = 0; batchStart < chunks.length; batchStart += batchSize) {
-    const batch = chunks.slice(batchStart, batchStart + batchSize);
+  const originalKey = `originals/${filename}`;
+  const previous = await env.R2.get(originalKey);
+  const previousContent = previous && await previous.text();
+  const previousVectors: VectorizeVector[] = [];
+  let vectorsSent = 0, chunksWritten = 0, published = false;
+  const abort = async () => {
+    // Only remove positional data if the file is actually deleted or pending deletion;
+    // never delete objects now owned by a newer upload generation.
+    if (await isFileDeletedOrPending(env, filename)) {
+      if (published) await bestEffort(() => env.R2.delete(originalKey));
+      for (let i = 0; i < vectorsSent; i += 100) {
+        await bestEffort(() => env.VECTORIZE.deleteByIds(ids.slice(i, Math.min(i + 100, vectorsSent))));
+      }
+      for (const id of ids.slice(0, chunksWritten)) await bestEffort(() => env.R2.delete(`chunks/${id}`));
+    }
+    return conflict();
+  };
 
-    const embeddings = await env.AI.run(embedModel(env), {
-      text: batch
-    }) as { data: number[][] };
+  let edges: number;
+  try {
+    // Inventory all identities before the first write, even if a later chunk write fails.
+    for (let i = 0; i < ids.length; i += 50) {
+      await env.FTS.batch([guard, ...ids.slice(i, i + 50).map(id =>
+        env.FTS.prepare("INSERT OR IGNORE INTO chunk_map (filename, chunk_id, vectorize_id) VALUES (?, ?, ?)").bind(filename, id, id)
+      )]);
+    }
+    for (let i = 0; i < ids.length; i += batchSize) {
+      if (await stale()) return abort();
+      const batch = ids.slice(i, i + batchSize);
+      if (previous) previousVectors.push(...await env.VECTORIZE.getByIds(batch));
+      // Write R2 chunks before upserting vectors so concurrent /search never mistakes
+      // freshly upserted vectors without R2 chunks for ghosts and deletes them.
+      for (let j = 0; j < batch.length; j++) {
+        await env.R2.put(`chunks/${batch[j]}`, chunks[i + j]);
+        chunksWritten = Math.max(chunksWritten, i + j + 1);
+      }
+      if (await stale()) return abort();
+      vectorsSent += batch.length;
+      await env.VECTORIZE.upsert(batch.map((id, j) => ({
+        id, values: embeddings[i + j],
+        metadata: { filename, chunkIndex: i + j, totalChunks: chunks.length, ...extraMetadata },
+      })));
+    }
 
-    const vectors = batch.map((chunk, i) => {
-      const globalIndex = batchStart + i;
-      const chunkId = `${filename}_chunk_${globalIndex}`;
-
-      return {
-        id: chunkId,
-        values: embeddings.data[i],
-        metadata: {
-          filename,
-          chunkIndex: globalIndex,
-          totalChunks: chunks.length,
-          ...extraMetadata,
-        } as ChunkMetadata
-      };
+    const graph = await prepareFileGraph(env, filename, head, chunks.length, true);
+    edges = graph.edges;
+    const commit = [guard,
+      env.FTS.prepare("DELETE FROM chunks WHERE filename = ?").bind(filename),
+      ...ids.map((id, i) => env.FTS.prepare("INSERT INTO chunks (filename, chunk_id, content) VALUES (?, ?, ?)")
+        .bind(filename, id, chunks[i])),
+      ...graph.stmts,
+    ];
+    if (await stale()) return abort();
+    await env.R2.put(originalKey, content);
+    published = true;
+    await env.FTS.batch(commit);
+  } catch (error) {
+    if (await stale()) return abort();
+    // D1 rolled back. Restore overwritten positional data, but retain the full
+    // chunk_map inventory for retry or /delete, including unconfirmed writes.
+    if (published) await bestEffort(() => previousContent === null
+      ? env.R2.delete(originalKey) : env.R2.put(originalKey, previousContent));
+    if (chunksWritten) await bestEffort(async () => {
+      const rows = await env.FTS.prepare("SELECT chunk_id, content FROM chunks WHERE filename = ?").bind(filename)
+        .all<{ chunk_id: string; content: string }>();
+      const old = new Map(rows.results.map(row => [row.chunk_id, row.content]));
+      for (const id of ids.slice(0, chunksWritten)) {
+        const body = old.get(id);
+        await bestEffort(() => body === undefined ? env.R2.delete(`chunks/${id}`) : env.R2.put(`chunks/${id}`, body));
+      }
     });
-
-    await env.VECTORIZE.upsert(vectors);
-
-    for (let i = 0; i < batch.length; i++) {
-      const globalIndex = batchStart + i;
-      const chunkId = `${filename}_chunk_${globalIndex}`;
-      await env.R2.put(`chunks/${chunkId}`, batch[i]);
+    for (let i = 0; i < previousVectors.length; i += batchSize) {
+      await bestEffort(() => env.VECTORIZE.upsert(previousVectors.slice(i, i + batchSize)));
     }
-
-    // Searchable rows are replaced only after the external writes succeed.
-    for (let i = 0; i < batch.length; i++) {
-      const globalIndex = batchStart + i;
-      const chunkId = `${filename}_chunk_${globalIndex}`;
-      ftsStmts.push(
-        env.FTS.prepare("INSERT INTO chunks (filename, chunk_id, content) VALUES (?, ?, ?)")
-          .bind(filename, chunkId, batch[i])
-      );
-      ftsStmts.push(
-        env.FTS.prepare("INSERT OR IGNORE INTO chunk_map (filename, chunk_id, vectorize_id) VALUES (?, ?, ?)")
-          .bind(filename, chunkId, chunkId)
-      );
-    }
+    if (await stale()) return abort();
+    throw error;
   }
 
-  const FTS_BATCH = 50;
-  for (let i = 0; i < ftsStmts.length; i += FTS_BATCH) {
-    await env.FTS.batch(ftsStmts.slice(i, i + FTS_BATCH));
-  }
-
+  if (await stale()) return Response.json({ success: true, filename, chunks: chunks.length, edges }, { headers: corsHeaders });
   const mapped = await env.FTS.prepare("SELECT vectorize_id FROM chunk_map WHERE filename = ?").bind(filename).all<{ vectorize_id: string }>();
   const surplusIds: string[] = mapped.results.map(row => row.vectorize_id).filter(id => Number(id.match(/_chunk_(\d+)$/)?.[1]) >= chunks.length);
   let staleCursor: string | undefined;
@@ -575,7 +651,6 @@ async function handleUpload(request: Request, env: Env, corsHeaders: Record<stri
 
   // Inventory entries survive until both external stores confirm surplus removal.
   for (const id of surplusIds) await env.FTS.prepare("DELETE FROM chunk_map WHERE filename = ? AND vectorize_id = ?").bind(filename, id).run();
-  const edges = await writeFileGraph(env, filename, content.slice(0, 600), chunks.length);
 
   return new Response(JSON.stringify({
     success: true,
@@ -921,21 +996,21 @@ async function handleSearch(request: Request, env: Env, corsHeaders: Record<stri
     console.error("rag: date lookup failed (search stays green):", e);
   }
 
+  let ghostsRepaired = 0;
   if (ghostIds.size) {
     const ids = [...ghostIds];
     try {
       await env.VECTORIZE.deleteByIds(ids);
-      const delStmts: D1PreparedStatement[] = [];
-      for (const id of ids) {
-        delStmts.push(env.FTS.prepare("DELETE FROM chunks WHERE chunk_id = ?").bind(id));
-        delStmts.push(env.FTS.prepare("DELETE FROM chunk_map WHERE chunk_id = ?").bind(id));
-      }
-      for (let i = 0; i < delStmts.length; i += 50) {
-        await env.FTS.batch(delStmts.slice(i, i + 50));
-      }
-      console.log(`rag: lazy-repaired ${ids.length} ghost vector(s):`, ids.slice(0, 5).join(", "));
+      // At most 20 rerank candidates plus 20 final hits fit in one D1 transaction.
+      const placeholders = ids.map(() => "?").join(",");
+      await env.FTS.batch([
+        env.FTS.prepare(`DELETE FROM chunks WHERE chunk_id IN (${placeholders})`).bind(...ids),
+        env.FTS.prepare(`DELETE FROM chunk_map WHERE chunk_id IN (${placeholders})`).bind(...ids),
+      ]);
+      ghostsRepaired = ids.length;
+      console.log(`rag: lazy-repaired ${ghostsRepaired} ghost vector(s):`, ids.slice(0, 5).join(", "));
     } catch (e) {
-      console.error("rag: ghost repair failed:", e);
+      console.error(`rag: ghost repair failed for ${ids.length} id(s):`, e);
     }
   }
 
@@ -947,7 +1022,7 @@ async function handleSearch(request: Request, env: Env, corsHeaders: Record<stri
     session_filter: sessionPrefix || null,
     date_filter: dateFilter,
     reranked,
-    ghosts_repaired: ghostIds.size,
+    ghosts_repaired: ghostsRepaired,
     counts: { vector: vectorMatches.length, bm25: bm25Filtered.length },
   }), {
     headers: { ...corsHeaders, "Content-Type": "application/json" }
@@ -1049,10 +1124,16 @@ async function handleDelete(request: Request, env: Env, corsHeaders: Record<stri
   const failed: string[] = [];
   let plan: { keys: string[]; vectorIds: string[] } = { keys: [], vectorIds: [] };
   try {
-    // A content-free durable plan preserves cleanup targets after their source objects disappear.
-    await env.FTS.prepare("CREATE TABLE IF NOT EXISTS rag_deletions (filename TEXT PRIMARY KEY, plan TEXT NOT NULL)").run();
+    await ensureDeletionSchema(env);
+    // Fence older uploads even for absent files. Block new uploads while discovering
+    // targets; an empty plan means discovery must be retried after an interruption.
+    await env.FTS.batch([
+      env.FTS.prepare(`INSERT INTO rag_generations (filename, gen, deleted) VALUES (?, 1, 1)
+        ON CONFLICT(filename) DO UPDATE SET gen = gen + 1, deleted = 1`).bind(filename),
+      env.FTS.prepare("INSERT OR IGNORE INTO rag_deletions (filename, plan) VALUES (?, '')").bind(filename),
+    ]);
     const pending = await env.FTS.prepare("SELECT plan FROM rag_deletions WHERE filename = ?").bind(filename).first<{ plan: string }>();
-    if (pending) plan = JSON.parse(pending.plan);
+    if (pending?.plan) plan = JSON.parse(pending.plan);
     else {
       plan.keys.push(`originals/${filename}`);
       let cursor: string | undefined;
@@ -1072,9 +1153,10 @@ async function handleDelete(request: Request, env: Env, corsHeaders: Record<stri
       const edge = await env.FTS.prepare("SELECT src FROM chunk_edges WHERE src_file = ? OR dst_file = ? LIMIT 1").bind(filename, filename).first();
       const text = await env.FTS.prepare("SELECT chunk_id FROM chunks WHERE filename = ? LIMIT 1").bind(filename).first();
       if (!plan.vectorIds.length && !indexed && !edge && !text && !await env.R2.get(`originals/${filename}`)) {
+        await env.FTS.prepare("DELETE FROM rag_deletions WHERE filename = ? AND plan = ''").bind(filename).run();
         return new Response(JSON.stringify({ success: true, absent: true, deleted: false }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
-      await env.FTS.prepare("INSERT INTO rag_deletions (filename, plan) VALUES (?, ?)").bind(filename, JSON.stringify(plan)).run();
+      await env.FTS.prepare("UPDATE rag_deletions SET plan = ? WHERE filename = ?").bind(JSON.stringify(plan), filename).run();
     }
     const attempt = async (label: string, work: () => Promise<unknown>) => {
       try { await work(); completed.push(label); }
@@ -1478,7 +1560,11 @@ async function handleGraphBackfill(request: Request, env: Env, corsHeaders: Reco
     }
     const head = await env.R2.get(obj.key, { range: { offset: 0, length: 600 } });
     const headText = head ? await head.text() : "";
-    edges += await writeFileGraph(env, filename, headText, total);
+    const graph = await prepareFileGraph(env, filename, headText, total, false);
+    for (let i = 0; i < graph.stmts.length; i += 50) {
+      await env.FTS.batch(graph.stmts.slice(i, i + 50));
+    }
+    edges += graph.edges;
     written++;
     touched.push(filename);
   }

@@ -74,6 +74,12 @@ export class FakeVectorize {
     if (list.some((v) => new TextEncoder().encode(v.id).byteLength > 64)) throw new Error("Vector ID exceeds 64 bytes");
     for (const v of list) this.vectors.set(v.id, { values: v.values, metadata: v.metadata });
   }
+  async getByIds(ids: string[]) {
+    return ids.flatMap(id => {
+      const vector = this.vectors.get(id);
+      return vector ? [{ id, ...vector }] : [];
+    });
+  }
   async query(values: number[], opts: { topK: number; filter?: unknown }) {
     // Like an index without metadata indexes: a filter is refused.
     if (opts.filter) { this.filtersSeen.push(opts.filter); throw new Error("no metadata index"); }

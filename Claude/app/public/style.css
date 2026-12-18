@@ -1297,6 +1297,16 @@ header h1 {
   .bm-field-label { flex: none; }
 }
 .bm-apply-row { display: flex; justify-content: flex-end; margin-top: 6px; }
+.bm-device-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.bm-device-code {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-user);
+  font: bold 1.3rem monospace;
+  letter-spacing: .08em;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .bm-link { display: block; margin: 4px 0; font-size: 12px; color: var(--accent); word-break: break-all; }
 .bm-input {
   display: block;
@@ -1327,7 +1337,7 @@ header h1 {
 }
 .bm-apply:disabled { background: var(--bg-user); color: var(--text-light); cursor: default; }
 .brain-menu-actions { display: flex; gap: 8px; }
-.brain-menu-actions button {
+.bm-device-row button:not(.bm-apply), .bm-apply-row button.bm-redirect, .brain-menu-actions button {
   appearance: none;
   flex: 1 1 0;
   min-height: 40px;

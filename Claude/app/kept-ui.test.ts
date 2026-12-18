@@ -313,7 +313,7 @@ function messageMenuHarness(voice: boolean) {
     const safeMsgId = value => value, safeMediaUrl = value => value;
     const renderMarkdown = value => value, escapeHtml = value => value, escapeAttr = value => value;
     const withMedia = value => value, t = value => value;
-    const atBottom = () => true, scrollToBottom = () => {};
+    const atBottom = () => true, scrollToBottom = () => {}, featureEnabled = () => true;
     const EMOJIS = [{ char: "❤️" }, { char: "👍" }];
     ${section('  function createMessageBubble(', '  function formatDuration(')}
     ${section('  function keptButton(', '  async function keptRequest(')}
@@ -378,7 +378,7 @@ for (const voice of [false, true]) {
       ui.action.fire("click", { detail: 0, pointerType: "" });
       const picker = ui.picker();
       expect(ui.document.activeElement).toBe(picker.children[0]);
-      expect(picker.children.map(button => button.textContent)).toEqual(["❤️", "👍", "↩", "⧉", "¶", "🔖"]);
+      expect(picker.children.map(button => button.textContent)).toEqual(["❤️", "👍", "↩", "⧉", "¶", "📝", "🔖"]);
       for (const button of picker.children) {
         expect(button.tagName).toBe("button");
         expect(button.attributes.tabindex).toBeUndefined();

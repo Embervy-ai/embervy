@@ -2,7 +2,91 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureChatGptHostId, chatgptRoute } from "./chatgpt-signin";
+import { ensureChatGptHostId, chatgptRoute, startChatGptDeviceSignIn, pollChatGptDeviceSignIn, DEVICE_CALLBACK_URI, DEVICE_VERIFY_URL } from "./chatgpt-signin";
+
+describe("device sign-in", () => {
+  const issuer = "https://issuer.test";
+  const client_id = "app_EMoamEEZ73f0CkXaXp7hrann";
+  const attempt = { deviceAuthId: "private-id", userCode: "TEST-CODE", verificationUrl: DEVICE_VERIFY_URL, intervalSec: 5, expiresAt: Date.now() + 900_000 };
+  test("requests a code and normalizes both spellings and interval formats", async () => {
+    expect(DEVICE_VERIFY_URL).toBe("https://auth.openai.com/codex/device");
+    for (const [interval, expected] of [["7", 7], [2, 2], [0, 1], ["120", 30], [undefined, 5], ["invalid", 5]] as const) {
+      const before = Date.now();
+      const result = await startChatGptDeviceSignIn({ fetch: async (url, init) => {
+        expect(url).toBe("https://auth.openai.com/api/accounts/deviceauth/usercode");
+        expect(init.method).toBe("POST");
+        expect(new Headers(init.headers).get("content-type")).toBe("application/json");
+        expect(JSON.parse(String(init.body))).toEqual({ client_id });
+        return Response.json({ device_auth_id: "private-id", [typeof interval === "string" ? "usercode" : "user_code"]: "TEST-CODE", interval });
+      } });
+      expect(result).toEqual({ ...attempt, intervalSec: expected, expiresAt: result.expiresAt });
+      expect(result.expiresAt).toBeGreaterThanOrEqual(before + 900_000);
+      expect(result.expiresAt).toBeLessThanOrEqual(Date.now() + 900_000);
+    }
+  });
+  test("unavailable, malformed and failed responses do not leak provider bodies", async () => {
+    const fail = (status: number) => async () => new Response("private", { status });
+    await expect(startChatGptDeviceSignIn({ fetch: fail(404) })).rejects.toThrow("use the redirect link instead");
+    await expect(startChatGptDeviceSignIn({ fetch: fail(503) })).rejects.toThrow("HTTP 503");
+    await expect(startChatGptDeviceSignIn({ fetch: async () => Response.json({ user_code: "only" }) })).rejects.toThrow("Invalid device");
+    await expect(pollChatGptDeviceSignIn(attempt, { fetch: fail(429) })).rejects.toThrow("HTTP 429");
+  });
+  test("one request per pending check and none after expiry", async () => {
+    let calls = 0;
+    const fetch = async () => new Response(null, { status: ++calls === 1 ? 403 : 404 });
+    for (let n = 1; n <= 2; n++) {
+      expect(await pollChatGptDeviceSignIn(attempt, { fetch })).toEqual({ status: "pending" });
+      expect(calls).toBe(n);
+    }
+    expect(await pollChatGptDeviceSignIn({ ...attempt, expiresAt: Date.now() }, { fetch })).toEqual({ status: "expired" });
+    expect(calls).toBe(2);
+  });
+  test("device approval and exchange both follow the caller's signal", async () => {
+    const controller = new AbortController();
+    const signals: AbortSignal[] = [];
+    await expect(pollChatGptDeviceSignIn(attempt, { signal: controller.signal, fetch: async (url, init) => {
+      signals.push(init.signal!);
+      if (url.endsWith("/deviceauth/token")) return Response.json({ authorization_code: "a", code_verifier: "v", code_challenge: "c" });
+      controller.abort();
+      init.signal!.throwIfAborted();
+      return new Response(null, { status: 500 });
+    } })).rejects.toThrow();
+    expect(signals).toHaveLength(2);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+  });
+  test("a failed exchange or incomplete token set cannot complete sign-in", async () => {
+    const approval = { authorization_code: "code", code_verifier: "verifier", code_challenge: "challenge" };
+    const exchange = (response: Response) => pollChatGptDeviceSignIn(attempt, {
+      fetch: async url => url.endsWith("/deviceauth/token") ? Response.json(approval) : response,
+    });
+    await expect(exchange(new Response("private", { status: 401 }))).rejects.toThrow("HTTP 401");
+    await expect(exchange(Response.json({ access_token: "access" }))).rejects.toThrow("without access/refresh token");
+    await expect(exchange(Response.json({ access_token: "access", refresh_token: "refresh" }))).rejects.toThrow("account id");
+  });
+  test("approval exchanges the verifier with the device callback and reads the subscription account", async () => {
+    let calls = 0;
+    const id_token = `header.${encoded({ "https://api.openai.com/auth": { chatgpt_account_id: "account" } })}.signature`;
+    const tokens = { id_token, access_token: "access", refresh_token: "refresh" };
+    const result = await pollChatGptDeviceSignIn(attempt, { issuer, fetch: async (url, init) => {
+      const type = new Headers(init.headers).get("content-type");
+      expect(init.method).toBe("POST");
+      if (++calls === 1) {
+        expect(url).toBe(`${issuer}/api/accounts/deviceauth/token`);
+        expect(type).toBe("application/json");
+        expect(JSON.parse(String(init.body))).toEqual({ device_auth_id: "private-id", user_code: "TEST-CODE" });
+        return Response.json({ authorization_code: "auth+code", code_challenge: "challenge", code_verifier: "verifier" });
+      }
+      expect(url).toBe(`${issuer}/oauth/token`);
+      expect(type).toBe("application/x-www-form-urlencoded");
+      expect(DEVICE_CALLBACK_URI).toBe("https://auth.openai.com/deviceauth/callback");
+      expect(Object.fromEntries(new URLSearchParams(String(init.body)))).toEqual({ grant_type: "authorization_code", code: "auth+code",
+        redirect_uri: DEVICE_CALLBACK_URI, client_id, code_verifier: "verifier" });
+      return Response.json(tokens);
+    } });
+    expect(calls).toBe(2);
+    expect(result).toEqual({ status: "ok", tokens: { ...tokens, account_id: "account" } });
+  });
+});
 import { writePrivateText } from "./credential-store";
 
 test("host identity is created once, private, and independent of imported credentials", async () => {
@@ -145,13 +229,55 @@ test("official probe lists visible slugs, requires plan permission and waits for
   } finally { globalThis.fetch = real; }
 });
 
+const probeTokens = { access_token: "mock", account_id: "account", id_token: "", refresh_token: "" };
+for (const external of [false, true]) {
+  test(`a stalled Codex stream is closed on ${external ? "external cancellation" : "timeout"}`, async () => {
+    const real = globalThis.fetch;
+    const controller = new AbortController();
+    let cancelled = false;
+    let requestSignal: AbortSignal | undefined;
+    globalThis.fetch = (async (_input: unknown, init: RequestInit) => {
+      requestSignal = init.signal!;
+      return new Response(new ReadableStream({
+        start(stream) { stream.enqueue(new TextEncoder().encode('data: {"type":"response.created"}\n\n')); },
+        cancel() { cancelled = true; },
+      }));
+    }) as typeof fetch;
+    try {
+      const pending = probeChatGpt(probeTokens, "model", { signal: controller.signal, timeoutMs: external ? 10_000 : 80 });
+      if (external) { await Bun.sleep(10); controller.abort(); }
+      const result = await pending;
+      expect(result.ok).toBe(false);
+      expect(result.detail).toContain(external ? "cancelled" : "timed out");
+      expect(requestSignal?.aborted).toBe(true);
+      expect(cancelled).toBe(true);
+    } finally { globalThis.fetch = real; }
+  }, 1500);
+}
+
+test("only a parsed Codex completion event succeeds, not a delta or event label", async () => {
+  const real = globalThis.fetch;
+  try {
+    for (const type of ["response.failed", "error", "response.completed"]) {
+      globalThis.fetch = (async () => new Response(new ReadableStream({
+        start(stream) {
+          for (const part of ['event: response.completed\r\ndata: {"type":"response.output_text.delta","delta":"response.completed"}\r\n\r\n',
+            'data: {"ty', `pe":"${type}"}\n\n`]) stream.enqueue(new TextEncoder().encode(part));
+          stream.close();
+        },
+      }))) as typeof fetch;
+      expect((await probeChatGpt(probeTokens, "model")).ok).toBe(type === "response.completed");
+    }
+  } finally { globalThis.fetch = real; }
+});
+
 test("the legacy probe preserves its endpoint, headers and request body", async () => {
   const real = globalThis.fetch;
   globalThis.fetch = (async (url: any, init: any) => {
     expect(String(url)).toBe("https://chatgpt.com/backend-api/codex/responses");
     expect(init.headers).toEqual({ Authorization: "Bearer mock", "chatgpt-account-id": "account", "Content-Type": "application/json", "OpenAI-Beta": "responses=experimental", originator: "codex_cli_rs", accept: "text/event-stream" });
     expect(JSON.parse(init.body)).toEqual({ model: "model", instructions: "Reply with the single word: ok", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "ok?" }] }], stream: true, store: false, reasoning: { effort: "low" } });
-    return new Response('event: response.completed\ndata: {}\n\n');
+    return new Response('event: response.completed\ndata: {"type":"response.completed"}\n\n');
   }) as typeof fetch;
   try { expect((await probeChatGpt({ access_token: "mock", account_id: "account", id_token: "", refresh_token: "" }, "model")).ok).toBe(true); }
   finally { globalThis.fetch = real; }

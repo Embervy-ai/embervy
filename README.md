@@ -21,8 +21,8 @@ Claude Code path, the Claude sign-in stays for the app channel.)
   conversation is kept word for word and stays searchable. When the window
   fills (up to 1M tokens, cut threshold set by you), the house makes a clean
   cut and the agent wakes up with its last sessions verbatim within seconds,
-  holding ~98–99 % prompt cache hits in steady use on Claude, ChatGPT, and
-  Gemini (starting from a $20 plan).
+  holding ~98–99 % prompt cache hits in steady use on Claude, Gemini, and
+  Kimi when the optional cache ping is enabled (starting from a $20 plan).
 - **The agent outlives the model.** Switch live between Claude, ChatGPT,
   Gemini, Kimi, and GLM from the app menu or with one command — or wire
   Brain's `api` head to an OpenAI-compatible endpoint (own API key or DIY
@@ -72,8 +72,8 @@ from your own address. There is no app store and no account with us.
 
 The full recordings play on [embervy.ai](https://embervy.ai).
 
-- **Chat and voice.** Type or speak. Plug in any voice engine you want —
-  ElevenLabs, Gemini, or your own local model.
+- **Chat and voice.** Type or speak. Voice replies use ElevenLabs or
+  Gemini.
 - **Images, Office files, and a Key field.** Photos, PDFs, Office documents,
   and text files one tap from the chat — plus a separate **Key field** so
   passwords and API keys never enter chat or history.
@@ -475,8 +475,9 @@ for months before Brain.
    channel, and exchangeable heads: `/move` moves the agent from one
    model to another without losing its history (see `Brain/README.md`).
    `shared/tools/chatgpt-oauth-adapter.ts` lets Brain **and** Claude
-   Code think on a ChatGPT subscription, with a prompt cache that holds
-   and working web search (see `shared/tools/CHATGPT-ADAPTER.md`); Claude Code still needs a Claude sign-in for the app channel.
+   Code think on a ChatGPT subscription, with prompt caching (optional
+   `developer` placement on Astra models) and working web search (see
+   `shared/tools/CHATGPT-ADAPTER.md`); Claude Code still needs a Claude sign-in for the app channel.
 2. **The Claude Code path.** *(done, in `Claude/`)* The optional
    [statusline observer](docs/cache-ping.md#statusline-observations) saves Claude
    Code's reported quota windows for the cache-ping guard and the signed-in

@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { validAdapterCacheKey, gptAdapterPort, HEAD_NAMES, visibleHeadNames, resolveHead, resolveHeadChoice, type HeadName, type HeadSpec, type Transport } from "./heads";
 import { MAX_LIVES_READ } from "./wake-bridge";
+import { expandHomePath, resolveChatGptAuthFile } from "../shared/scripts/house-runtime";
 
 import { tr } from "./texts";
 type Env = Record<string, string | undefined>;
@@ -190,7 +191,7 @@ export function gptAdapterStartPlan(head: HeadSpec, env: Env, paths: AdapterPath
   const expected = gptAdapterContract(head, env, paths);
   const script = env.BRAIN_GPT_ADAPTER?.trim();
   if (!script) throw new Error(tr("BRAIN_GPT_ADAPTER is not set (path to chatgpt-oauth adapter)"));
-  const expand = (path: string) => path.startsWith("~/") ? join(paths.home, path.slice(2)) : path;
+  const adapterScript = expandHomePath(script, paths.home);
   const cwd = resolve(paths.brainHome);
   const knobs = adapterKnobs(env);
   if (head.transport === "pipe" && head.effort !== undefined) {
@@ -199,13 +200,13 @@ export function gptAdapterStartPlan(head: HeadSpec, env: Env, paths: AdapterPath
   }
   return {
     unit: adapterUnitName(expected.identity), launchId: randomUUID(), binary: paths.bun || "bun",
-    script: resolve(cwd, expand(script)), cwd, logFile: resolve(paths.logDir, "chatgpt-oauth-adapter.log"),
+    script: resolve(cwd, adapterScript), cwd, logFile: resolve(paths.logDir, "chatgpt-oauth-adapter.log"),
     env: {
       ...knobs,
       ...(env.GPT_ADAPTER_TOKEN ? { GPT_ADAPTER_ENV_FILE: join(cwd, "brain.env") } : {}),
       ADAPTER_PORT: String(expected.port), ADAPTER_MODEL: expected.model,
       ADAPTER_CACHE_KEY: adapterCacheKey(env, cwd),
-      CHATGPT_AUTH_FILE: expand(env.CHATGPT_AUTH_FILE?.trim() || join(paths.home, ".codex", "auth.json")),
+      CHATGPT_AUTH_FILE: resolveChatGptAuthFile(env, paths.home),
     },
   };
 }

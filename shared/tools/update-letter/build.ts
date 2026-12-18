@@ -163,7 +163,7 @@ prepare_payload() {
   PAYLOAD="$WORK/payload"; MERGES="$WORK/merged"; PLAN="$WORK/plan"
   mkdir -- "$PAYLOAD" "$MERGES"
   [[ -f "$ARCHIVE" ]] || fail "files.tar.gz is missing"
-  tar -xzf "$ARCHIVE" -C "$PAYLOAD"
+  tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C "$PAYLOAD"
   local old new path base
   # Authenticate all supplied bytes before any trial merge or house write.
   while read -r old new path; do

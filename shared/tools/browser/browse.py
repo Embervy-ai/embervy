@@ -55,6 +55,7 @@ import math
 import time
 import hmac
 import ipaddress
+import re
 import socket
 import threading
 from urllib.parse import quote, unquote, urlsplit
@@ -329,10 +330,12 @@ def public_address(value: str) -> bool:
     except ValueError:
         return False
     if isinstance(address, ipaddress.IPv6Address):
-        if address.scope_id or address.sixtofour or address.teredo:
+        if (address.scope_id or address.ipv4_mapped or address.sixtofour or address.teredo
+                or address.is_site_local or address in ipaddress.ip_network("::/96")
+                or address in ipaddress.ip_network("64:ff9b:1::/48")):
             return False
-        if address.ipv4_mapped:
-            return public_address(str(address.ipv4_mapped))
+        if address in ipaddress.ip_network("64:ff9b::/96"):
+            return public_address(str(ipaddress.IPv4Address(int(address) & 0xffffffff)))
     return (address.is_global and not address.is_private and not address.is_loopback
             and not address.is_link_local and not address.is_multicast
             and not address.is_reserved and not address.is_unspecified)
@@ -417,7 +420,8 @@ def metadata_address(address):
             return metadata_address(address.sixtofour)
         if address.teredo:
             return any(metadata_address(part) for part in address.teredo)
-        if address in ipaddress.ip_network("64:ff9b::/96"):
+        if (address in ipaddress.ip_network("::/96") or address in ipaddress.ip_network("64:ff9b::/96")
+                or address in ipaddress.ip_network("64:ff9b:1::/48")):
             return metadata_address(ipaddress.IPv4Address(int(address) & 0xffffffff))
     return address in (ipaddress.ip_address("169.254.169.254"),
                        ipaddress.ip_address("fd00:ec2::254"))
@@ -427,6 +431,7 @@ class GuardProxy:
     CONNECT_TIMEOUT = 10
     ATTEMPT_TIMEOUT = 3
     IDLE_TIMEOUT = 30
+    TRANSFER_TIMEOUT = 120
     MAX_CONNECTIONS = 32
 
     def __init__(self, resolver=None, connector=None, logger=None, allow=""):
@@ -495,6 +500,57 @@ class GuardProxy:
             writer.write(data)
             await asyncio.wait_for(writer.drain(), self.IDLE_TIMEOUT)
 
+    @staticmethod
+    def plain_request(method, url, version, fields):
+        # Accept only unambiguous fixed-length framing. Never relay an open
+        # client stream to a server selected for a single request.
+        path = url.path or "/"
+        if url.query:
+            path += "?" + url.query
+        lines = [f"{method} {path} {version}", f"Host: {url.netloc}", "Connection: close"]
+        length = None
+        for field in fields:
+            name, value = field.split(":", 1)
+            if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+                raise ValueError("invalid request header")
+            key = name.lower()
+            if key in ("transfer-encoding", "expect"):
+                raise ValueError("unsupported request framing")
+            if key == "content-length":
+                value = value.strip(" \t")
+                if length is not None or not re.fullmatch(r"[0-9]{1,18}", value):
+                    raise ValueError("invalid request length")
+                length = int(value)
+                lines.append(f"Content-Length: {length}")
+            elif key not in ("host", "connection", "keep-alive", "proxy-connection", "proxy-authorization", "upgrade"):
+                lines.append(field)
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"), length or 0
+
+    async def plain_exchange(self, request, length, reader, writer, remote_reader, upstream):
+        upstream.write(request)
+        await asyncio.wait_for(upstream.drain(), self.IDLE_TIMEOUT)
+        while length:
+            chunk = await asyncio.wait_for(reader.read(min(length, 65536)), self.IDLE_TIMEOUT)
+            if not chunk:
+                return
+            length -= len(chunk)
+            upstream.write(chunk)
+            await asyncio.wait_for(upstream.drain(), self.IDLE_TIMEOUT)
+        # The response is opaque, including informational headers and trailers.
+        await self.relay(remote_reader, writer)
+        # Half-close and drain queued pipelined bytes so closing does not emit TCP RST.
+        if writer.can_write_eof():
+            try:
+                writer.write_eof()
+            except OSError:
+                pass
+        for _ in range(16):
+            try:
+                if not await asyncio.wait_for(reader.read(65536), 0.01):
+                    break
+            except (asyncio.TimeoutError, OSError):
+                break
+
     async def handle(self, reader, writer):
         task = asyncio.current_task()
         upstream = None
@@ -511,10 +567,12 @@ class GuardProxy:
             credentials = [line.split(":", 1)[1].strip() for line in lines[1:] if line.lower().startswith("proxy-authorization:")]
             if len(credentials) != 1 or not hmac.compare_digest(credentials[0].encode(), self.authorization.encode()):
                 writer.write(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="house"\r\nContent-Length: 0\r\n\r\n')
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), self.IDLE_TIMEOUT)
                 return
+            if any(re.search(r"[\x00-\x08\x0a-\x1f\x7f]", line) for line in lines):
+                raise ValueError("invalid request header")
             method, raw, version = lines[0].split(" ")
-            if version not in ("HTTP/1.0", "HTTP/1.1"):
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", method) or "\t" in raw or version not in ("HTTP/1.0", "HTTP/1.1"):
                 raise ValueError("invalid protocol")
             tunnel = method == "CONNECT"
             url = urlsplit("//" + raw if tunnel else raw)
@@ -525,6 +583,8 @@ class GuardProxy:
                     raise ValueError("invalid tunnel")
             elif url.scheme not in ("http", "ws"):
                 raise ValueError("invalid scheme")
+            else:
+                request, length = self.plain_request(method, url, version, lines[1:-2])
             port = 80 if url.port is None else url.port
             addresses = await self.target(url.hostname, port)
             failures = []
@@ -544,22 +604,14 @@ class GuardProxy:
             if tunnel:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await asyncio.wait_for(writer.drain(), self.IDLE_TIMEOUT)
+                # Active HTTPS/WSS tunnels stay open across idle-bounded relays; plain HTTP uses TRANSFER_TIMEOUT.
+                pumps = [asyncio.create_task(self.relay(reader, upstream)),
+                         asyncio.create_task(self.relay(remote_reader, writer))]
+                await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
             else:
-                # Origin form and a canonical Host keep routing tied to the checked authority.
-                headers = []
-                for line in lines[1:-2]:
-                    name, value = line.split(":", 1)
-                    if name.lower() not in ("host", "proxy-connection", "proxy-authorization"):
-                        headers.append(f"{name}:{value}")
-                path = url.path or "/"
-                if url.query:
-                    path += "?" + url.query
-                request = "\r\n".join([f"{method} {path} {version}", f"Host: {url.netloc}"] + headers) + "\r\n\r\n"
-                upstream.write(request.encode("iso-8859-1"))
-                await asyncio.wait_for(upstream.drain(), self.IDLE_TIMEOUT)
-            pumps = [asyncio.create_task(self.relay(reader, upstream)),
-                     asyncio.create_task(self.relay(remote_reader, writer))]
-            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+                # A trickle of bytes can reset an idle timer but not this deadline.
+                await asyncio.wait_for(self.plain_exchange(request, length, reader, writer, remote_reader, upstream),
+                                       self.TRANSFER_TIMEOUT)
         except (ValueError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
             if upstream is None:
                 await self.refuse(writer, str(exc) if isinstance(exc, ValueError)
@@ -580,11 +632,13 @@ class GuardProxy:
 
     async def stop(self):
         self.server.close()
-        await self.server.wait_closed()
+        if hasattr(self.server, "abort_clients"):
+            self.server.abort_clients()
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.server.wait_closed()
 
     def __enter__(self):
         self.loop = asyncio.new_event_loop()
@@ -947,6 +1001,11 @@ def autostart(p: dict):
     python = p["python"] if os.access(p["python"], os.X_OK) else sys.executable
     os.makedirs(os.path.dirname(p["log"]), exist_ok=True)
     command = [python, os.path.abspath(__file__), "daemon"]
+    # The CLI may also be started directly from a shell with service credentials.
+    env = {key: value for key, value in os.environ.items()
+           if key in ("HOME", "PATH", "USER", "LANG", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "EMBERVY_HOME",
+                      "PLAYWRIGHT_BROWSERS_PATH", "BROWSE_IDLE_MINUTES", "BROWSE_MAX_MB")
+           or key.startswith(("LC_", "EMBERVY_BROWSER_", "EMBERVY_BROWSE_"))}
     scope = os.environ.get('EMBERVY_SYSTEMD_SCOPE')
     private = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'), 'systemd/private')
     try:
@@ -960,13 +1019,11 @@ def autostart(p: dict):
         command = ['systemd-run', '--user', '--collect', '--service-type=exec',
                    '--property=StandardOutput=append:' + p['log'],
                    '--property=StandardError=append:' + p['log'],
-                   *['--setenv=' + key + '=' + value for key, value in os.environ.items()
-                     if key in ('HOME', 'PATH', 'PLAYWRIGHT_BROWSERS_PATH', 'BROWSE_IDLE_MINUTES', 'BROWSE_MAX_MB')
-                     or key.startswith('EMBERVY_BROWSER_') or key == 'EMBERVY_HOME'], '--',
+                   *['--setenv=' + key + '=' + value for key, value in env.items()], '--',
                    *[arg.replace('$', '$$') for arg in command]]
     with open(p["log"], "ab") as log:
         return subprocess.Popen(
-            command,
+            command, env=env,
             stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
         )
 

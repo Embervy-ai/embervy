@@ -56,6 +56,18 @@ describe("envelope: the header alone decides", () => {
     expect(e.data).toContain("Bcc: hidden@example.com"); // quoted text stays as written
     expect(e.data).toContain(" \"Doe, John\" <john@example.org>"); // folding kept
   });
+  test("a bare carriage return separates sender fields before authorization", async () => {
+    const raw = "Subject: test\rFrom: other@example.test\r\nTo: recipient@example.test\r\n\r\nText";
+    expect(envelope(raw).from).toBe("other@example.test");
+    expect(() => envelope(`From: agent@example.org\n${raw}`)).toThrow(/multiple From/);
+    expect((await sendRaw(account(1), Buffer.from(raw))).detail).toContain("From is not the account");
+  });
+  test("uniform line endings survive envelope parsing", () => {
+    for (const nl of [CRLF, "\n"]) {
+      const raw = ["From: agent@example.org", "To: recipient@example.test", "", "Text"].join(nl);
+      expect(envelope(raw).data).toBe(raw);
+    }
+  });
   test("LF-only drafts work the same", () => {
     expect(envelope(draft.replaceAll(CRLF, "\n")).recipients).toEqual(["alice@example.org", "john@example.org", "carol@example.org", "secret@example.org"]);
   });

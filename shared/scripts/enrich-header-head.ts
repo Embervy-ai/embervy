@@ -102,7 +102,7 @@ async function main(): Promise<void> {
   let answer: string;
   switch (head) {
     case "gpt": case "api": case "grok": answer = await httpHeader(system, prompt, false); break;
-    case "kimi": case "glm": answer = await httpHeader(system, prompt, true); break;
+    case "kimi": case "glm": case "minimax": answer = await httpHeader(system, prompt, true); break;
     case "agy": answer = await acpHeader(system, prompt); break;
     default: throw new HeaderError("Unknown enrichment head");
   }

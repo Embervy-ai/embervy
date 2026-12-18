@@ -511,6 +511,27 @@
       saveTimer = setTimeout(autosave, 400);
     });
 
+    // Paste plain text only so copied dark chat bubbles do not carry inline colors into the notepad.
+    editor.addEventListener("paste", (e) => {
+      const text = (e.clipboardData || window.clipboardData)?.getData("text/plain");
+      if (text == null) return;
+      e.preventDefault();
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return;
+      sel.deleteFromDocument();
+      const frag = document.createDocumentFragment();
+      const lines = text.split(/\r?\n/);
+      lines.forEach((line, i) => {
+        frag.appendChild(document.createTextNode(line));
+        if (i < lines.length - 1) frag.appendChild(document.createElement("br"));
+      });
+      const last = frag.lastChild;
+      const range = sel.getRangeAt(0);
+      range.insertNode(frag);
+      if (last) { range.setStartAfter(last); range.collapse(true); sel.removeAllRanges(); sel.addRange(range); }
+      editor.dispatchEvent(new Event("input"));
+    });
+
     notesBtn.addEventListener("click", () => {
       overlay.hidden = false;
       editor.focus();
@@ -1902,6 +1923,7 @@
     addButton("↩", () => window.startReply(msgId), t("chat.picker.reply"));
     addButton("⧉", () => window.copyMessage(msgId), t("chat.picker.copy"));
     addButton("¶", () => window.enableSelect(msgId), t("chat.picker.select"));
+    if (featureEnabled("notes")) addButton("📝", () => window.openInNotes(msgId), t("chat.picker.notes"));
     if (msgId) addButton("🔖", () => toggleKept(msgId), keptEntries.some(entry => entry.message_id === msgId) ? t("kept.remove") : t("kept.keep"));
 
     msgEl.appendChild(picker);
@@ -2154,6 +2176,31 @@
     document.querySelectorAll(".message.selectable").forEach(el => el.classList.remove("selectable"));
     const div = document.querySelector(`[data-msg-id="${msgId}"]`);
     if (div) div.classList.add("selectable");
+  };
+
+  window.openInNotes = function(msgId) {
+    const picker = document.querySelector(".emoji-picker");
+    if (picker) picker.remove();
+    if (!featureEnabled("notes")) return;
+    const div = document.querySelector(`[data-msg-id="${msgId}"]`);
+    if (!div) return;
+    const text = (div._rawText && div._rawText.trim()) || messageSnippetFull(div);
+    const overlay = document.getElementById("notes-overlay");
+    const editor = document.getElementById("notes-textarea");
+    if (!overlay || !editor) return;
+    const paragraph = document.createElement("div");
+    paragraph.textContent = text;
+    if (editor.innerText.trim()) editor.appendChild(document.createElement("br"));
+    editor.appendChild(paragraph);
+    localStorage.setItem("embervy-notes-html", editor.innerHTML);
+    overlay.hidden = false;
+    editor.focus();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
   };
   document.addEventListener("touchstart", (e) => {
     const sel = document.querySelector(".message.selectable");
@@ -3835,6 +3882,7 @@
     return family ? (family.models.find((m) => m.current) || family.models[0] || null) : null;
   }
   function bmSelectHead(name) {
+    if (name !== bmSel.head) bmStopDevice();
     const head = bmHead(name);
     const family = bmDefaultFamily(head);
     const model = bmDefaultModel(family);
@@ -3978,7 +4026,7 @@
       for (const kind of ["claude", "gpt", "agy"]) {
         if (d.heads.some((h) => h.name === kind && ((!h.available && !h.current) || h.catalog?.lastFailure?.kind === "auth"))) {
           brainMenuBody.append(bmSignIn(kind));
-        }
+        } else if (kind === "gpt") bmStopDevice();
       }
     } else if (!brainMenuLoading) {
       const heads = bmSection(t("brainMenu.headsTitle"));
@@ -4100,12 +4148,105 @@
       placeholder: () => t("brainMenu.agySignIn.placeholder"), done: () => t("brainMenu.agySignIn.done"),
     },
   };
+  let bmDevice = null;
+  function bmCancelDevice(attemptId) {
+    if (!attemptId) return;
+    fetch(`${BM_SIGNIN.gpt.route}/device/cancel`, {
+      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ attemptId }), keepalive: true,
+    }).catch(() => {});
+  }
+  function bmStopDevice(completed = false) {
+    if (!bmDevice) return;
+    clearTimeout(bmDevice.timer);
+    bmDevice.controller.abort();
+    if (!completed) bmCancelDevice(bmDevice.attemptId);
+    bmDevice = null;
+  }
+  async function bmDeviceRequest(attempt, step) {
+    if (attempt !== bmDevice) return;
+    try {
+      const res = await fetch(`${BM_SIGNIN.gpt.route}/device/${step}`, {
+        method: "POST", credentials: "include",
+        // Let a late start return its ID so it can be revoked without cancelling another window.
+        ...(step === "poll" ? { signal: attempt.controller.signal, headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ attemptId: attempt.attemptId }) } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (step === "start") attempt.attemptId = data.attemptId;
+      if (attempt !== bmDevice) {
+        if (step === "start") bmCancelDevice(attempt.attemptId);
+        return;
+      }
+      if (!res.ok || !data.ok) throw new Error(data.error || t("brainMenu.gptSignIn.failed"));
+      if (step === "start") {
+        if (!attempt.attemptId || !data.userCode || data.verificationUrl !== "https://auth.openai.com/codex/device" || !(data.intervalSec >= 1 && data.intervalSec <= 30)) {
+          throw new Error(t("brainMenu.gptSignIn.failed"));
+        }
+        attempt.code = data.userCode;
+        attempt.url = data.verificationUrl;
+        attempt.delay = data.intervalSec * 1000;
+        renderBrainMenu();
+      } else if (data.status === "ok") {
+        bmStopDevice(true);
+        brainMenuMsg = { text: BM_SIGNIN.gpt.done() };
+        return loadBrainMenu({ keepSelection: true });
+      } else if (data.status !== "pending") {
+        throw new Error(t("brainMenu.gptSignIn.failed"));
+      }
+      // Schedule only after the previous check has completed.
+      if (attempt === bmDevice) attempt.timer = setTimeout(() => bmDeviceRequest(attempt, "poll"), attempt.delay);
+    } catch (error) {
+      if (attempt !== bmDevice) return;
+      bmStopDevice();
+      brainMenuMsg = { text: error.message || t("brainMenu.gptSignIn.failed"), error: true };
+      renderBrainMenu();
+    }
+  }
+  function bmDeviceControls(section) {
+    const attempt = bmDevice;
+    const security = bmEl("a", "bm-link", t("brainMenu.gptSignIn.security"));
+    security.href = "https://chatgpt.com/settings/security";
+    security.target = "_blank";
+    security.rel = "noopener noreferrer";
+    section.append(security);
+    const row = bmEl("div", "bm-device-row");
+    if (!attempt) {
+      const button = bmButton(t("brainMenu.gptSignIn.device"), () => {
+        bmSignIns.gpt = { url: "", code: "", busy: false };
+        brainMenuMsg = null;
+        bmDevice = { controller: new AbortController(), timer: null };
+        renderBrainMenu();
+        return bmDeviceRequest(bmDevice, "start");
+      }, "bm-apply");
+      button.disabled = bmSignIns.gpt.busy;
+      row.append(button);
+    } else {
+      if (attempt.code) {
+        const link = bmEl("a", "bm-link", attempt.url);
+        link.href = attempt.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        section.append(bmEl("p", "brain-menu-note", t("brainMenu.gptSignIn.verify")), link);
+        const copy = bmButton(t("keyField.copy"), async () => {
+          const copied = await copyPlainText(attempt.code, section);
+          copy.textContent = t(copied ? "keyField.copied" : "keyField.notCopied");
+        });
+        row.append(bmEl("code", "bm-device-code", attempt.code), copy);
+      }
+      row.append(bmEl("span", "brain-menu-note", (attempt.code ? t("brainMenu.gptSignIn.waiting") : t("brainMenu.claudeSignIn.working"))),
+        bmButton(t("brainMenu.gptSignIn.cancel"), () => { bmStopDevice(); renderBrainMenu(); }));
+    }
+    section.append(row);
+  }
   function bmSignIn(kind) {
     const k = BM_SIGNIN[kind];
     const st = bmSignIns[kind];
     const section = bmSection(k.title());
     section.append(bmEl("p", "brain-menu-note", k.note()));
+    if (kind === "gpt") bmDeviceControls(section);
     const start = bmButton(st.url ? t("brainMenu.claudeSignIn.again") : k.start(), async () => {
+      bmStopDevice();
       bmSignIns[kind] = { url: "", code: "", busy: true };
       brainMenuMsg = { text: t("brainMenu.claudeSignIn.working") };
       renderBrainMenu();
@@ -4125,7 +4266,7 @@
         brainMenuMsg = { text: e && e.message ? e.message : String(e), error: true };
       }
       renderBrainMenu();
-    }, "bm-apply");
+    }, kind === "gpt" ? "bm-redirect" : "bm-apply");
     start.disabled = st.busy;
     const row = bmEl("div", "bm-apply-row");
     row.append(start);
@@ -4243,6 +4384,7 @@
       effort ? t("brainMenu.withEffort", { level: effort }) : "",
     ].filter(Boolean).join("\n\n");
     if (!window.confirm(question)) return;
+    bmStopDevice();
     brainMenuBusy = true;
     brainMenuMsg = { text: t("brainMenu.sending", { target }) };
     renderBrainMenu();
@@ -4314,6 +4456,7 @@
   function closeBrainMenu(focus = true) {
     if (!brainMenuOverlay || brainMenuOverlay.hidden) return;
     clearTimeout(bmReloadTimer);
+    bmStopDevice();
     bmKeyForm = null;
     renderBrainMenu(); // Drop any password input instead of leaving it in the hidden overlay.
     brainMenuOverlay.hidden = true;

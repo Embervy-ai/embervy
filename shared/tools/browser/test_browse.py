@@ -3,6 +3,7 @@ Stdlib only; needs neither Playwright nor Chromium.
 Run: python3 -m unittest shared/tools/browser/test_browse.py
 """
 # Tests browser guards and capture commands without a browser installation.
+import asyncio
 import http.client
 import os
 from pathlib import Path
@@ -301,7 +302,16 @@ class RestartTest(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as home, patch.object(subprocess, "Popen") as spawn:
             p = browse.paths({"EMBERVY_HOME": home})
-            child = browse.autostart(p)
+            with patch.dict(os.environ, {"OPENROUTER_API_KEY": "secret", "APP_PUSH_TOKEN": "private",
+                                         "EMBERVY_BROWSE_IDLE_MINUTES": "5", "BROWSE_MAX_MB": "512",
+                                         "EMBERVY_BROWSER_PROFILE": home}, clear=True):
+                child = browse.autostart(p)
+        env = spawn.call_args.kwargs["env"]
+        self.assertNotIn("OPENROUTER_API_KEY", env)
+        self.assertNotIn("APP_PUSH_TOKEN", env)
+        self.assertEqual(env["EMBERVY_BROWSE_IDLE_MINUTES"], "5")
+        self.assertEqual(env["BROWSE_MAX_MB"], "512")
+        self.assertEqual(env["EMBERVY_BROWSER_PROFILE"], home)
         self.assertIs(child, spawn.return_value)
         self.assertTrue(spawn.call_args.kwargs["start_new_session"])
         self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)
@@ -498,13 +508,15 @@ class AddressTest(unittest.TestCase):
                    "169.254.169.254", "100.64.0.1", "224.0.0.1", "240.0.0.1",
                    "0.0.0.0", "192.0.2.1", "::", "::1", "fc00::1", "fe80::1",
                    "ff02::1", "2001:db8::1", "100::1", "fe80::1%eth0",
-                   "2002:7f00:1::1", "64:ff9b::7f00:1"]
+                   "2002:7f00:1::1", "64:ff9b::7f00:1", "64:ff9b:1::10.0.0.1",
+                   "::ffff:8.8.8.8", "::8.8.8.8", "::169.254.169.254", "fec0::1",
+                   "2001:0:808:808::f5ff:fffe", "64:ff9b::169.254.169.254", "64:ff9b::224.0.0.1"]
         for address in blocked:
             with self.subTest(address=address):
                 self.assertFalse(browse.public_address(address))
                 if ":" not in address:
                     self.assertFalse(browse.public_address("::ffff:" + address))
-        for address in ("8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8"):
+        for address in ("8.8.8.8", "2606:4700:4700::1111", "64:ff9b::8.8.8.8", "64:ff9b::808:808"):
             self.assertTrue(browse.public_address(address))
 
     def test_launch_arguments(self):
@@ -541,7 +553,8 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
         async def connector(address, port):
             self.connections.append((address, port))
-            return asyncio.StreamReader(), Writer()
+            self.remote = asyncio.StreamReader()
+            return self.remote, Writer()
 
         self.proxy = browse.GuardProxy(resolver, connector, self.logs.append)
         await self.proxy.start()
@@ -674,6 +687,120 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"GET /path?q=1 HTTP/1.1\r\nHost: example.test\r\n", self.upstream_data)
         self.assertNotIn(b"wrong.test", self.upstream_data)
 
+    async def wait_for_request(self):
+        async def ready():
+            while b"\r\n\r\n" not in self.upstream_data:
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(ready(), 1)
+
+    async def test_one_request_even_with_a_body_and_pipeline(self):
+        second = "GET http://other.test/second HTTP/1.1\r\nHost: other.test\r\n\r\n"
+        reader, writer = await self.request(
+            "POST http://example.test/first HTTP/1.1\r\nConnection: keep-alive\r\n"
+            "Proxy-Connection: keep-alive\r\nContent-Length: 4\r\n\r\nbody" + second)
+        await self.wait_for_request()
+        writer.write(second.encode())
+        await writer.drain()
+        self.remote.feed_data(b"HTTP/1.1 204 No Content\r\n\r\n")
+        self.remote.feed_eof()
+        self.assertIn(b"204", await asyncio.wait_for(reader.read(), 1))
+        self.assertEqual(self.upstream_data, b"POST /first HTTP/1.1\r\nHost: example.test\r\n"
+                         b"Connection: close\r\nContent-Length: 4\r\n\r\nbody")
+        self.assertEqual(len(self.connections), 1)
+
+    async def test_ambiguous_request_framing_is_rejected(self):
+        for fields in ("Content-Length: 1\r\nContent-Length: 2", "Transfer-Encoding: chunked",
+                       "Content-Length : 2", "X-Test: value\nContent-Length: 3", "Content-Length: -1"):
+            reader, _ = await self.request(f"POST http://example.test/ HTTP/1.1\r\n{fields}\r\n\r\n")
+            self.assertIn(b"403", await asyncio.wait_for(reader.read(), 1))
+        self.assertEqual(self.connections, [])
+
+    async def test_response_stream_is_byte_exact(self):
+        for response in (
+                b"HTTP/1.1 200 OK\r\nX-Long: " + b"a" * 100000 + b"\r\n\r\nbody",
+                b"HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\nX-End: yes\r\n\r\n",
+                b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.0 404 Custom message\r\n\r\n\xff"):
+            self.upstream_data.clear()
+            reader, _ = await self.request("GET http://example.test/ HTTP/1.1\r\n\r\n")
+            await self.wait_for_request()
+            self.remote.feed_data(response[:8])
+            self.assertEqual(await asyncio.wait_for(reader.readexactly(8), 1), response[:8])
+            self.remote.feed_data(response[8:])
+            self.remote.feed_eof()
+            self.assertEqual(await asyncio.wait_for(reader.read(), 1), response[8:])
+
+    async def test_incomplete_request_header_times_out(self):
+        self.proxy.CONNECT_TIMEOUT = 0.05
+        reader, _ = await self.request("GET http://example.test/ HTTP/1.1\r\n")
+        self.assertIn(b"403", await asyncio.wait_for(reader.read(), 1))
+        self.assertFalse(self.proxy.tasks)
+        self.assertEqual(self.connections, [])
+
+    async def test_idle_body_and_response_release_the_slot(self):
+        self.proxy.MAX_CONNECTIONS = 1
+        self.proxy.IDLE_TIMEOUT = 0.05
+        for length in (4, 0):
+            reader, _ = await self.request(f"POST http://example.test/ HTTP/1.1\r\nContent-Length: {length}\r\n\r\n")
+            self.assertEqual(await asyncio.wait_for(reader.read(), 1), b"")
+            self.assertFalse(self.proxy.tasks)
+        self.assertEqual(len(self.connections), 2)
+
+    async def test_active_connect_tunnel_survives_past_transfer_timeout(self):
+        async def echo(reader, writer):
+            try:
+                while data := await reader.read(1024):
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        upstream = await asyncio.start_server(echo, "127.0.0.1", 0)
+        up_port = upstream.sockets[0].getsockname()[1]
+        proxy = browse.GuardProxy(allow=f"127.0.0.1:{up_port}")
+        proxy.TRANSFER_TIMEOUT = 0.25
+        proxy.IDLE_TIMEOUT = 2.0
+        proxy.CONNECT_TIMEOUT = 2.0
+        await proxy.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+            writer.write(f"CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nProxy-Authorization: {proxy.authorization}\r\n\r\n".encode())
+            await writer.drain()
+            head = await reader.readuntil(b"\r\n\r\n")
+            self.assertIn(b"200 Connection Established", head)
+            for i in range(8):
+                await asyncio.sleep(0.06)
+                payload = f"ping-{i}\n".encode()
+                writer.write(payload)
+                await writer.drain()
+                got = await asyncio.wait_for(reader.readexactly(len(payload)), 1.0)
+                self.assertEqual(got, payload)
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await proxy.stop()
+            upstream.close()
+            await upstream.wait_closed()
+
+    async def test_trickle_has_a_deadline_and_stop_cancels_active_reads(self):
+        self.proxy.TRANSFER_TIMEOUT = 0.15
+        reader, _ = await self.request("GET http://example.test/ HTTP/1.1\r\n\r\n")
+        await self.wait_for_request()
+        for _ in range(60):
+            if reader.at_eof():
+                break
+            self.remote.feed_data(b"x")
+            if not await asyncio.wait_for(reader.read(1), 1):
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(reader.at_eof())
+        self.assertFalse(self.proxy.tasks)
+        self.proxy.TRANSFER_TIMEOUT = 60
+        self.upstream_data.clear()
+        await self.request("GET http://example.test/ HTTP/1.1\r\n\r\n")
+        await self.wait_for_request()
+        await asyncio.wait_for(self.proxy.stop(), 1)
+        self.assertFalse(self.proxy.tasks)
+
     async def test_connection_limit(self):
         self.proxy.MAX_CONNECTIONS = 1
         self.assertIn(b"200", await self.status("example.test:443"))
@@ -716,7 +843,7 @@ class AllowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_metadata_never_passes(self):
         hosts = ("169.254.169.254", "fd00:ec2::254", "::ffff:169.254.169.254",
-                 "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1")
+                 "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "::169.254.169.254", "64:ff9b:1::a9fe:a9fe")
         proxy = browse.GuardProxy(allow=",".join(hosts))
         for host in hosts:
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, "metadata"):

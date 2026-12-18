@@ -2,6 +2,52 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.17 (2026-12-18)
+
+### After updating
+
+- **Redeploy the archive worker.** The archive changes below need the new `rag` worker. The new `deleted` column is added by the worker itself on first use; there is no manual migration.
+- **Gemini houses on `agy` 1.5.32 or newer** can raise their window to `1000000` (`BRAIN_AGY_CONTEXT`, and `state/brain-head.json` if it pins a window). Houses that stay at 510k are unchanged.
+
+### Security and network
+
+- **Browser guard proxy.** One request per connection, with timeouts; private networks are refused over IPv6 and NAT64 as well, while NAT64 addresses that map to a public IPv4 address are now allowed. Active HTTPS and WebSocket tunnels are no longer cut after 120 seconds, and a receive error on tunnelled sockets is fixed.
+- **Calendar links.** Subscribed calendar addresses go through the same network guard as the browser.
+- **Mail.** Line endings in outgoing SMTP data are normalised.
+- **Brain.** The browser's reduced environment is also applied when Brain starts it. The Gemini sign-in code is passed on standard input, not as a program argument.
+- **Updates.** `update.sh` unpacks with `tar --no-same-owner --no-same-permissions`.
+- **Claude Code houses** route archive requests to the configured archive backend.
+
+### Archive (rag worker)
+
+- **Uploads and deletions cannot damage each other.** Chunks are written to storage before their vectors, every upload and deletion carries its own generation, and an interrupted older upload can no longer remove a newer one. Repair counts include completed repairs only.
+
+### Heads
+
+- **Sign in to ChatGPT with a device code.** The Brain menu and `shared/scripts/chatgpt-signin-cli.ts --device` (codex route) show a short code to enter on OpenAI's page, with cancel and a way back to the redirect sign-in. The sign-in check has a timeout.
+- **No raw binary in an API head's window.** When a tool returns an image, audio or other binary block, Brain's API heads (ChatGPT, Grok, `api`) now receive a short placeholder with type and size, and the text parts in full. Before, the base64 data was passed on as text and could fill the window in one step. Provider error codes on failed responses are no longer cut off.
+- **A read-only temp directory no longer blocks archiving.** If the optional header step cannot create its temporary folder, the session is archived without it.
+- **Gemini window above 510k.** With `BRAIN_AGY_CONTEXT` above 510,000, Brain passes `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 95 % of the configured window to `agy` (e.g. `950K` at 1M, `665K` at 700k; override via `BRAIN_AGY_AUTO_COMPACT_OVERRIDE` or an existing `AGY_CLI_AUTO_COMPACT_OVERRIDE`).
+- **ChatGPT adapter: where the system text travels.** New optional setting `ADAPTER_SYSTEM_PLACEMENT` (`instructions`, the default, or `developer`). The default ChatGPT model (`gpt-6.3-astra`) is on the Astra line, where the subscription backend does not serve the `instructions` field from the prompt cache; `developer` sends the system text as one leading developer message instead. Measured figures and what to know before switching are in `shared/tools/CHATGPT-ADAPTER.md`. Not yet run in a lived-in house; the default is unchanged.
+
+### Voice
+
+- **Gemini 3.8 Flash TTS as a second voice engine.** Configure `VOICE_ENGINE=gemini` with `GEMINI_API_KEY` in the house's `.env` (not yet wired into the installer; sends spoken reply text to Google). Changes of register are spoken as separate requests, a rate limit falls back to the lite model, an unknown `VOICE_ENGINE` value is an error instead of a silent default, and `house-docs` now recognizes Gemini voice as active.
+
+### App
+
+- **Open in Notes.** The bubble menu can open a message in the notepad, and pasting into the notepad inserts plain text.
+
+### Installer
+
+- **Repair and re-run fixes.** A changed classifier address no longer inherits the OpenRouter key; changing the mailbox resets older SMTP overrides; repair preserves read-only mail mode, an explicitly disabled archive header step, and existing keys unless explicitly removed; Cloudflare tunnel updates stop on malformed rules and preserve unrelated routes; rotating keys does not disconnect a running house from its archive; the app data directory setting reaches Brain's inbox and calendar.
+- **New Gemini houses** start with a 1M window, warning at 650k and cut at 700k.
+- **Cloudflare tunnel rules** with an empty `path` field are accepted.
+
+### Documentation
+
+- README and docs: positioning, the five verified heads, the status of local model servers, the heads the prompt-cache figure was measured on, and the Brain cache-ping reference.
+
 ## 1.0.16 (2026-12-16)
 
 ### Heads and reliability

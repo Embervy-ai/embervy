@@ -33,6 +33,25 @@ const VERBOSITY = process.env.ADAPTER_VERBOSITY || "";
 const REASONING_CONTEXT = process.env.ADAPTER_REASONING_CONTEXT || "";
 const BACKEND = "https://chatgpt.com/backend-api/codex/responses";
 
+// Where the system text travels. On the subscription backend the Astra line never serves
+// `instructions` from the prompt cache; the same text as a leading developer message is cached
+// from the second request on. Measured 17 Dec 2026 with a fixed ~33.8k-token block over four
+// growing requests: gpt-6.2-astra and gpt-6.3-astra cached 0 tokens of `instructions` and all
+// but the newest tail of the leading message; gpt-5.6-sol and gpt-6.1-sol cached both forms.
+export type SystemPlacement = "instructions" | "developer";
+export const SYSTEM_POINTER = "Your system instructions are in the first developer message of this conversation. Follow that message as your system prompt.";
+export function resolveSystemPlacement(raw: string | undefined): SystemPlacement {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (!value || value === "instructions") return "instructions";
+  if (value === "developer") return "developer";
+  console.warn("[adapter] ADAPTER_SYSTEM_PLACEMENT must be instructions or developer; using instructions");
+  return "instructions";
+}
+const SYSTEM_PLACEMENT = resolveSystemPlacement(process.env.ADAPTER_SYSTEM_PLACEMENT);
+function systemAsDeveloperItem(text: string): any {
+  return { type: "message", role: "developer", content: [{ type: "input_text", text }] };
+}
+
 function applyReasoningKnobs(body: any, effort: string): void {
   if (effort) body.reasoning = { ...(body.reasoning ?? {}), effort };
   if (REASONING_CONTEXT) body.reasoning = { ...(body.reasoning ?? {}), context: REASONING_CONTEXT };
@@ -296,8 +315,10 @@ function fingerprint(body: any, session = ""): Fingerprint {
   };
 }
 // Side calls (titles, summaries) are tiny and have their own prefix.
-function isMainCall(fp: Fingerprint, totalTokens: number): boolean {
-  return fp.items.length >= 4 || totalTokens > 20000;
+export function isMainCall(fp: Pick<Fingerprint, "items" | "kinds">, totalTokens: number): boolean {
+  // A leading developer message is the system text (ADAPTER_SYSTEM_PLACEMENT=developer), not a turn.
+  const turns = fp.kinds[0] === "developer/message" ? fp.items.length - 1 : fp.items.length;
+  return turns >= 4 || totalTokens > 20000;
 }
 function commonPrefix(prev: Fingerprint, fp: Fingerprint): number {
   let i = 0;
@@ -421,7 +442,8 @@ function lastNonReasoning(input: any[]): any {
 }
 // Position distinguishes repeated identical turns; context and text remain usable after a window cut.
 const countNR = (input: any[]) => (input ?? []).reduce((n, it) => n + (it?.type === "reasoning" ? 0 : 1), 0);
-function rememberReasoning(output: any[], requestInput: any[] = []): void {
+// Exported for the replay tests only.
+export function rememberReasoning(output: any[], requestInput: any[] = []): void {
   let pending: any[] = [];
   let ctx = ctxOf(lastNonReasoning(requestInput));
   let pos = countNR(requestInput);
@@ -496,9 +518,22 @@ function errorLogText(value: unknown, historicalImages: boolean): string {
   return (historicalImages ? message.replace(/[A-Za-z0-9+/=]{200,}/g, "[image base64 omitted]") : message).slice(0, 300);
 }
 
-export function chatToResponsesInput(messages: any[]): { instructions: string; input: any[] } {
+function chatSystemText(m: any): string {
+  return typeof m.content === "string" ? m.content
+    : Array.isArray(m.content) ? m.content.map((p: any) => p?.text ?? "").join("\n")
+    : String(m.content ?? "");
+}
+
+export function chatToResponsesInput(messages: any[], placement: SystemPlacement = SYSTEM_PLACEMENT): { instructions: string; input: any[] } {
   const systemParts: string[] = [];
-  const input: any[] = [];
+  const developer = placement === "developer";
+  // Only the developer placement reads the system messages up front, so the leading item is already
+  // counted when reasoning is recalled below. The instructions placement collects them in the loop,
+  // in the order and with the errors it always had.
+  if (developer) for (const m of messages) if (m?.role === "system") systemParts.push(chatSystemText(m));
+  // Empty system text gets no item: the pointer would point at nothing.
+  const lead = developer && systemParts.join("\n\n").trim() !== "";
+  const input: any[] = lead ? [systemAsDeveloperItem(systemParts.join("\n\n"))] : [];
   for (const m of messages) {
     const hasImages = Array.isArray(m.content) && m.content.some((p: any) =>
       p?.type === "image_url" || p?.type === "input_image" || p?.type === "image");
@@ -522,11 +557,9 @@ export function chatToResponsesInput(messages: any[]): { instructions: string; i
       input.push({ type: "message", role: "user", content });
       continue;
     }
-    // Keep the historical text-only wire representation, including newline joining.
+    // Keep the historical text-only wire representation, including newline joining (see chatSystemText).
     if (m.role === "system") {
-      systemParts.push(typeof m.content === "string" ? m.content
-        : Array.isArray(m.content) ? m.content.map((p: any) => p?.text ?? "").join("\n")
-        : String(m.content ?? ""));
+      if (!developer) systemParts.push(chatSystemText(m));
       continue;
     }
     if (m.role === "tool") {
@@ -552,7 +585,7 @@ export function chatToResponsesInput(messages: any[]): { instructions: string; i
       content: [{ type: m.role === "assistant" ? "output_text" : "input_text", text }],
     });
   }
-  const instructions = systemParts.length ? systemParts.join("\n\n") : "You are a helpful assistant.";
+  const instructions = lead ? SYSTEM_POINTER : systemParts.length ? systemParts.join("\n\n") : "You are a helpful assistant.";
   return { instructions, input };
 }
 
@@ -645,12 +678,14 @@ function anthropicTextOf(content: any): string {
   return "";
 }
 
-export function anthropicToResponsesInput(body: any): { instructions: string; input: any[] } {
+export function anthropicToResponsesInput(body: any, placement: SystemPlacement = SYSTEM_PLACEMENT): { instructions: string; input: any[] } {
   if (hasImageParts(body.system)) throw new ChatInputError("unsupported_image_role");
-  const instructions = typeof body.system === "string"
+  const system = typeof body.system === "string"
     ? body.system
-    : Array.isArray(body.system) ? body.system.map((b: any) => b.text ?? "").join("\n") : "You are a helpful assistant.";
-  const input: any[] = [];
+    : Array.isArray(body.system) ? body.system.map((b: any) => b.text ?? "").join("\n") : null;
+  const lead = placement === "developer" && !!system && system.trim() !== "";
+  const instructions = lead ? SYSTEM_POINTER : system ?? "You are a helpful assistant.";
+  const input: any[] = lead ? [systemAsDeveloperItem(system!)] : [];
   for (const m of body.messages ?? []) {
     const blocks = Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }];
     const texts = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
@@ -851,7 +886,7 @@ if (import.meta.main) Bun.serve({
     if (refusal) return refusal;
     const url = new URL(req.url);
     if (url.pathname === "/health" && req.method === "GET" && LOCAL_TOKEN && !bearerMatches(req.headers.get("authorization"), LOCAL_TOKEN)) return Response.json({ ok: true });
-    if (url.pathname === "/health") return Response.json({ ok: true, ...routeHealth(), backend: "chatgpt-oauth", model: MODEL, identity: IDENTITY, port: PORT, effort: EFFORT || null, verbosity: VERBOSITY || null, reasoning_context: REASONING_CONTEXT || null, reasoning_replay: REPLAY, web_search: WEB_SEARCH, native_web_search: NATIVE_WEB_SEARCH, quota, sticky_sessions: turnState.size, turn_state_recovery: TURN_STATE_RECOVERY ? { rotation_needed: [...recovery.values()].filter((r) => r.rotationNeeded).length, pending: [...recovery.values()].filter((r) => r.pending).length } : null });
+    if (url.pathname === "/health") return Response.json({ ok: true, ...routeHealth(), backend: "chatgpt-oauth", model: MODEL, identity: IDENTITY, port: PORT, effort: EFFORT || null, verbosity: VERBOSITY || null, reasoning_context: REASONING_CONTEXT || null, reasoning_replay: REPLAY, web_search: WEB_SEARCH, native_web_search: NATIVE_WEB_SEARCH, quota, sticky_sessions: turnState.size, turn_state_recovery: TURN_STATE_RECOVERY ? { rotation_needed: [...recovery.values()].filter((r) => r.rotationNeeded).length, pending: [...recovery.values()].filter((r) => r.pending).length } : null, system_placement: SYSTEM_PLACEMENT });
 
     let imageTurn = false;
     let historicalImages = false;

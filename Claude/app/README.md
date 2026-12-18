@@ -10,6 +10,10 @@ The PWA in `public/` is generic — login + chat + WebSocket + push + image /
 voice upload + reactions + settings. Nothing in `public/` is specific to one
 user.
 
+## Voice output
+
+`voice_reply` and `/api/tts` use ElevenLabs (MP3) by default. To use Gemini 3.8 Flash TTS (WAV), set `VOICE_ENGINE=gemini` and `GEMINI_API_KEY` and restart the app server. `GEMINI_VOICE_ID` accepts a built-in voice or a designed `voice_...` ID. Use `register` or inline tags such as `[whisper]` and `[normal]` to change delivery. A rate limit can switch to the configured Gemini fallback model, never to ElevenLabs.
+
 ## Appearance and the house clock
 
 Settings share the **name, title font, background mode and background photo** with every device in this house. Colors and opacity remain device choices, along with features, speech language and send behavior. **Use the house look** removes only device color/opacity overrides; it does not clear the shared name, font or photo. Presets also change only device colors.

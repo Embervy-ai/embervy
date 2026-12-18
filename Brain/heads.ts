@@ -3,6 +3,7 @@
 // an API head runs Brain's own OpenAI-compatible loop.
 
 import { existsSync } from "node:fs";
+import { isReadableRegularFile, resolveChatGptAuthFile } from "../shared/scripts/house-runtime";
 import { join, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { accountSeamFromEnv } from "./account";
@@ -20,12 +21,7 @@ export function claudeLoginAvailable(env: Record<string, string | undefined>): b
 }
 
 export function gptLoginAvailable(env: Record<string, string | undefined>): boolean {
-  const home = env.HOME?.trim() || homedir();
-  const raw = pick(env, "CHATGPT_AUTH_FILE");
-  const authPath = raw
-    ? (raw === "~" ? home : raw.startsWith("~/") ? join(home, raw.slice(2)) : raw)
-    : join(home, ".codex", "auth.json");
-  return existsSync(authPath);
+  return isReadableRegularFile(resolveChatGptAuthFile(env));
 }
 
 export function agyLoginAvailable(env: Record<string, string | undefined>): boolean {
@@ -127,14 +123,21 @@ import { tr } from "./texts";
 export function resolveHead(nameRaw: string, env: Env, transportOverride?: Transport): HeadSpec {
   const name = (nameRaw || "api").trim().toLowerCase();
   switch (name) {
-    case "agy": return {
-      name, transport: "pipe", pipeKind: "agy", endpoint: "", apiKey: "",
-      model: pick(env, "BRAIN_AGY_MODEL"), contextWindow: num(env, "BRAIN_AGY_CONTEXT", 510_000),
-      pipeBinary: pick(env, "BRAIN_AGY_BIN") || "agy",
-      pipeCwd: pick(env, "BRAIN_AGY_CWD", "BRAIN_CLAUDE_CWD") || import.meta.dir,
-      pipeEnv: {}, unavailable: (env.BRAIN_AGY_LOGIN_CHECK === "1" || !pick(env, "BRAIN_AGY_BIN")) && !agyLoginAvailable(env)
-        ? tr("Gemini (Antigravity) is not signed in on this server") : null,
-    };
+    case "agy": {
+      const window = num(env, "BRAIN_AGY_CONTEXT", 510_000);
+      // Antigravity CLI 1.5.32+ honours AGY_CLI_AUTO_COMPACT_OVERRIDE per ACP session.
+      const autoCompact = pick(env, "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE")
+        || (window > 510_000 ? `${Math.round((window * 0.95) / 1000)}K` : "");
+      return {
+        name, transport: "pipe", pipeKind: "agy", endpoint: "", apiKey: "",
+        model: pick(env, "BRAIN_AGY_MODEL"), contextWindow: window,
+        pipeBinary: pick(env, "BRAIN_AGY_BIN") || "agy",
+        pipeCwd: pick(env, "BRAIN_AGY_CWD", "BRAIN_CLAUDE_CWD") || import.meta.dir,
+        pipeEnv: autoCompact ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: autoCompact } : {},
+        unavailable: (env.BRAIN_AGY_LOGIN_CHECK === "1" || !pick(env, "BRAIN_AGY_BIN")) && !agyLoginAvailable(env)
+          ? tr("Gemini (Antigravity) is not signed in on this server") : null,
+      };
+    }
     case "claude": {
       const model = pick(env, "BRAIN_CLAUDE_MODEL", "BRAIN_MODEL_CLAUDE") || "claude-opus-5-5[1m]";
       return {

@@ -27,8 +27,9 @@ The checker is stopped before finalization and respawn. Do not add a second
 cron job. Standalone diagnosis: `bash "$EMBERVY_HOME/Claude/scripts/cache-ping.sh"`.
 Logs: `$EMBERVY_HOME/logs/cache-ping.log`.
 
-This is for the **Claude Code substrate**, including its alternative provider
-backends, not the separate Brain runtime.
+This file documents the **Claude Code loop** (`EMBERVY_CACHE_PING`). The separate
+Brain runtime has its own optional keep-warm switch (`BRAIN_CACHE_PING`, plus
+`BRAIN_AGY_SELF_TURNS=on` for Gemini — see `Brain/README.md` and `Brain/brain.env.example`).
 
 ## Interval and cost
 

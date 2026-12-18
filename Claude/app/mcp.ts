@@ -219,6 +219,7 @@ const BASE_TOOLS = [
         type: "object" as const,
         properties: {
           text: { type: "string", description: "What to say (Markdown is stripped for speech but kept for the transcript)" },
+          register: { type: "string", description: "Optional Gemini speaking register: normal, warm, whisper, soft, low, gentle, tired, cheerful, amused." },
           reply_to: { type: "string", description: "Optional app message_id to quote from the channel tag." },
         },
         required: ["text"],
@@ -380,7 +381,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
       const res = await fetch(`${APP_BASE}/api/internal/voice-broadcast`, {
         method: "POST",
         headers: internalAuthHeaders(),
-        body: JSON.stringify({ text, id, reply_to: msg.reply_to }),
+        body: JSON.stringify({ text, id, reply_to: msg.reply_to, register: typeof args?.register === "string" ? args.register : undefined }),
       });
       const data = await res.json().catch(() => null) as any;
       if (res.ok) return { content: [{ type: "text", text: `Voice sent (${data?.duration}s): ${text}` }] };

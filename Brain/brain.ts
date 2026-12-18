@@ -34,6 +34,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { isReadableRegularFile, resolveChatGptAuthFile } from "../shared/scripts/house-runtime";
 import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
@@ -94,7 +95,7 @@ import {
   birthRebuildNeeded, bridgeCapBytes, CACHE_PING_ORIGIN, captureJumpIfForeign, clipBridge, finishWakeBridge, fitBirthMaterial, isCachePingRecord, markOwnBridge, numberLine, SCHEDULED_SPEAKER, tailWholeTurns, writeWakeBridgeSync,
   type BridgeMode, type CutInfo, type WakeBridgeConfig, type WakeBuilt,
 } from "./wake-bridge";
-import { mergeDisallowedTools, pipeWebWiring, runWebTool, WEB_TOOL_NAMES, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type WebConfig, type WebToolPlan } from "./web-tools";
+import { browserEnv, mergeDisallowedTools, pipeWebWiring, runWebTool, WEB_TOOL_NAMES, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type WebConfig, type WebToolPlan } from "./web-tools";
 import { adapterCacheKey, adapterKnobMismatches, adapterPlanFromUnit, adapterUnitArgs, adapterUnitName, assessAdapter, createAdapterGate, ensureGptAdapterReady, gptAdapterContract, headStateCommit, snapshotFileBytes, headStateFor, isGptConnectionFailure, LEGACY_ADAPTER, loadHeadState, prepareMove, type AdapterContract, type AdapterPaths, type AdapterProbe, type AdapterStartPlan, type AdapterUnitSnapshot, type HeadState, type HeadStateCommit } from "./move";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -381,7 +382,7 @@ export interface PipeProfile {
 
 export function readPipeProfile(env: Record<string, string | undefined>, head?: HeadSpec): PipeProfile {
   const agy = head?.pipeKind === "agy";
-  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
+  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
   const selected = Object.fromEntries(keys.map((key) => [key, env[key]]));
   // For the reminder, unset means "0", not empty; /reload must notice that change.
   const stamps = Object.fromEntries(keys.map((key) => [key, createHash("sha256")
@@ -781,6 +782,18 @@ const toolRecords = new ToolRecordPolicy(process.env.BRAIN_TOOL_REFERENCES, logE
 // Logged as `internal_input`, not as an `origin`: the bridge skips every record
 // that carries an origin, and an internal input still belongs in the bridge.
 const syntheticInputs = new WeakSet<object>();
+const humanInputs = new WeakSet<object>();
+
+// Only trusted delivery metadata determines provenance. In particular a terminal
+// line quoting a gateway tag is still a person's input.
+function markInput(message: Message, input: Pick<TurnOptions, "source" | "selfKind"> & { kind?: string }, times: string[]) {
+  if (input.kind === "internal" || input.source === "internal" || input.selfKind === "scheduled") syntheticInputs.add(message);
+  else if (input.source === "terminal" || (input.source === "app" && times.length)) humanInputs.add(message);
+}
+function restoreInput(message: Message, record: Record<string, unknown>) {
+  if (record.internal_input === true) syntheticInputs.add(message);
+  else if (record.human_input === true && message.role === "user") humanInputs.add(message);
+}
 // Archive-only metadata must not become part of model-facing messages.
 const outreachTexts = new WeakMap<object, string>();
 
@@ -793,7 +806,7 @@ function logTurn(message: Message | Record<string, unknown>, fields: Record<stri
     ensureLogDirectory();
     const now = new Date();
     if (message.role === "assistant" && !speechIds.has(message)) speechIds.set(message, randomUUID());
-    appendFileSync(CONVERSATION_LOG, JSON.stringify({ ts: now.toISOString(), ...toolRecords.record(message), ...fields, ...(mailCalls.has(message) ? { mail_calls: mailCalls.get(message) } : {}), ...(speechIds.has(message) ? { speech_id: speechIds.get(message) } : {}), ...(syntheticInputs.has(message) ? { internal_input: true } : {}), ...(outreachTexts.has(message) ? { outreach_text: outreachTexts.get(message) } : {}) }) + "\n");
+    appendFileSync(CONVERSATION_LOG, JSON.stringify({ ts: now.toISOString(), ...toolRecords.record(message), ...fields, ...(mailCalls.has(message) ? { mail_calls: mailCalls.get(message) } : {}), ...(speechIds.has(message) ? { speech_id: speechIds.get(message) } : {}), ...(syntheticInputs.has(message) ? { internal_input: true } : humanInputs.has(message) ? { human_input: true } : {}), ...(outreachTexts.has(message) ? { outreach_text: outreachTexts.get(message) } : {}) }) + "\n");
     noteLoggedAt(message, now.getTime());
     if ((message as any).flag_action === "held" || stoppedRecordMessages.has((message as any).provider_message)
       || (message.role === "tool" && (stoppedRecordTools.has((message as any).tool_call_id) || stoppedTool(message.content, (message as any).is_error !== false)))) sanitizeStoppedConversation();
@@ -828,7 +841,9 @@ function retainHeldConversation(state: RuntimeState, id: string, stage: import("
     flag_keep_completed: stage !== "first turn after a cut", flag_keep_user: keepUser });
   const records = readFileSync(CONVERSATION_LOG, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
   for (const record of safeConversation(records)) if (record.flag_turn === id && ["user", "assistant", "tool"].includes(record.role)) {
-    state.history.push({ ...record, flag_at: record.flag_at ?? at });
+    const message = { ...record, flag_at: record.flag_at ?? at };
+    restoreInput(message, record);
+    state.history.push(message);
   }
 }
 
@@ -1232,7 +1247,7 @@ async function runBrowse(args: Record<string, any>): Promise<string> {
   const op = String(args.op ?? "").trim();
   if (!/^[a-z][a-z_-]*$/.test(op)) return "error: op is required";
   const argv = browseArgv(BROWSER_COMMAND, op, args.arg === undefined ? undefined : String(args.arg), args.arg2 === undefined ? undefined : String(args.arg2));
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const proc = Bun.spawn(argv, { env: browserEnv(process.env), stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const timer = setTimeout(() => { try { proc.kill("SIGTERM"); } catch { /* gone */ } }, 120_000);
   const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   await proc.exited;
@@ -1477,11 +1492,15 @@ export interface ReplyClassifierConfig {
 
 export const REPLY_CLASSIFIER_PROMPT = "This is the text portion of a complete AI-agent turn (possibly start and end, middle omitted). The text may be in ANY language — judge the content, not the language. Does it ANYWHERE contain a message DIRECTED AT THE HUMAN in front of the screen (addressing them, reporting to them, asking them something, telling them what to do)? Then answer REPLY. Only if EVERYTHING is purely an internal work note (status log, the agent talking to itself about its work steps): answer NOTE. When in doubt: REPLY. Answer ONLY with REPLY or NOTE.\n\n---\n";
 
-/** Long turns are shown as their first 700 and last 800 characters, so a
- * reply at the end of a long work turn is still seen. */
+/** Keep both ends within 1,600 UTF-8 bytes, including the seven-byte separator. */
 export function replyClassifierSnippet(text: string): string {
-  if (text.length <= 1600) return text;
-  return `${text.slice(0, 700)}\n[…]\n${text.slice(-800)}`;
+  if (Buffer.byteLength(text, "utf8") <= 1600) return text;
+  const bytes = Buffer.from(text, "utf8");
+  let end = 700, start = bytes.length - 800;
+  // Move both cuts away from UTF-8 continuation bytes, towards the retained ends.
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  while ((bytes[start] & 0xc0) === 0x80) start++;
+  return `${bytes.toString("utf8", 0, end)}\n[…]\n${bytes.toString("utf8", start)}`;
 }
 
 /** Fail-open: no key, an HTTP error, a timeout or an unreadable answer all
@@ -1547,8 +1566,12 @@ export function userLineSpeaker(content: string, userName = USER_NAME): string {
   return roomUserSpeaker(content, userName);
 }
 
+function isBridgeBlock(message: Message, content: string): boolean {
+  return !humanInputs.has(message) && content.startsWith("[bridge ");
+}
+
 export function countSubstantiveTurns(history: Message[]): number {
-  return history.filter((message) => message.role === "user" && Boolean((message.content ?? "").trim()) && !String(message.content).startsWith("[bridge ")).length;
+  return history.filter((message) => message.role === "user" && Boolean((message.content ?? "").trim()) && !isBridgeBlock(message, String(message.content))).length;
 }
 
 function realAssistantSpeech(message: Message): string {
@@ -1564,7 +1587,8 @@ export function countRealTurns(history: Message[]): number {
   return safeConversation(history, true).filter((message) => {
     if (message.role === "assistant") return Boolean(realAssistantSpeech(message));
     const content = (message.content ?? "").trim();
-    return message.role === "user" && !syntheticInputs.has(message) && Boolean(content) && !content.startsWith("[bridge ") && !systemLinePattern().test(content) && !SCHEDULED_LINE.test(content);
+    if (message.role !== "user" || !content || syntheticInputs.has(message)) return false;
+    return humanInputs.has(message) || (!content.startsWith("[bridge ") && !systemLinePattern().test(content) && !SCHEDULED_LINE.test(content));
   }).length;
 }
 
@@ -1587,6 +1611,7 @@ function housePromptLine(): RegExp {
 
 // The chronicle keeps conversation; the same prompt repeated in every session would come back through the inlet as memory.
 export function isHousePrompt(message: Message, content: string): boolean {
+  if (humanInputs.has(message)) return false;
   return syntheticInputs.has(message) || isScheduledTurn(content) || housePromptLine().test(content);
 }
 
@@ -1611,8 +1636,8 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
       if (message.role === "user") {
         const content = (message.content ?? "").trim();
         if (isHousePrompt(message, content)) continue;
-        if (!content || content.startsWith("[bridge ")) continue;
-        out += `\n---\n\n**${userLineSpeaker(content)}**\n\n${content}\n`;
+        if (!content || isBridgeBlock(message, content)) continue;
+        out += `\n---\n\n**${humanInputs.has(message) ? USER_NAME : userLineSpeaker(content)}**\n\n${content}\n`;
       } else if (message.role === "assistant") {
         const content = archiveSpeech(message);
         if (content) out += `\n---\n\n**${WORKER_NAME}**\n\n${content}\n`;
@@ -1637,8 +1662,8 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
     if (message.role === "user") {
       const content = (message.content ?? "").trim();
       if (isHousePrompt(message, content)) continue;
-      if (!content || content.startsWith("[bridge ")) continue;
-      lines.push(`**${userLineSpeaker(content)}**`, "", content, "");
+      if (!content || isBridgeBlock(message, content)) continue;
+      lines.push(`**${humanInputs.has(message) ? USER_NAME : userLineSpeaker(content)}**`, "", content, "");
     } else if (message.role === "assistant") {
       const content = archiveSpeech(message);
       if (!content) continue;
@@ -1892,14 +1917,13 @@ async function claudeModelsCached(mode: CatalogReadMode = "cached"): Promise<Mod
 }
 
 // Resolve the same catalog identity for probes and memory-only status reads.
-function listCatalogTarget(name: string) {
-  const env = headEnvironment();
+export function listCatalogTarget(name: string, env = headEnvironment()) {
   const head = resolveHead(name, env);
-  const authFile = name === "gpt" ? (env.CHATGPT_AUTH_FILE?.trim() || join(homedir(), ".codex", "auth.json")) : "";
+  const authFile = name === "gpt" ? resolveChatGptAuthFile(env) : "";
   const request = modelsListRequest({ ...head, unavailable: null, apiKey: head.apiKey || "unavailable" });
   if (!request && !authFile) return null;
   // Keep identity for memory-only status reads, but never probe an unconfigured head.
-  const available = !head.unavailable && (!authFile || existsSync(authFile));
+  const available = !head.unavailable && (!authFile || isReadableRegularFile(authFile));
   return { key: `${name} ${request?.url ?? authFile}`, request, authFile, available };
 }
 
@@ -2703,7 +2727,7 @@ export function historyFromConversationLog(text: string): Message[] {
     if (Array.isArray(entry.tool_calls)) message.tool_calls = entry.tool_calls;
     if (entry.tool_call_id) message.tool_call_id = entry.tool_call_id;
     if (entry.name) message.name = entry.name;
-    if (entry.internal_input === true) syntheticInputs.add(message);
+    restoreInput(message, entry);
     if (Array.isArray(entry.mail_calls)) mailCalls.set(message, entry.mail_calls);
     if (typeof entry.outreach_text === "string") outreachTexts.set(message, entry.outreach_text);
     if (typeof entry.gateway_text === "string") gatewayTexts.set(message, entry.gateway_text);
@@ -3278,8 +3302,7 @@ export async function prepareContextBlock(state: RuntimeState, userText: string,
       if (committed) return;
       committed = true;
       pins.commit();
-      if (inlet) state.flagInletBlock = inlet;
-      else if (clearFlagInlet) state.flagInletBlock = undefined;
+      if (clearFlagInlet) state.flagInletBlock = inlet || undefined;
       if (!sense) return;
       state.senseState = sense.state;
       if (state.pendingDriftMarker === drift) state.pendingDriftMarker = null;
@@ -3449,6 +3472,7 @@ let agyGlobalConfigWarned = false;
 export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<AgyPipeOptions, "mcpServers" | "logEvent" | "relay" | "onWindowUsage" | "onCompaction" | "onLiveActivity">): HeadPipe {
   if (head.pipeKind === "agy") return new AgyPipe({
     ...agy,
+    env: Object.keys(head.pipeEnv).length ? { ...head.pipeEnv } : undefined,
     geminiDir: options.birthEnv?.BRAIN_AGY_GEMINI_DIR?.trim(), appDataDir: options.birthEnv?.BRAIN_AGY_APP_DATA_DIR?.trim(),
     cwd: head.pipeCwd ?? HERE, binary: head.pipeBinary,
     systemPrompt: options.systemPrompt, model: head.model || undefined, effort: options.effort,
@@ -4214,6 +4238,7 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
           peerTurn ||= isPeerTurn(item.text);
           const prepared = images.prepare(item.text, item.appImages ?? []);
           const steer: Message = { role: "user", content: prepared.text };
+          markInput(steer, item, item.personTimes ?? []);
           images.bind(steer, prepared.parts);
           messages.push(steer);
           state.history.push(steer);
@@ -4452,7 +4477,7 @@ async function runTurnAttempt(state: RuntimeState, userText: string, inletEnable
     : [...((opts.kind ?? "user") === "user" && opts.source !== "internal" ? [personTime()] : []),
       ...lateItems.flatMap(item => item.personTimes ?? [])]);
   images.bind(userMessage, prepared.parts);
-  if (opts.kind === "internal" || opts.source === "internal") syntheticInputs.add(userMessage);
+  markInput(userMessage, opts, personInputTimes.get(userMessage) ?? []);
   if (drift.modelCall && head.transport === "pipe") {
     return pipeTurn(state, head, userText, block, userMessage, opts.kind === "internal" || opts.source === "internal" ? "internal" : "turn", {
       // As on the Claude pipe, a person's interjection reaches every running turn, self-started ones included; only the cache ping stays closed.
@@ -4610,7 +4635,8 @@ export function takeTurnItem(queue: QueueItem[], agy = false): QueueItem {
   const first = queue.shift()!;
   if (first.kind !== "user" || first.source !== "app" || first.retryMessage || first.holdRedelivery || (agy && agySelfKind(first))) return first;
   const joined = [first];
-  while (queue.length && queue[0].kind === "user" && queue[0].source === "app" && !queue[0].retryMessage && !queue[0].holdRedelivery
+  // A scheduled prompt and a human message need separate archive provenance.
+  while (queue.length && queue[0].kind === "user" && queue[0].source === "app" && queue[0].selfKind === first.selfKind && !queue[0].retryMessage && !queue[0].holdRedelivery
     && !(agy && agySelfKind(queue[0])) && Boolean(queue[0].notSentRetried) === Boolean(first.notSentRetried)) joined.push(queue.shift()!);
   if (joined.length === 1) return first;
   const last = joined[joined.length - 1];
@@ -4621,7 +4647,7 @@ export function joinLateAppMessages(queue: readonly QueueItem[], text: string, t
   const items: QueueItem[] = [];
   if ((turn.kind ?? "user") !== "user" || turn.source !== "app" || turn.retryMessage || turn.holdRedelivery || (agy && agySelfKind(turn))) return { text, items };
   for (const item of queue) {
-    if (item.kind !== "user" || item.source !== "app" || item.retryMessage || item.holdRedelivery
+    if (item.kind !== "user" || item.source !== "app" || item.selfKind !== turn.selfKind || item.retryMessage || item.holdRedelivery
       || (agy && agySelfKind(item)) || Boolean(item.notSentRetried) !== Boolean(turn.notSentRetried)) break;
     items.push(item);
   }
@@ -5400,6 +5426,7 @@ async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<b
     preparedContext.commit();
     const message: Message = { role: "user", content: item.text };
     personInputTimes.set(message, item.personTimes ?? []);
+    markInput(message, item, item.personTimes ?? []);
     if (hold) {
       const turn = pipe.steeringTurnNumber();
       Object.assign(message, { flag_steer_uuid: uuid, flag_turn: pipeFlagTurn(pipe, turn), flag_at: new Date().toISOString() });
@@ -5632,7 +5659,11 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     if (currentHead(state).pipeKind === "agy") {
       const retry = error as { retryMessage?: Message; retryText?: string };
       const message = retry.retryMessage ?? item.retryMessage ?? { role: "user" as const, content: retry.retryText ?? deliveryItems.map(entry => entry.text).join("\n\n") };
-      if (!state.history.includes(message)) { state.history.push(message); logTurn(message); }
+      if (!state.history.includes(message)) {
+        markInput(message, item, deliveryItems.flatMap(entry => entry.personTimes ?? []));
+        state.history.push(message);
+        logTurn(message);
+      }
       if (workStarted && effects) {
         const delivered = [...effects.appReplyTexts, ...effects.roomTexts, ...effects.peerTexts].join("\n\n");
         const message: Message = { role: "assistant", content: delivered || "." };

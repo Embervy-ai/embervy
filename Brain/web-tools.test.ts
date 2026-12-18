@@ -565,10 +565,15 @@ describe("browser render (fake browse CLI — never Chromium, never the real dae
   // Same protocol as shared/tools/browser/browse.py: one JSON line, then (read) the text.
   writeFileSync(script, String.raw`
 import json, os, sys
-log = os.environ["FAKE_BROWSE_LOG"]
+assert "OPENROUTER_API_KEY" not in os.environ and "APP_PUSH_TOKEN" not in os.environ
+assert os.environ["EMBERVY_BROWSE_IDLE_MINUTES"] == "9"
+assert os.environ["EMBERVY_BROWSE_MAX_MB"] == "512"
+assert os.environ["BROWSE_IDLE_MINUTES"] == "9" and os.environ["BROWSE_MAX_MB"] == "512"
+assert os.environ["EMBERVY_BROWSER_PORT"] == "3099"
+log = os.environ["EMBERVY_BROWSE_TEST_LOG"]
 with open(log, "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
-plan = json.loads(os.environ.get("FAKE_BROWSE_PLAN", "{}"))
+plan = json.loads(os.environ.get("EMBERVY_BROWSE_TEST_PLAN", "{}"))
 where = log + ".url"
 op = sys.argv[1]
 if plan.get("fail"):
@@ -588,12 +593,33 @@ else:
   let n = 0;
   function browser(plan: Record<string, unknown> = {}): { cfg: WebConfig; calls: () => string[][] } {
     const log = join(dir, `calls-${++n}.jsonl`);
-    const b: BrowserConfig = { script, python, timeoutMs: 20_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_BROWSE_LOG: log, FAKE_BROWSE_PLAN: JSON.stringify(plan) } };
+    const b: BrowserConfig = { script, python, timeoutMs: 20_000, env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", EMBERVY_BROWSE_TEST_LOG: log, EMBERVY_BROWSE_TEST_PLAN: JSON.stringify(plan),
+      OPENROUTER_API_KEY: "test-key", APP_PUSH_TOKEN: "test-token", EMBERVY_BROWSER_PORT: "3099",
+      EMBERVY_BROWSE_IDLE_MINUTES: "9", EMBERVY_BROWSE_MAX_MB: "512", BROWSE_IDLE_MINUTES: "9", BROWSE_MAX_MB: "512",
+    } };
     return {
       cfg: config({ browser: b, browserOff: null }),
       calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []),
     };
   }
+
+  test("the browser module sees its settings but no provider or push credentials", () => {
+    const env = browserEnv({
+      PATH: process.env.PATH, EMBERVY_BROWSER_PROFILE: dir, EMBERVY_BROWSER_PORT: "3099",
+      BROWSE_IDLE_MINUTES: "9", BROWSE_MAX_MB: "512", EMBERVY_BROWSE_IDLE_MINUTES: "9",
+      OPENROUTER_API_KEY: "test-key", APP_PUSH_TOKEN: "test-token",
+    });
+    const child = Bun.spawnSync([python, "-B", "-c", `
+import browse, json, os
+config = browse.paths()
+print(json.dumps([config["profile"], config["port"], config["idle_minutes"], config["max_mb"],
+                  os.environ.get("EMBERVY_BROWSE_IDLE_MINUTES"), "OPENROUTER_API_KEY" in os.environ,
+                  "APP_PUSH_TOKEN" in os.environ]))
+`], { cwd: join(import.meta.dir, "../shared/tools/browser"), env });
+    expect(child.exitCode).toBe(0);
+    expect(JSON.parse(child.stdout.toString())).toEqual([dir, 3099, 9, 512, "9", false, false]);
+  });
 
   test("render: true opens, reads and returns the rendered text, still untrusted", async () => {
     const { cfg, calls } = browser();

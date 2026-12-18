@@ -21,6 +21,7 @@ function menuCommands(confirm = true) {
     const renderBrainMenu = () => {};
     const bmResetSelection = () => {};
     const bmReloadSoon = () => {};
+    const bmStopDevice = () => {};
     ${source.slice(start, end)}
     return { bmRestart, bmPickModel, bmSetEffort, busy: () => brainMenuBusy, message: () => brainMenuMsg };
   `)(

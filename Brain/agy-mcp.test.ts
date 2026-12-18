@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { agyBrainTools, loadAgyMcpServers, translateAgyMcpConfig } from "./agy-mcp";
@@ -12,6 +12,8 @@ test("agy proxy reuses Brain web tools without Claude effort enums or approval c
   expect((tools.find(tool => tool.name === "effort")!.inputSchema as any).properties.level).toEqual({ type: "string" });
 });
 import { AgyPipe } from "./agy-pipe";
+import { createHeadPipe } from "./brain";
+import { resolveHead } from "./heads";
 
 for (const [command, env, reason] of [
   ["${A:-${B}}", { B: "bun" }, "malformed or nested placeholder"],
@@ -118,3 +120,19 @@ test("human brain server is rejected as reserved only when control proxy is enab
   expect(loadAgyMcpServers([config], "/tmp", () => {}, {}, false)[0].name).toBe("brain");
 });
 
+
+test("createHeadPipe forwards AGY_CLI_AUTO_COMPACT_OVERRIDE into the agy child process environment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-compact-env-"));
+  const out = join(dir, "env.txt");
+  const fake = join(dir, "fake-agy.sh");
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s' "$AGY_CLI_AUTO_COMPACT_OVERRIDE" > "${out}"\nexit 1\n`, { mode: 0o700 });
+  try {
+    const head = resolveHead("agy", { BRAIN_AGY_BIN: fake, BRAIN_AGY_CONTEXT: "1000000" });
+    const pipe = createHeadPipe(head, { model: "", systemPrompt: "test", cwd: dir });
+    await pipe.start().catch(() => {});
+    await pipe.stop(0).catch(() => {});
+    expect(readFileSync(out, "utf8")).toBe("950K");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

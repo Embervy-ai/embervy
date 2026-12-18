@@ -20,7 +20,12 @@ USER_LABEL="${USER_LABEL:-User}"
 AGENT_LABEL="${AGENT_LABEL:-${SYNTH_LABEL:-Agent}}"
 SPLIT_THRESHOLD="${SPLIT_THRESHOLD:-81920}"
 
+# A settings change for the next session must not redirect this transcript.
+readonly _session_backend="${RUNNING_BACKEND:-${EMBERVY_BACKEND:-}}"
 embervy_env_load "$EMBERVY_HOME/.env"
+if [ -f "$EMBERVY_HOME/Claude/app/.env" ] && [ ! "$EMBERVY_HOME/Claude/app/.env" -ef "$EMBERVY_HOME/.env" ]; then
+  embervy_env_load "$EMBERVY_HOME/Claude/app/.env"
+fi
 
 if [[ -z $_transcript_room_url_set ]]; then
   _TRANSCRIPT_ROOM_URL_PRESENT=""
@@ -255,7 +260,37 @@ SIZE_KB=$((FILESIZE / 1024))
 echo "Exported: ${SIZE_KB}KB"
 
 if [ -z "${DRY_RUN:-}" ] && [ -x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" ]; then
-  "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" "$MDFILE" >/dev/null 2>&1
+  (
+    export EMBERVY_BACKEND="${_session_backend:-${EMBERVY_BACKEND:-claude}}"
+    export EMBERVY_ENRICH_HEAD="$EMBERVY_BACKEND"
+    case "$EMBERVY_ENRICH_HEAD" in
+      claude) ;;
+      gpt)
+        port="${GPT_ADAPTER_PORT:-3041}"
+        [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || exit 2
+        export EMBERVY_ENRICH_ENDPOINT="http://127.0.0.1:$port/v1/chat/completions"
+        export EMBERVY_ENRICH_API_KEY="${GPT_ADAPTER_TOKEN:-subscription-via-adapter}"
+        export EMBERVY_ENRICH_MODEL="${EMBERVY_GPT_MODEL:-gpt-6.3-astra}"
+        ;;
+      kimi)
+        export EMBERVY_ENRICH_ENDPOINT="${EMBERVY_KIMI_BASE:-https://api.kimi.com/coding}"
+        export EMBERVY_ENRICH_API_KEY="${KIMI_CODE_KEY:-}"
+        export EMBERVY_ENRICH_MODEL="${EMBERVY_KIMI_MODEL:-kimi-for-coding}"
+        ;;
+      glm)
+        export EMBERVY_ENRICH_ENDPOINT="https://api.z.ai/api/anthropic"
+        export EMBERVY_ENRICH_API_KEY="${GLM_CODE_KEY:-}"
+        export EMBERVY_ENRICH_MODEL="${EMBERVY_GLM_MODEL:-glm-5.2[1m]}"
+        ;;
+      minimax)
+        export EMBERVY_ENRICH_ENDPOINT="${EMBERVY_MINIMAX_BASE:-https://api.minimax.io/anthropic}"
+        export EMBERVY_ENRICH_API_KEY="${MINIMAX_CODE_KEY:-}"
+        export EMBERVY_ENRICH_MODEL="${EMBERVY_MINIMAX_MODEL:-MiniMax-M2}"
+        ;;
+      *) exit 2 ;;
+    esac
+    exec "$EMBERVY_HOME/Claude/scripts/enrich-header.sh" "$MDFILE"
+  ) >/dev/null 2>&1
   HEADER_STATUS=$?
   if [ "$HEADER_STATUS" -eq 0 ]; then
     echo "Header enriched."

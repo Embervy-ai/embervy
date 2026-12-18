@@ -602,6 +602,78 @@ function familyFixture() {
   return { root, bin, remote, file, env, run, seed, state, content };
 }
 
+describe("archive header routing", () => {
+  for (const [head, endpoint, key] of [
+    ["claude", "", ""],
+    ["gpt", "http://127.0.0.1:3049/v1/chat/completions", "adapter"],
+    ["kimi", "https://api.kimi.com/coding", "key-1"],
+    ["glm", "https://api.z.ai/api/anthropic", "key-2"],
+    ["minimax", "https://example.test/anthropic/v1/", "key-3"],
+  ] as const) test(`the active ${head} backend selects its own header route`, () => {
+    const f = familyFixture();
+    const scripts = join(f.root, "Claude/scripts");
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, "enrich-header.sh"), `#!/bin/bash
+printf '%s\\n' "$EMBERVY_ENRICH_HEAD" "$EMBERVY_ENRICH_ENDPOINT" "$EMBERVY_ENRICH_API_KEY" "$EMBERVY_ENRICH_MODEL" > "$HOME/route"
+exit 1
+`, { mode: 0o755 });
+    const session = join(f.root, "session.jsonl");
+    writeFileSync(session, JSON.stringify(user(new Date().toISOString(), "sample text")) + "\n");
+    writeFileSync(join(f.root, ".env"), [
+      `EMBERVY_BACKEND=${head === "claude" ? "kimi" : head === "minimax" ? "minimax" : "claude"}`,
+      "GPT_ADAPTER_PORT=3049", "GPT_ADAPTER_TOKEN=adapter", "KIMI_CODE_KEY=key-1", "GLM_CODE_KEY=key-2",
+      "MINIMAX_CODE_KEY=key-3", "EMBERVY_MINIMAX_BASE=https://example.test/anthropic/v1/",
+      `EMBERVY_${head.toUpperCase()}_MODEL=selected`,
+    ].join("\n") + "\n");
+    const env: Record<string, string> = { ...f.env, SESSION_FILE: session, TMPDIR: f.root };
+    if (head !== "minimax") env.EMBERVY_BACKEND = head;
+    if (head === "glm") { env.RUNNING_BACKEND = head; env.EMBERVY_BACKEND = "claude"; }
+    const run = Bun.spawnSync(["bash", script, "Session_7", "7"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toContain("Header replacement failed");
+    expect(readFileSync(join(f.root, "route"), "utf8").split("\n")).toEqual([head, endpoint, key, head === "claude" ? "" : "selected", ""]);
+  });
+
+  test("reads backend and provider key from Claude/app/.env when not inherited", () => {
+    const f = familyFixture();
+    const scripts = join(f.root, "Claude/scripts");
+    const appDir = join(f.root, "Claude/app");
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(join(scripts, "enrich-header.sh"), `#!/bin/bash
+printf '%s\n' "$EMBERVY_ENRICH_HEAD" "$EMBERVY_ENRICH_ENDPOINT" "$EMBERVY_ENRICH_API_KEY" > "$HOME/route"
+exit 1
+`, { mode: 0o755 });
+    const session = join(f.root, "session.jsonl");
+    writeFileSync(session, JSON.stringify(user(new Date().toISOString(), "sample text")) + "\n");
+    writeFileSync(join(f.root, ".env"), "EMBERVY_BACKEND=claude\n");
+    writeFileSync(join(appDir, ".env"), "EMBERVY_BACKEND=kimi\nKIMI_CODE_KEY=app-env-key\n");
+    const env: Record<string, string> = { ...f.env, SESSION_FILE: session, TMPDIR: f.root };
+    const run = Bun.spawnSync(["bash", script, "Session_8", "8"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toContain("Header replacement failed");
+    expect(readFileSync(join(f.root, "route"), "utf8").split("\n")).toEqual(["kimi", "https://api.kimi.com/coding", "app-env-key", ""]);
+  });
+
+  test("inherited RUNNING_BACKEND beats EMBERVY_BACKEND in Claude/app/.env", () => {
+    const f = familyFixture();
+    const scripts = join(f.root, "Claude/scripts");
+    const appDir = join(f.root, "Claude/app");
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(join(scripts, "enrich-header.sh"), `#!/bin/bash
+printf '%s\n' "$EMBERVY_ENRICH_HEAD" > "$HOME/route"
+exit 1
+`, { mode: 0o755 });
+    const session = join(f.root, "session.jsonl");
+    writeFileSync(session, JSON.stringify(user(new Date().toISOString(), "sample text")) + "\n");
+    writeFileSync(join(f.root, ".env"), "EMBERVY_BACKEND=kimi\n");
+    writeFileSync(join(appDir, ".env"), "EMBERVY_BACKEND=kimi\nKIMI_CODE_KEY=app-env-key\n");
+    const env: Record<string, string> = { ...f.env, SESSION_FILE: session, TMPDIR: f.root, RUNNING_BACKEND: "claude" };
+    const run = Bun.spawnSync(["bash", script, "Session_9", "9"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toContain("Header replacement failed");
+    expect(readFileSync(join(f.root, "route"), "utf8").trim()).toBe("claude");
+  });
+});
+
 describe('durable upload families', () => {
   test('unsplit to split, fewer parts and split to unsplit remove only the exact family', () => {
     const f = familyFixture();

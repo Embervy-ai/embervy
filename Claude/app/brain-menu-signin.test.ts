@@ -32,6 +32,17 @@ function menu(heads: object[]) {
   return body.texts();
 }
 
+test("device sign-in comes first and the redirect link remains available", () => {
+  const labels = menu([{ name: "gpt", available: false, current: false, families: [] }]);
+  const strings = JSON.parse(readFileSync(join(import.meta.dir, "strings/en.json"), "utf8"));
+  expect(strings["brainMenu.gptSignIn.device"]).toBe("Sign in with code");
+  expect(strings["brainMenu.gptSignIn.security"]).toContain("Device code authorization");
+  expect(strings["brainMenu.gptSignIn.start"]).toContain("redirect link");
+  expect(labels).toContain("brainMenu.gptSignIn.security");
+  expect(labels).toContain("brainMenu.gptSignIn.device");
+  expect(labels.indexOf("brainMenu.gptSignIn.start")).toBeGreaterThan(labels.indexOf("brainMenu.gptSignIn.device"));
+});
+
 const kinds = ["claude", "gpt", "agy"];
 for (const kind of kinds) {
   test(`${kind}: a catalog authentication failure offers sign-in even on the current head`, () => {

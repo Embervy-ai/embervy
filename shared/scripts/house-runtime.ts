@@ -1,4 +1,6 @@
-import { readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { accessSync, constants, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { houseHome } from "./legacy-names";
 
 type Env = Record<string, string | undefined>;
@@ -14,9 +16,24 @@ export function tmuxCommand(args: string[], socket = tmuxSocket()): string[] {
 export function videoBackendUrl(path: string, env: Env = process.env): string {
   return `http://localhost:${env.EMBERVY_VIDEO_PORT || "3032"}${path}`;
 }
+export function expandHomePath(raw: string, home: string): string {
+  const path = raw.trim();
+  return path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+}
+export function resolveChatGptAuthFile(env: Env, fallbackHome = homedir()): string {
+  const home = env.HOME?.trim() || fallbackHome;
+  return expandHomePath(env.CHATGPT_AUTH_FILE ?? "", home) || join(home, ".codex", "auth.json");
+}
+export function isReadableRegularFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch { return false; }
+}
 export function chatgptAuthFile(env: Env = process.env): string {
-  return env.CHATGPT_AUTH_FILE || (env.EMBERVY_TMUX_SOCKET
-    ? `${houseHome(env)}/state/chatgpt-auth.json` : `${env.HOME || "/root"}/.codex/auth.json`);
+  if (!env.CHATGPT_AUTH_FILE?.trim() && env.EMBERVY_TMUX_SOCKET) return `${houseHome(env)}/state/chatgpt-auth.json`;
+  return resolveChatGptAuthFile(env, "/root");
 }
 export function pathInHouse(path: string, home: string): boolean {
   const root = home.replace(/\/+$/, "");

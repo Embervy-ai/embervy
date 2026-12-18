@@ -177,6 +177,61 @@ describe("fetching the user's links", () => {
     await expect(fetchIcsText(`${base}/missing`)).rejects.toThrow("HTTP 404");
   });
 
+  function redirectFeed(location: string) {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      calls.push(url);
+      if (init?.redirect !== "manual") throw new Error("Expected manual redirect handling");
+      return calls.length === 1 ? new Response(null, { status: 302, headers: { location } }) : new Response(ICS);
+    }) as typeof fetch;
+    return { calls, fetchImpl };
+  }
+
+  test("private redirect targets are rejected before the second request", async () => {
+    for (const host of ["127.1", "10.0.0.1", "169.254.169.254", "[::1]", "[fc00::1]", "[fe80::1]",
+      "[::169.254.169.254]", "[::ffff:169.254.169.254]", "[::ffff:a9fe:a9fe]", "[64:ff9b::a9fe:a9fe]", "localhost"]) {
+      const feed = redirectFeed(`https://${host}/private`);
+      await expect(fetchIcsText("https://example.test/feed", feed)).rejects.toThrow(/redirect.*private/);
+      expect(feed.calls).toHaveLength(1);
+    }
+  });
+
+  test("each redirect hop is checked and loops are bounded", async () => {
+    const source = "https://example.test/feed";
+    for (const loop of [false, true]) {
+      let calls = 0;
+      const fetchImpl = (async () => {
+        calls++;
+        const location = loop || calls === 1 ? "/next" : "https://[::1]/private";
+        return new Response(null, { status: 307, headers: { location } });
+      }) as typeof fetch;
+      await expect(fetchIcsText(source, { fetchImpl })).rejects.toThrow(loop ? /too many redirects/ : /redirect.*private/);
+      expect(calls).toBe(loop ? 6 : 2);
+    }
+  });
+
+  test("a configured private calendar may change paths but not ports", async () => {
+    const source = "https://192.168.1.1:8443/feed";
+    const feed = redirectFeed("/new");
+    expect(await fetchIcsText(source, feed)).toBe(ICS);
+    expect(feed.calls).toEqual([source, "https://192.168.1.1:8443/new"]);
+    const changed = redirectFeed("https://192.168.1.1:9443/secret");
+    const result = await syncExternal({ urlsRaw: source, cacheFile: join(dir, "redirect.json"), tz: "UTC", fetchImpl: changed.fetchImpl });
+    expect(changed.calls).toEqual([source]);
+    expect(result.sources[0].error).toMatch(/redirect.*port/);
+    expect(JSON.stringify(result)).not.toContain("secret");
+  });
+
+  test("public redirects require secure transport and reject credentials", async () => {
+    const source = "https://example.test/feed";
+    const feed = redirectFeed("https://8.8.8.8/new");
+    expect(await fetchIcsText(source, feed)).toBe(ICS);
+    expect(feed.calls).toEqual([source, "https://8.8.8.8/new"]);
+    for (const location of ["http://example.test/feed", "https://user:secret@example.test/feed"]) {
+      await expect(fetchIcsText(source, redirectFeed(location))).rejects.toThrow(/redirect/);
+    }
+  });
+
   test("sync writes the cache, keeps last good data on failure, never leaks the link", async () => {
     const cacheFile = join(dir, "calendar-external.json");
     const route = { target: "/ok.ics" };

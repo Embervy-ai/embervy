@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { release, tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { parseEnv } from "../scripts/env-file";
-import { chatgptAuthFile } from "../scripts/house-runtime";
+import { chatgptAuthFile, resolveChatGptAuthFile, isReadableRegularFile } from "../scripts/house-runtime";
 import { envValue, reserveFile } from "../scripts/legacy-names";
 import { configuredDirectories, doctorOwnership } from "./house-owner-doctor";
 
@@ -936,12 +936,11 @@ function checkMcp() {
 function checkAdapter() {
   const routeSetting = BRAIN_HARNESS ? (BRAIN_ENV.CHATGPT_ROUTE ?? readEnv("CHATGPT_ROUTE")) : readEnv("CHATGPT_ROUTE");
   if (routeSetting === "official") {
-    const path = BRAIN_HARNESS
-      ? BRAIN_ENV.CHATGPT_AUTH_FILE || readEnv("CHATGPT_AUTH_FILE") || `${process.env.HOME || "/root"}/.codex/auth.json`
+    const authFile = BRAIN_HARNESS
+      ? resolveChatGptAuthFile({ HOME: BRAIN_ENV.HOME?.trim() || process.env.HOME, CHATGPT_AUTH_FILE: BRAIN_ENV.CHATGPT_AUTH_FILE?.trim() || readEnv("CHATGPT_AUTH_FILE") })
       : chatgptAuthFile({ ...process.env, EMBERVY_HOME, EMBERVY_TMUX_SOCKET: readEnv("EMBERVY_TMUX_SOCKET"), CHATGPT_AUTH_FILE: readEnv("CHATGPT_AUTH_FILE") });
-    const authFile = path.startsWith("~/") ? `${process.env.HOME || "/root"}/${path.slice(2)}` : path;
     try {
-      const tokens = JSON.parse(readFileSync(authFile, "utf8")).tokens;
+      const tokens = isReadableRegularFile(authFile) ? JSON.parse(readFileSync(authFile, "utf8")).tokens : null;
       if (tokens?.access_token && !tokens.client_id) add({ id: "chatgpt.route", group: "GPT", label: "ChatGPT route",
         status: "WARN", detail: "signed in the old way; sign in again to use the official route",
         fix: "Complete ChatGPT sign-in again with CHATGPT_ROUTE=official; existing credentials keep their route until replaced." });

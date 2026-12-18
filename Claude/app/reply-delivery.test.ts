@@ -163,6 +163,24 @@ describe("reply/send: Sent only after the app took the message", () => {
     voiceOk = false;
   });
 
+  test("voice_reply forwards the optional register only when supplied", async () => {
+    hits = []; mode = "ok"; voiceOk = true;
+    try {
+      const tool = (await main.listTools()).tools.find((item) => item.name === "voice_reply")!;
+      expect(tool.inputSchema.properties?.register).toMatchObject({ type: "string" });
+      expect(tool.inputSchema.required).not.toContain("register");
+      expect((await call(main, "voice_reply", { text: "quiet", register: "whisper" })).isError).toBe(false);
+      expect((await call(main, "voice_reply", { text: "plain" })).isError).toBe(false);
+      const voices = hits.filter((h) => h.path === "/api/internal/voice-broadcast");
+      expect(voices).toHaveLength(2);
+      expect(voices[0].body).toMatchObject({ text: "quiet", register: "whisper" });
+      expect(voices[1].body).not.toHaveProperty("register");
+      expect(broadcasts()).toHaveLength(0);
+    } finally {
+      voiceOk = false;
+    }
+  });
+
   test("no app server listening → MCP error, unreachable", async () => {
     const closed = await bridge(testPort(), { INTERNAL_API_TOKEN: TOKEN });
     const r = await call(closed, "reply", { text: "into the void" });

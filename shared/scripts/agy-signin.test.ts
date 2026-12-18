@@ -262,11 +262,21 @@ describe("login completion", () => {
     const { t, calls } = runner({ stamps: ["old-stamp", "new-stamp"] });
     expect(await finishAgySignIn(t, ` ${CODE} `, WAIT)).toEqual({ ok: true, detail: "done" });
     const baseline = calls.findIndex(c => c.cmd.join(" ").includes("sha256sum"));
-    const literal = calls.findIndex(c => c.cmd.includes("-l"));
+    const load = calls.findIndex(c => c.cmd.includes("load-buffer"));
+    const paste = calls.findIndex(c => c.cmd.includes("paste-buffer"));
+    const cleanup = calls.findIndex(c => c.cmd.includes("delete-buffer"));
     const enter = calls.findIndex(c => c.cmd.includes("Enter"));
-    expect(baseline).toBeLessThan(literal);
-    expect(literal).toBeLessThan(enter);
-    expect(calls[literal]!.cmd.at(-1)).toBe(CODE);
+    expect(baseline).toBeGreaterThanOrEqual(0);
+    expect(baseline).toBeLessThan(load);
+    expect(load).toBeLessThan(paste);
+    expect(paste).toBeLessThan(cleanup);
+    expect(cleanup).toBeLessThan(enter);
+    const buffer = calls[load]!.cmd.at(-2)!;
+    expect(calls[load]!.cmd.slice(-4)).toEqual(["load-buffer", "-b", buffer, "-"]);
+    expect(calls[load]!.opts?.stdin).toBe(CODE);
+    expect(calls[paste]!.cmd.slice(-6, -2)).toEqual(["paste-buffer", "-d", "-b", buffer]);
+    expect(calls[cleanup]!.cmd.slice(-3)).toEqual(["delete-buffer", "-b", buffer]);
+    expect(calls.flatMap(c => c.cmd).join(" ")).not.toContain(CODE);
     expect(calls.at(-1)!.cmd).toContain("kill-session");
   });
   test("new success line confirms login even when the stamp is unchanged", async () => {
@@ -296,10 +306,17 @@ describe("login completion", () => {
     const absent = runner({ screens: ["no waiting login"] });
     expect(await finishAgySignIn(absent.t, CODE, WAIT)).toEqual({ ok: false, error: "notWaiting" });
     expect(absent.calls.some(c => c.cmd.includes("send-keys"))).toBe(false);
+    expect(absent.calls.some(c => c.opts?.stdin || c.cmd.includes("paste-buffer"))).toBe(false);
   });
   test("accepts callback URLs and sanitizes all runner failure paths", async () => {
     const callback = "https://antigravity.google/oauth-callback?code=4%2Ftest-code&state=test";
     expect((await finishAgySignIn(runner().t, callback, WAIT)).ok).toBe(true);
+    for (const point of ["load-buffer", "paste-buffer"]) {
+      const { t, calls } = runner({ throws: point });
+      expect(await finishAgySignIn(t, CODE, WAIT)).toEqual({ ok: false, error: "finishFailed" });
+      expect(calls.at(-1)!.cmd).toContain("delete-buffer");
+      expect(calls.some(c => c.cmd.includes("Enter"))).toBe(false);
+    }
     for (const point of ["send-keys", "Enter", "sha256sum", "kill-session"]) {
       expect(await finishAgySignIn(runner({ throws: point }).t, CODE, WAIT)).toEqual({ ok: false, error: "finishFailed" });
     }

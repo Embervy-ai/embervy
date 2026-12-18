@@ -147,6 +147,27 @@ test("active coding models use the same context window for the head and the pipe
   expect(fast.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
 });
 
+test("login and catalog require a readable file under the configured home", async () => {
+  const { listCatalogTarget } = await import("./brain");
+  const home = mkdtempSync(join(tmpdir(), "catalog-auth-"));
+  try {
+    const env = { HOME: home, BRAIN_GPT_CACHE_KEY: "fixture", BRAIN_GPT_LOGIN_CHECK: "0" };
+    mkdirSync(join(home, ".codex"));
+    for (const CHATGPT_AUTH_FILE of ["~", "~/.codex", home, "~/missing"]) {
+      const config = { ...env, CHATGPT_AUTH_FILE };
+      expect(gptLoginAvailable(config)).toBe(false);
+      expect(listCatalogTarget("gpt", config)?.available).toBe(false);
+    }
+    const authFile = join(home, ".codex", "auth.json");
+    writeFileSync(authFile, "{}");
+    for (const CHATGPT_AUTH_FILE of [" ~/.codex/auth.json ", " "]) {
+      const config = { ...env, CHATGPT_AUTH_FILE };
+      expect(gptLoginAvailable(config)).toBe(true);
+      expect(listCatalogTarget("gpt", config)).toMatchObject({ authFile, available: true });
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("gptLoginAvailable expands ~/ in CHATGPT_AUTH_FILE against HOME", () => {
   const home = mkdtempSync(join(tmpdir(), "gpt-tilde-"));
   try {
@@ -158,4 +179,14 @@ test("gptLoginAvailable expands ~/ in CHATGPT_AUTH_FILE against HOME", () => {
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("Gemini passes AGY_CLI_AUTO_COMPACT_OVERRIDE when raised past 510k or set explicitly", () => {
+  expect(resolveHead("agy", { BRAIN_AGY_BIN: "/custom/agy" }).pipeEnv).toEqual({});
+  expect(resolveHead("agy", { BRAIN_AGY_BIN: "/custom/agy", BRAIN_AGY_CONTEXT: "1000000" }).pipeEnv).toEqual({
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: "950K",
+  });
+  expect(resolveHead("agy", { BRAIN_AGY_BIN: "/custom/agy", BRAIN_AGY_AUTO_COMPACT_OVERRIDE: "800K" }).pipeEnv).toEqual({
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: "800K",
+  });
 });

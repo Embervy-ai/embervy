@@ -55,6 +55,12 @@ else
 fi
 
 echo "[2/4] Exporting session to RAG..."
+if [ -z "${RUNNING_BACKEND:-}" ] && [ -r "$EMBERVY_HOME/state/watchdog_engine_thresholds" ]; then
+  _cut_engine=$(awk 'NR==2 {print $1}' "$EMBERVY_HOME/state/watchdog_engine_thresholds" 2>/dev/null || true)
+  case "$_cut_engine" in
+    claude|gpt|kimi|glm|minimax) export RUNNING_BACKEND="$_cut_engine" ;;
+  esac
+fi
 if "$EMBERVY_HOME/Claude/scripts/session-to-rag.sh"; then
   echo "  Export OK"
 else

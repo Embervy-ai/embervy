@@ -54,6 +54,48 @@ for (const scenario of ["success", "wrong-state", "expired", "exchange-error", "
   });
 }
 
+for (const scenario of ["success", "expired", "probe failure", "official"]) {
+  test(`device command: ${scenario}`, async () => {
+    const { runChatGptSignInCli } = await import("./chatgpt-signin-cli");
+    const dir = mkdtempSync(join(tmpdir(), "device-command-"));
+    const auth = join(dir, "auth.json"), lines: string[] = [], delays: number[] = [];
+    const original = globalThis.fetch;
+    const claims = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { account_id: "account" } })).toString("base64url");
+    let calls = 0, clock = Date.now();
+    globalThis.fetch = (async (input: any) => {
+      calls++;
+      const url = String(input);
+      if (url.endsWith("/usercode")) return Response.json({ device_auth_id: "private-id", usercode: "TEST-CODE", interval: "3" });
+      if (url.endsWith("/deviceauth/token")) return calls === 2 ? new Response(null, { status: 403 })
+        : Response.json({ authorization_code: "private-code", code_challenge: "challenge", code_verifier: "private-verifier" });
+      if (url.endsWith("/oauth/token")) return Response.json({ access_token: "private-access", refresh_token: "private-refresh", id_token: `h.${claims}.s` });
+      if (url.endsWith("/codex/responses")) return scenario === "probe failure" ? new Response("private-detail", { status: 403 }) : new Response('data: {"type":"response.completed"}\n\n');
+      throw new Error("unexpected request");
+    }) as typeof fetch;
+    try {
+      const status = await runChatGptSignInCli(["--device", "--route", scenario === "official" ? "official" : "codex", "--auth-file", auth], {
+        print: line => lines.push(line), now: () => clock,
+        sleep: async ms => { delays.push(ms); clock += scenario === "expired" ? 16 * 60_000 : ms; },
+      });
+      const output = lines.join("\n");
+      expect(output).not.toContain("private-");
+      expect(status).toBe(scenario === "success" ? 0 : 1);
+      if (scenario === "official") {
+        expect(calls).toBe(0);
+        expect(output).toContain("--device is only available on the codex route");
+      } else {
+        for (const text of ["https://auth.openai.com/codex/device", "TEST-CODE", "Device code authorization", "chatgpt.com/settings/security"]) expect(output).toContain(text);
+        expect(delays).toEqual(scenario === "expired" ? [3000] : [3000, 3000]);
+        expect(calls).toBe(scenario === "expired" ? 1 : 5);
+      }
+      if (scenario === "success") {
+        expect(statSync(auth).mode & 0o777).toBe(0o600);
+        expect(JSON.parse(readFileSync(auth, "utf8")).tokens.account_id).toBe("account");
+      } else expect(readdirSync(dir)).toEqual([]);
+    } finally { globalThis.fetch = original; rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
 test("official sign-in failure leaves no host metadata or credential file", async () => {
   const { runChatGptSignInCli } = await import("./chatgpt-signin-cli");
   const dir = mkdtempSync(join(tmpdir(), "chatgpt-official-command-"));

@@ -206,7 +206,9 @@ export function capabilityFacts(config: CapabilityConfig): Capability[] {
     app("EMBERVY_BROWSER") + (b ? "; " + own("BRAIN_BROWSER_COMMAND") : ""));
   add("Hearing", "Hear words and sounds", !!env.EMBERVY_HEAR_URL, app("EMBERVY_HEAR_URL"));
   add("Voice messages", "Receive spoken voice notes", env.EMBERVY_VOICE_MESSAGES === "1", app("EMBERVY_VOICE_MESSAGES"));
-  add("Voice replies", "Send spoken app replies", !!env.ELEVENLABS_API_KEY, app("ELEVENLABS_API_KEY"));
+  const voiceEngine = (env.VOICE_ENGINE || "elevenlabs").trim().toLowerCase();
+  const voiceRepliesOn = voiceEngine === "gemini" ? !!env.GEMINI_API_KEY : voiceEngine === "elevenlabs" ? !!env.ELEVENLABS_API_KEY : false;
+  add("Voice replies", "Send spoken app replies", voiceRepliesOn, app("VOICE_ENGINE, ELEVENLABS_API_KEY, GEMINI_API_KEY"));
   add("Files and images", "Send files and images", true, "always on");
   add("Rooms", "Talk in shared rooms", roomConfigsFromEnv(env, () => {}).length > 0, app("EMBERVY_ROOMS, EMBERVY_ROOM_URL, EMBERVY_ROOM_TOKEN"));
   add("Peers", "Contact other houses directly", peerConfigsFromEnv(env, () => {}).length > 0, app("EMBERVY_PEERS"));
@@ -484,7 +486,7 @@ const credentialKey = (key: string) => /(?:^|_)(?:API_KEY|KEY|TOKEN|SECRET|PASSW
   && !/(?:CACHE_KEY|PUBLIC_KEY)$/.test(key);
 const credentialKeys = [
   "EMBERVY_API_KEY", "RAG_AUTH_TOKEN", "OPENROUTER_API_KEY", "INTERNAL_API_TOKEN", "EXTERNAL_PUSH_TOKEN",
-  "APP_PASSWORD", "APP_SESSION_SECRET", "VAPID_PRIVATE_KEY", "ELEVENLABS_API_KEY", "EMAIL_SENDER_AUTH",
+  "APP_PASSWORD", "APP_SESSION_SECRET", "VAPID_PRIVATE_KEY", "ELEVENLABS_API_KEY", "GEMINI_API_KEY", "EMAIL_SENDER_AUTH",
   "EMAIL_WORKER_TOKEN", "CALENDAR_FEED_TOKEN", "CALENDAR_ICS_URLS", "EMBERVY_ROOM_TOKEN", "MAILBOX_APP_PASSWORD", "BFL_API_KEY",
 ];
 

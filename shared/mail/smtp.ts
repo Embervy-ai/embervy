@@ -46,13 +46,19 @@ function addresses(value: string): string[] {
   return parts.map((p) => p.match(/<([^>]+)>/)?.[1]?.trim() || p.replace(/"[^"]*"/g, "").trim()).filter(Boolean);
 }
 
+function normalizeLines(raw: string, nl: string): string {
+  if (nl === "\r\n" && !/\r(?!\n)|(?<!\r)\n/.test(raw)) return raw;
+  return raw.replace(/\r\n|\r|\n/g, nl);
+}
+
 /** Read recipients only from headers so quoted body text cannot add recipients.
  * Join folded headers and remove Bcc from the transmitted message. */
 export function envelope(raw: string): { from: string | null; recipients: string[]; data: string } {
-  const lf = raw.indexOf("\n\n"), crlf = raw.indexOf("\r\n\r\n");
-  const cut = crlf >= 0 && (lf < 0 || crlf <= lf) ? crlf : lf >= 0 ? lf : raw.length;
+  const nl = raw.includes("\r\n") ? "\r\n" : "\n";
+  raw = normalizeLines(raw, nl);
+  const boundary = raw.indexOf(nl + nl);
+  const cut = boundary < 0 ? raw.length : boundary;
   const header = raw.slice(0, cut), rest = raw.slice(cut);
-  const nl = header.includes("\r\n") ? "\r\n" : "\n";
   const fields: string[] = [];
   for (const line of header.split(/\r?\n/)) {
     if (/^[ \t]/.test(line) && fields.length) fields[fields.length - 1] += nl + line;
@@ -96,7 +102,7 @@ export async function sendRaw(account: SmtpAccount, raw: Buffer, timeoutMs = SMT
   let accepted = false;
   let dataWritten = false;
   try {
-    let { from, recipients, data } = envelope(raw.toString("utf8"));
+    let { from, recipients, data } = envelope(normalizeLines(raw.toString("utf8"), "\r\n"));
     const allowed = [account.user, ...(process.env.MAILBOX_FROM_ALIASES || "").split(",")].map(s => s.trim().toLowerCase()).filter(Boolean);
     if (from && !allowed.includes(from.toLowerCase())) throw new Error("draft From is not the account or a configured MAILBOX_FROM_ALIASES address");
     if (!from) data = `From: ${account.user}\r\n${data}`;

@@ -414,6 +414,8 @@ class MenuElement {
     toggle: (name: string, on: boolean) => on ? this.classes.add(name) : this.classes.delete(name),
   };
   constructor(public tagName = "div") {}
+  focused = false;
+  focus() { this.focused = true; }
   append(...nodes: MenuElement[]) { this.children.push(...nodes); }
   replaceChildren() { this.children = []; }
   addEventListener(event: string, fn: Function) { this.listeners[event] = fn; }
@@ -421,6 +423,9 @@ class MenuElement {
 }
 
 function menuSurface(extraRequest?: string) {
+  const timers = new Map<number, { run: () => Promise<void>; delay: number }>();
+  const copied: string[] = [];
+  let nextTimer = 0;
   const source = readFileSync(join(import.meta.dir, "public/app.js"), "utf8");
   const html = readFileSync(join(import.meta.dir, "public/index.html"), "utf8");
   const ids = ["brain-menu-btn", "brain-menu-overlay", "brain-menu-body", "brain-menu-meta", "brain-menu-title", "brain-menu-close-btn", "brain-menu-refresh-btn"];
@@ -437,7 +442,7 @@ function menuSurface(extraRequest?: string) {
   const end = source.indexOf("  const modelToggle", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  const controls = new Function("document", "fetch", "t", `
+  const controls = new Function("document", "fetch", "t", "setTimeout", "clearTimeout", "copyPlainText", `
     let claudeAuthEnabled = false;
     ${source.slice(start, end)}
     return { loadBrainMenu: (...args) => {
@@ -454,7 +459,10 @@ function menuSurface(extraRequest?: string) {
     // to this suite's exact count/order contract; resolve unrelated loads too.
     if (!path.startsWith("/api/brain/")) return Promise.resolve(Response.json(null));
     return new Promise<Response>((resolve, reject) => { requests.push({ path, init, resolve, reject }); });
-  }, (key: string) => key);
+  }, (key: string) => key, (run: () => Promise<void>, delay: number) => {
+    timers.set(++nextTimer, { run, delay });
+    return nextTimer;
+  }, (id: number) => timers.delete(id), async (text: string) => { copied.push(text); return true; });
   const body = elements["brain-menu-body"]!;
   const refresh = elements["brain-menu-refresh-btn"]!;
   const all = (node: MenuElement): MenuElement[] => [node, ...node.children.flatMap(all)];
@@ -478,8 +486,201 @@ function menuSurface(extraRequest?: string) {
     await pending;
   };
   const texts = () => all(body).map(node => node.textContent);
-  return { controls, elements, refresh, requests, change, fixture, load, texts, all, body };
+  return { controls, elements, refresh, requests, change, fixture, load, texts, all, body, timers, copied };
 }
+
+test("device routes reject stale windows and recheck cancellation after poll, probe and lock waits", async () => {
+  // Run the real handlers without server dependencies. Deliberately let each
+  // blocked operation succeed after cancellation, even when its signal aborted.
+  const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+  const routes = source.slice(source.indexOf("type DeviceAttempt ="), source.indexOf('app.post("/api/brain/chatgpt-signin/start"'));
+  const handlers = new Map<string, Function>();
+  const writes: string[] = [];
+  let blocked = "";
+  let reached = Promise.withResolvers<void>();
+  let release = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  async function pause(stage: string) {
+    if (blocked !== stage) return;
+    reached.resolve();
+    await release.promise;
+  }
+  const deps = {
+    app: { post: (path: string, handler: Function) => handlers.set(path, handler) },
+    BRAIN_HARNESS: true, EMBERVY_HOME_DIR: "test", chatgptRoute: () => "codex",
+    chatgptHouseSettings: () => ({ authFile: "chatgpt-auth.json", env: { BRAIN_GPT_MODEL: "model" } }),
+    startChatGptDeviceSignIn: async () => ({ expiresAt: Date.now() + 60_000 }),
+    pollChatGptDeviceSignIn: async (_code: unknown, opts: RequestInit) => {
+      signal = opts.signal!;
+      await pause("poll");
+      return { status: "ok", tokens: {} };
+    },
+    probeChatGpt: async (_tokens: unknown, _model: string, opts: RequestInit) => {
+      signal = opts.signal!;
+      await pause("probe");
+      return { ok: true };
+    },
+    mkdirSync() {}, dirname: () => ".", gptHeadEnvLines: () => [], chatgptAuthData: () => ({}),
+    withCredentialLock: async (_path: string, action: Function) => { await pause("lock"); return action(); },
+    writePrivateJson: async (path: string) => { writes.push(path); },
+  };
+  const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(routes);
+  new Function(...Object.keys(deps), compiled)(...Object.values(deps));
+  const post = (step: string, attemptId?: string) => handlers.get(`/api/brain/chatgpt-signin/device/${step}`)!({
+    header() {}, json: (body: object, status = 200) => ({ status, ...body }),
+    req: { json: async () => ({ attemptId }), text: async () => JSON.stringify({ attemptId }) },
+  });
+  const first = await post("start");
+  const second = await post("start");
+  expect(first.attemptId).not.toBe(second.attemptId);
+  expect((await post("poll", first.attemptId)).status).toBe(409);
+  expect((await post("poll")).status).toBe(409);
+  await post("cancel", first.attemptId);
+  for (blocked of ["poll", "probe", "lock"]) {
+    reached = Promise.withResolvers<void>();
+    release = Promise.withResolvers<void>();
+    const id = blocked === "poll" ? second.attemptId : (await post("start")).attemptId;
+    const pending = post("poll", id);
+    await reached.promise;
+    expect(signal?.aborted).toBe(false);
+    await post("cancel", id);
+    expect(signal?.aborted).toBe(true);
+    release.resolve();
+    expect((await pending).status).toBe(409);
+    expect(writes).toEqual([]);
+  }
+  blocked = "";
+  expect((await post("poll", (await post("start")).attemptId)).ok).toBe(true);
+  expect(writes).toEqual(["chatgpt-auth.json"]);
+});
+
+describe("ChatGPT device sign-in menu", () => {
+  function expectCancel(ui: ReturnType<typeof menuSurface>, attemptId = "window-one") {
+    const requests = ui.requests.filter(req => req.path === "/api/brain/chatgpt-signin/device/cancel");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.init).toMatchObject({ method: "POST", credentials: "include" });
+    expect(JSON.parse(String(requests[0]!.init.body))).toEqual({ attemptId });
+    requests[0]!.resolve(Response.json({ ok: true }));
+  }
+  async function setup(attemptId = "window-one") {
+    const ui = menuSurface();
+    const fixture = ui.fixture();
+    const gpt = fixture.heads.find(h => h.name === "gpt")!;
+    gpt.available = false;
+    fixture.heads.find(h => h.name === "grok")!.available = true;
+    ui.elements["brain-menu-overlay"]!.hidden = false;
+    await ui.load(fixture);
+    const click = (key: string) => ui.all(ui.body).find(n => n.tagName === "button" && n.textContent === key)!.listeners.click!();
+    const start = click("brainMenu.gptSignIn.device");
+    const request = ui.requests.at(-1)!;
+    expect(request.path).toBe("/api/brain/chatgpt-signin/device/start");
+    expect(request.init).toMatchObject({ method: "POST", credentials: "include" });
+    request.resolve(Response.json({ ok: true, attemptId, verificationUrl: "https://auth.openai.com/codex/device", userCode: "TEST-CODE", intervalSec: 3, expiresInSec: 900 }));
+    await start;
+    expect(ui.texts()).toContain("https://auth.openai.com/codex/device");
+    expect(ui.all(ui.body).find(n => n.className === "bm-device-code")?.textContent).toBe("TEST-CODE");
+    expect(ui.timers.size).toBe(1);
+    const tick = () => {
+      const [id, timer] = [...ui.timers][0]!;
+      expect(timer.delay).toBe(3000);
+      ui.timers.delete(id);
+      const pending = timer.run();
+      const poll = ui.requests.at(-1)!;
+      expect(poll.path).toBe("/api/brain/chatgpt-signin/device/poll");
+      expect(poll.init.method).toBe("POST");
+      expect(JSON.parse(String(poll.init.body))).toEqual({ attemptId });
+      expect(ui.timers.size).toBe(0);
+      return { poll, pending };
+    };
+    return { ui, click, tick };
+  }
+  test("copy and sequential checks continue until approval and reload the heads", async () => {
+    const { ui, click, tick } = await setup();
+    await click("keyField.copy");
+    expect(ui.copied).toEqual(["TEST-CODE"]);
+    const first = tick();
+    first.poll.resolve(Response.json({ ok: true, status: "pending" }));
+    await first.pending;
+    expect(ui.timers.size).toBe(1);
+    const next = tick();
+    next.poll.resolve(Response.json({ ok: true, status: "ok", detail: "verified" }));
+    for (let i = 0; i < 20 && ui.requests.at(-1) === next.poll; i++) await Bun.sleep(1);
+    expect(ui.requests.at(-1)!.path).toBe("/api/brain/heads");
+    ui.requests.at(-1)!.resolve(Response.json(ui.fixture()));
+    await next.pending;
+    expect(ui.texts()).toContain("brainMenu.gptSignIn.done");
+    expect(ui.texts()).not.toContain("TEST-CODE");
+    expect(ui.timers.size).toBe(0);
+  });
+  test("a replaced window stops on 409 and never polls or cancels the new code", async () => {
+    const first = await setup();
+    const second = await setup("window-two");
+    const { poll, pending } = first.tick();
+    const error = "Device sign-in attempt was cancelled or replaced. Request a new code.";
+    poll.resolve(Response.json({ ok: false, error }, { status: 409 }));
+    await pending;
+    expect(first.ui.texts()).toContain(error);
+    expect(first.ui.timers.size).toBe(0);
+    expectCancel(first.ui);
+    const next = second.tick();
+    next.poll.resolve(Response.json({ ok: true, status: "pending" }));
+    await next.pending;
+    expect(second.ui.timers.size).toBe(1);
+  });
+  test("cancelling clears the timer and closing ignores late replies", async () => {
+    const { ui, click } = await setup();
+    click("brainMenu.gptSignIn.cancel");
+    expectCancel(ui);
+    expect(ui.timers.size).toBe(0);
+    expect(ui.texts()).not.toContain("TEST-CODE");
+    const other = await setup();
+    const { poll, pending } = other.tick();
+    other.ui.elements["brain-menu-close-btn"]!.listeners.click!();
+    expect(other.ui.elements["brain-menu-btn"]!.focused).toBe(true);
+    expect(poll.init.signal?.aborted).toBe(true);
+    expectCancel(other.ui);
+    poll.resolve(Response.json({ ok: true, status: "pending" }));
+    await pending;
+    expect(other.ui.timers.size).toBe(0);
+    expect(other.ui.texts()).not.toContain("TEST-CODE");
+  });
+  test("switching heads stops checks and expiry offers a fresh start", async () => {
+    const { ui } = await setup();
+    ui.change("brainMenu.head", "grok");
+    expectCancel(ui);
+    expect(ui.timers.size).toBe(0);
+    expect(ui.texts()).not.toContain("TEST-CODE");
+    const expired = await setup();
+    const { poll, pending } = expired.tick();
+    poll.resolve(Response.json({ ok: false, status: "expired", error: "Device code expired." }, { status: 410 }));
+    await pending;
+    expect(expired.ui.timers.size).toBe(0);
+    expect(expired.ui.texts()).toContain("Device code expired.");
+    expect(expired.ui.texts()).toContain("brainMenu.gptSignIn.device");
+    expect(expired.ui.texts()).not.toContain("TEST-CODE");
+  });
+  test("redirect fallback cancels checks and accepts the pasted address", async () => {
+    const { ui, click } = await setup();
+    const start = click("brainMenu.gptSignIn.start");
+    expectCancel(ui);
+    expect(ui.timers.size).toBe(0);
+    const request = ui.requests.at(-1)!;
+    expect(request.path).toBe("/api/brain/chatgpt-signin/start");
+    request.resolve(Response.json({ ok: true, url: "https://auth.openai.com/oauth/authorize?state=test" }));
+    await start;
+    const input = ui.all(ui.body).find(n => n.tagName === "input")!;
+    input.value = "http://127.0.0.1:1455/auth/callback?code=test&state=test";
+    input.listeners.input!();
+    const finish = click("brainMenu.claudeSignIn.finish");
+    const submit = ui.requests.at(-1)!;
+    expect(submit.path).toBe("/api/brain/chatgpt-signin/code");
+    expect(JSON.parse(String(submit.init.body))).toEqual({ pasted: input.value });
+    submit.resolve(Response.json({ error: "Try again" }, { status: 400 }));
+    await finish;
+    expect(ui.texts()).toContain("Try again");
+    expect(ui.timers.size).toBe(0);
+  });
+});
 
 describe("Gemini sign-in menu", () => {
   const raw = (available: boolean) => ({ ...RAW, heads: [...RAW.heads,
@@ -783,6 +984,12 @@ describe("Brain menu refresh surface", () => {
     expect(ui.requests).toHaveLength(2);
   });
 
+  test("the sign-in server and integration fixtures parse without loading server dependencies", () => {
+    const ts = new Bun.Transpiler({ loader: "ts" });
+    for (const name of ["server.ts", "chatgpt-signin-route.test.ts", "claude-signin-server.test.ts"]) {
+      expect(ts.transformSync(readFileSync(join(import.meta.dir, name), "utf8")).length).toBeGreaterThan(0);
+    }
+  });
   test("the client parses and changed static assets share raised versions", () => {
     expect(() => new Function(readFileSync(join(import.meta.dir, "public/app.js"), "utf8"))).not.toThrow();
     const index = readFileSync(join(import.meta.dir, "public/index.html"), "utf8");
@@ -791,11 +998,11 @@ describe("Brain menu refresh surface", () => {
     const style = readAssetUrl(index, "style.css");
     const script = readAssetUrl(index, "app.js");
     expect(readAssetStamp(index, "style.css")).toBeGreaterThan(120);
-    expect(readAssetStamp(index, "app.js")).toBeGreaterThan(137);
+    expect(readAssetStamp(index, "app.js")).toBeGreaterThan(162);
     expect(readAssetUrl(settings, "style.css")).toBe(style);
     expect(readAssetUrl(worker, "style.css")).toBe(style);
     expect(readAssetUrl(worker, "app.js")).toBe(script);
-    expect(readCacheNumber(worker)).toBeGreaterThan(54);
+    expect(readCacheNumber(worker)).toBeGreaterThan(84);
     const css = readFileSync(join(import.meta.dir, "public/style.css"), "utf8");
     expect(css).toContain("#brain-menu-refresh-btn.refreshing span { animation: brain-menu-spin");
     expect(css).toContain("@keyframes brain-menu-spin");

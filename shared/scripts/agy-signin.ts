@@ -143,8 +143,15 @@ export async function finishAgySignIn(t: Runner, codeOrUrl: string, wait: AgyWai
     if (!extractAgySignInUrl(before)) return { ok: false, error: "notWaiting" };
     if (failed(before)) return { ok: false, error: "loginFailed" };
     const stamp = await tokenStamp(t, wait);
-    const sent = await t.run([...TMUX, "send-keys", "-t", AGY_LOGIN_SESSION, "-l", codeOrUrl.trim()], { timeoutMs: 15_000 });
-    if (sent.code !== 0) return { ok: false, error: "finishFailed" };
+    const buffer = `login-${crypto.randomUUID()}`;
+    try {
+      const loaded = await t.run([...TMUX, "load-buffer", "-b", buffer, "-"], { timeoutMs: 15_000, stdin: codeOrUrl.trim() });
+      if (loaded.code !== 0) return { ok: false, error: "finishFailed" };
+      const pasted = await t.run([...TMUX, "paste-buffer", "-d", "-b", buffer, "-t", AGY_LOGIN_SESSION], { timeoutMs: 15_000 });
+      if (pasted.code !== 0) return { ok: false, error: "finishFailed" };
+    } finally {
+      await t.run([...TMUX, "delete-buffer", "-b", buffer], { timeoutMs: 15_000 }).catch(() => {});
+    }
     const enter = await t.run([...TMUX, "send-keys", "-t", AGY_LOGIN_SESSION, "Enter"], { timeoutMs: 15_000 });
     if (enter.code !== 0) return { ok: false, error: "finishFailed" };
     const pollMs = Math.max(1, wait.pollMs ?? 1_000);

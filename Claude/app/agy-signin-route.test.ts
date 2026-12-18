@@ -20,19 +20,25 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 let installed = false, signedIn = false, waiting = false;
 localRunner.userServices = false;
-localRunner.run = async (cmd) => {
+let pasted = false, loaded = false;
+localRunner.run = async (cmd, opts) => {
   const text = cmd.join(" ");
+  if (text.includes(${JSON.stringify(CALLBACK)}) || text.includes("4/throw-secret-test")) throw new Error("Unexpected argument");
   if (text.includes("curl -fsSL")) { installed = true; return { code: 0, out: "" }; }
   if (text.includes('test -x "$p"')) return { code: installed ? 0 : 1, out: installed ? ${JSON.stringify(bin)} : "" };
   if (text.includes("sha256sum")) return { code: 0, out: signedIn ? "new-stamp" : "missing" };
   if (text.includes("test -s")) return { code: signedIn ? 0 : 1, out: "" };
   if (cmd.includes("new-session")) { waiting = true; return { code: 0, out: "" }; }
   if (cmd.includes("capture-pane")) return { code: 0, out: waiting ? ${JSON.stringify(URL)} : "Waiting" };
-  if (cmd.includes("send-keys") && cmd.includes("-l")) {
-    if (cmd.at(-1) === "4/throw-secret-test") throw new Error("runner exception " + cmd.at(-1));
-    if (cmd.at(-1) !== ${JSON.stringify(CALLBACK)}) return { code: 1, out: "Rejected" };
+  if (cmd.includes("load-buffer")) {
+    if (opts?.stdin === "4/throw-secret-test") throw new Error("runner exception " + opts.stdin);
+    loaded = cmd.at(-1) === "-" && opts?.stdin === ${JSON.stringify(CALLBACK)};
+    if (!loaded) return { code: 1, out: "Rejected" };
   }
+  if (cmd.includes("paste-buffer")) pasted = loaded && cmd.includes("-d");
+  if (cmd.includes("delete-buffer")) loaded = false;
   if (cmd.includes("send-keys") && cmd.includes("Enter")) {
+    if (!pasted || loaded) return { code: 1, out: "Missing input or cleanup" };
     signedIn = true; waiting = false;
     mkdirSync(dirname(${JSON.stringify(token)}), { recursive: true });
     writeFileSync(${JSON.stringify(token)}, "fake-oauth-token-private", { mode: 0o600 });

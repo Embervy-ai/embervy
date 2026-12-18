@@ -3,6 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { checkTarget, pinnedRequest } from "../scripts/net-guard";
 import { writeJsonAtomic } from "./store";
 import { addDays, localDate } from "./time";
 import { occurrencesBetween, readCalendar, type ExternalOccurrence } from "./ics-reader";
@@ -66,10 +67,46 @@ export async function fetchIcsText(url: string, opts: FetchOptions = {}): Promis
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     let res: Response;
-    try {
-      res = await doFetch(url, { signal: ctrl.signal, redirect: "follow", headers: { accept: "text/calendar, */*;q=0.5" } });
-    } catch (err: any) {
-      throw new Error(ctrl.signal.aborted ? `timed out after ${Math.round(timeoutMs / 1000)} s` : `could not connect (${err?.name || "error"})`);
+    const source = new URL(url);
+    let current = source;
+    const timeout = () => new Error(`timed out after ${Math.round(timeoutMs / 1000)} s`);
+    const init = { signal: ctrl.signal, redirect: "manual", headers: { accept: "text/calendar, */*;q=0.5" } } as const;
+    for (let hop = 0; ; hop++) {
+      // Only the configured origin may use a private address. Pin other hosts
+      // to checked addresses while preserving the original authority for TLS.
+      let targets = [{ target: current.href, options: init as RequestInit }];
+      if (current.origin !== source.origin) {
+        if (current.hostname === source.hostname) throw new Error("calendar redirect rejected: port changed");
+        const check = await Promise.race([checkTarget(current), new Promise<never>((_, reject) => {
+          ctrl.signal.addEventListener("abort", () => reject(timeout()), { once: true });
+        })]);
+        if (!check.ok) throw new Error("calendar redirect rejected: private or unresolved destination");
+        targets = check.addresses.slice(0, 4).map(address => {
+          const { target, headers, tls } = pinnedRequest(current, address);
+          return { target, options: { ...init, headers: { ...init.headers, Host: headers.Host }, tls } };
+        });
+      }
+      let response: Response | undefined;
+      for (const { target, options } of targets) {
+        try {
+          response = await doFetch(target, options);
+          break;
+        } catch {
+          if (ctrl.signal.aborted) throw timeout();
+        }
+      }
+      if (!response) throw new Error("could not connect to calendar server");
+      res = response;
+      if (![301, 302, 303, 307, 308].includes(res.status)) break;
+      void res.body?.cancel().catch(() => {});
+      if (hop >= 5) throw new Error("calendar redirect rejected: too many redirects");
+      const location = res.headers.get("location");
+      if (!location) throw new Error("calendar redirect rejected: missing destination");
+      try { current = new URL(location, current); }
+      catch { throw new Error("calendar redirect rejected: invalid destination"); }
+      if (current.protocol !== "https:" || current.username || current.password) {
+        throw new Error("calendar redirect rejected: expected HTTPS without credentials");
+      }
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const declared = Number(res.headers.get("content-length") || 0);
@@ -168,7 +205,7 @@ export async function syncExternal(opts: SyncOptions): Promise<ExternalCache> {
         name: old?.name || fallbackName,
         ok: false,
         synced_at: old?.synced_at ?? null,
-        error: /^(HTTP \d+|timed out|larger than|could not connect|connection dropped|not an ICS)/.test(msg) ? msg : "could not read the calendar",
+        error: /^(calendar redirect rejected: |HTTP \d+|timed out|larger than|could not connect|connection dropped|not an ICS)/.test(msg) ? msg : "could not read the calendar",
         occurrences: old?.occurrences ?? [],
       });
     }

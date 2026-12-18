@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // State paths are bound at import time. Give each test an isolated module and ledger.
-function withReminder(check: string) {
+function withReminder(check: string, withInlet = false) {
   const dir = mkdtempSync(join(tmpdir(), "context-delivery-"));
   try {
     const system = join(dir, "system.md");
@@ -21,8 +21,11 @@ function withReminder(check: string) {
       const reminder = () => readPendingReminders(file)[0];
       ${check}
     `;
+    const worker = join(dir, "inlet.ts");
+    if (withInlet) writeFileSync(worker, 'console.log("context for " + process.argv[2]);');
     const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
       cwd: dir, env: {
+        ...(withInlet ? { PATH: process.env.PATH!, BRAIN_INLET_WORKER: worker } : {}),
         HOME: dir, BRAIN_NO_ENV_FILE: "1", BRAIN_STERILE: "1", BRAIN_SYSTEM: system,
         BRAIN_STATE_DIR: dir, BRAIN_LOG_DIR: dir, BRAIN_REMINDERS_PENDING: join(dir, "pending.jsonl"),
         BRAIN_HEAD: "claude", BRAIN_SENSE: "on", BRAIN_LIVE_VIEW: "off",
@@ -154,6 +157,21 @@ test("a failed API turn rolls back unacknowledged context blocks so retry sends 
       server.stop(true);
     }
   `);
+});
+
+test("a steer delivers its own inlet without replacing the turn inlet", () => {
+  withReminder(`
+    state.flagInletBlock = "previous";
+    const steer = await prepareContextBlock(state, "steer", true, false);
+    assert.match(steer.block, /context for steer/);
+    steer.commit();
+    assert.equal(state.flagInletBlock, "previous");
+    const fresh = await prepareContextBlock(state, "fresh", true, true);
+    fresh.commit();
+    assert.match(state.flagInletBlock, /context for fresh/);
+    (await prepareContextBlock(state, "empty", false, true)).commit();
+    assert.equal(state.flagInletBlock, undefined);
+  `, true);
 });
 
 test("prepareContextBlock without clearFlagInlet preserves previous flagInletBlock when inlet is empty", () => {

@@ -28,6 +28,13 @@ CREATE TABLE IF NOT EXISTS chunk_map (
 -- at archive scale.
 CREATE INDEX IF NOT EXISTS idx_chunk_map_filename ON chunk_map(filename);
 
+-- Keep the deletion generation even after the cleanup plan is gone.
+CREATE TABLE IF NOT EXISTS rag_generations (
+  filename TEXT PRIMARY KEY,
+  gen INTEGER NOT NULL DEFAULT 0,
+  deleted INTEGER NOT NULL DEFAULT 0
+);
+
 -- ---------------------------------------------------------------------------
 -- Retrieval graph (used by /expand, /chunk, /edge, /edges, /graph-backfill, /files,
 -- and the per-hit date/session lookup in /search). The worker also creates

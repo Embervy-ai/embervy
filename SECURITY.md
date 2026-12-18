@@ -35,8 +35,9 @@ The default deployment assumes:
     submission and head-catalogue sync endpoints): bearer
     `INTERNAL_API_TOKEN` (no session cookie shortcut for internal-only
     delivery such as mail intake).
-  - External push / room / peer / mail doors (`/api/external/*`,
-    `/api/inbox/*`): their own dedicated bearer tokens.
+  - External push and room routes (`/api/external/*`), peer messages
+    (`/api/peer/message`) and mail intake (`/api/email-inbox`) use their
+    own dedicated bearer tokens.
   - Unauthenticated routes: `/health`, login/PWA shell, and the public
     paths under "Surfaces you should still review yourself".
   This also holds behind a different reverse proxy, or when the app binds
@@ -182,7 +183,9 @@ Shell automation uses `shared/scripts/curl-auth.sh`: source it and call
 `embervy_curl_bearer "$TOKEN" <curl options>`. This is a Bash function;
 only an anonymous header-pipe path reaches curl's argv, leaving stdin
 available for the body. Python archive uploads use an inherited anonymous
-header descriptor, and Claude login codes reach tmux on stdin. Credentials
+header descriptor. Claude and Gemini sign-in codes reach tmux through stdin,
+not command arguments. The Gemini flow pastes a uniquely named buffer with
+`paste-buffer -d` and attempts cleanup even if the operation fails. Credentials
 still exist in process memory/environment; this does not isolate them
 from root or another process with equivalent permissions.
 

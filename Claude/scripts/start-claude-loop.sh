@@ -466,6 +466,7 @@ case "${EMBERVY_BACKEND:-claude}" in
     ;;
   claude) : ;;
 esac
+export RUNNING_BACKEND="$RUNNING_ENGINE"
 
 # The watchdog is its own service and never sees these exports, so the
 # thresholds go to it through a file it re-reads every tick.

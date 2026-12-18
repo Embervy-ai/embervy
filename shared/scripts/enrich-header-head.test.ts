@@ -22,8 +22,8 @@ async function run(head: string, endpoint = "", extra: Record<string, string> = 
   return { code, out, err };
 }
 
-for (const head of ["api", "gpt", "grok", "kimi", "glm"]) test(`${head} sends the house prompt and reads text only`, async () => {
-  const messages = head === "kimi" || head === "glm";
+for (const head of ["api", "gpt", "grok", "kimi", "glm", "minimax"]) test(`${head} sends the house prompt and reads text only`, async () => {
+  const messages = ["kimi", "glm", "minimax"].includes(head);
   const requests: { method: string; path: string; headers: Headers; body: unknown }[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     requests.push({ method: req.method, path: new URL(req.url).pathname, headers: req.headers, body: await req.json() });
@@ -56,7 +56,7 @@ test("missing settings and unknown heads fail without making a request", async (
   let requests = 0;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { requests++; return new Response(); } });
   try {
-    for (const [head, reason] of [["api", "endpoint"], ["glm", "API key"], ["unknown", "Unknown"]] as const) {
+    for (const [head, reason] of [["api", "endpoint"], ["glm", "API key"], ["kimi", "API key"], ["minimax", "API key"], ["unknown", "Unknown"]] as const) {
       const result = await run(head, head === "api" ? "" : server.url.href, { EMBERVY_ENRICH_API_KEY: "" });
       expect(result.code).toBe(2);
       expect(result.out).toBe("");
@@ -90,9 +90,11 @@ test("messages API endpoints that already end in /v1 do not duplicate /v1", asyn
     return Response.json({ content: [{ type: "text", text: header }] });
   } });
   try {
-    const result = await run("kimi", `http://127.0.0.1:${server.port}/coding/v1/`);
-    expect(result).toEqual({ code: 0, out: header + "\n", err: "" });
-    expect(paths).toEqual(["/coding/v1/messages"]);
+    for (const head of ["kimi", "glm", "minimax"]) {
+      const result = await run(head, `http://127.0.0.1:${server.port}/coding/v1/`);
+      expect(result).toEqual({ code: 0, out: header + "\n", err: "" });
+    }
+    expect(paths).toEqual(Array(3).fill("/coding/v1/messages"));
   } finally { server.stop(true); }
 });
 
