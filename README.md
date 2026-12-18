@@ -70,7 +70,7 @@ from your own address. There is no app store and no account with us.
 
 <img src="docs/media/app.gif" width="300" alt="The app on a phone: self-update from GitHub, live terminal, approval card before deleting files, live model switch from Gemini to Claude, and Wake, nightly dream and verbatim bridge intact">
 
-The full recordings play on [embervy.ai](https://embervy.ai).
+More recordings of memory, voice, browser, and the house doctor play on [embervy.ai](https://embervy.ai).
 
 - **Chat and voice.** Type or speak. Voice replies use ElevenLabs or
   Gemini.
