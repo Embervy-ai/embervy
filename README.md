@@ -45,8 +45,8 @@ Claude Code path, the Claude sign-in stays for the app channel.)
 - **Proven on itself, shipped every week.** Embervy was designed by its
   founder, a developer, and built by an agent living in the first house.
   Built daily in our own houses and shipped twice a week; installed blind
-  from `INSTALL.md` eleven times on an empty server; more than 6,400 tests
-  run on every change.
+  from `INSTALL.md` eleven times on an empty server; more than 6,700 tests
+  (over 4,400 in this repo plus the installer suite) run on every change.
 
 ## Who it is for
 
@@ -384,8 +384,10 @@ lists every recipient with its default and how to switch it off:
   up to 1,500 characters of the conversation before it, and the reply
   gateway an excerpt of turns that ended without a delivered reply. Use a
   model you're comfortable seeing this content.
-- **ElevenLabs** *(optional)* — voice replies. Only the text sent via
-  `voice_reply` or the app's `/api/tts` route is uploaded.
+- **ElevenLabs / Google Gemini TTS** *(optional)* — voice replies. Only
+  the text sent via `voice_reply` or the app's `/api/tts` route is
+  uploaded, to the engine you selected (`VOICE_ENGINE=gemini` sends it
+  to Google; ElevenLabs is the default).
 - **BFL / xAI / OpenRouter** *(optional)* — image generation. Only the
   prompts you call `imagine` with are sent (and a reference image, when
   you give one). A named provider (`grok` or `flux`) is the only one
