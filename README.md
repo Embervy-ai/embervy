@@ -68,7 +68,7 @@ Every house comes with its own app. It runs on your server, opens in the
 browser on your phone and on your desktop, and installs to the home screen
 from your own address. There is no app store and no account with us.
 
-<img src="docs/media/app.gif" width="260" alt="The app on a phone: a chat with the agent, a photo turned into a calendar entry, the live view, and the house check">
+<img src="docs/media/app.gif" width="300" alt="The app on a phone: self-update from GitHub, live terminal, approval card before deleting files, live model switch from Gemini to Claude, and Wake, nightly dream and verbatim bridge intact">
 
 The full recordings play on [embervy.ai](https://embervy.ai).
 
