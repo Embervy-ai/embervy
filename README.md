@@ -1,6 +1,6 @@
 # Embervy
 
-> Not a closed chatbot, and not a folder of `.md` files. Your own 24/7 agent runtime on your own Linux server — five live-tested frontier providers (plus an OpenAI-compatible API head), zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
+> Your own 24/7 agent runtime on your own Linux server: five live-tested frontier providers (plus an OpenAI-compatible API head), zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
 
 Most agents today are either locked inside a company's hosted app with one
 model and summarized notes, or trapped inside a laptop terminal session
@@ -10,14 +10,14 @@ live head switching across **Claude, ChatGPT, Gemini, Kimi, and GLM**
 (plus Brain's OpenAI-compatible `api` head for own API keys or DIY local
 model servers), two separate memories that never summarize a
 word away, and a self-hosted phone and desktop app with a live terminal,
-approval cards, voice, and a separate Key field. Missing a feature, a voice,
-or a view? You don't wait on a vendor roadmap — you give the agent the task
-and it builds it straight into its own house under your review. (On the
+approval cards, voice, and a separate Key field. Need a new feature, voice,
+or view? Give the agent the task and it builds it straight into its own house
+under your review. (On the
 Claude Code path, the Claude sign-in stays for the app channel.)
 
 ## What makes it different
 
-- **Nothing is summarised away — without burning tokens.** Every
+- **Nothing is summarised away, without burning unnecessary tokens.** Every
   conversation is kept word for word and stays searchable. When the window
   fills (up to 1M tokens, cut threshold set by you), the house makes a clean
   cut and the agent wakes up with its last sessions verbatim within seconds,
