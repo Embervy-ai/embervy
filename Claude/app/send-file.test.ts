@@ -154,7 +154,8 @@ test("the shared policy includes Office formats, excludes active formats, and re
 
 test("live and history messages pass the file metadata into the same renderer", () => {
   expect(source).toContain('addMessage("assistant", msg.data.text, msg.data.ts, msg.data.id, msg.data.image_url, msg.data.audio_url, msg.data.duration, msg.data.reply_to, msg.data)');
-  expect(source.match(/addMessage\(msg.role, msg.text, msg.ts, msg.id, msg.image_url, msg.audio_url, msg.duration, msg.reply_to, msg\)/g)).toHaveLength(2);
+  expect(source.match(/mergeServerMessages\(messages, \{ preserveScroll: (?:true|false) \}\)/g)).toHaveLength(2);
+  expect(source).toMatch(/addMessage\(\s*msg\.role, msg\.text, msg\.ts, msg\.id, msg\.image_url, msg\.audio_url, msg\.duration, msg\.reply_to, msg,/);
   expect(source).toContain("withMedia(content, text, imageUrl || approvalMeta?.file_url || audioUrl, approvalMeta?.file_name)");
 });
 

@@ -10,7 +10,7 @@ import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/le
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.17";
+export const PRODUCT_VERSION = "1.0.18";
 
 
 export interface Env {
@@ -236,7 +236,7 @@ const TOOLS = [
   {
     name: "find",
     description:
-      "Search hot memory (events_hot) and optional archive. Hybrid (vector+keyword), score threshold 0.5, recency boost (half-life 21d default, 365d with entity filter); canon tags are exempt from age weighting. [resting] marks a resting result, still available in full. Superseded hits follow their chain (found_via); very similar results collapse to the newest (similar_entries).",
+      "Search hot memory (events_hot) and optional archive. Hybrid (vector+keyword), score threshold 0.5, age lowers a score by at most 15% (time scale 21d, 365d with entity filter); canon tags are exempt from age weighting. [resting] marks a resting result, still available in full. Superseded hits follow their chain (found_via); very similar results collapse to the newest (similar_entries).",
     inputSchema: {
       type: "object",
       properties: {
@@ -255,7 +255,7 @@ const TOOLS = [
         include_superseded: { type: "boolean", description: "Show replaced observations themselves, with superseded_by, instead of their chain ends." },
         collapse_similar: { type: "boolean", description: "Default true; false keeps very similar observations as separate results." },
         recency_boost: {
-          description: "auto (default, entity-aware), true (21d half-life), false (off), or number (custom half-life in days)",
+          description: "auto (default, entity-aware), true (21d time scale), false (off), or number (custom time scale in days)",
         },
         touch: {
           type: "boolean",
@@ -1675,6 +1675,9 @@ const VECTOR_SCORE_THRESHOLD = 0.5;
 
 const RECENCY_HALFLIFE_DEFAULT_DAYS = 21;
 const RECENCY_HALFLIFE_ENTITY_DAYS = 365;
+// Age may only break near-ties: a plain exponential left a matching entry with 1% of its score after
+// three months, so any recent everyday note came before it.
+const RECENCY_FLOOR = 0.85;
 
 function kwTerms(query: unknown): string[] {
   const words = String(query ?? "")
@@ -1701,7 +1704,7 @@ function recencyFactor(ts: string | null | undefined, halflifeDays: number): num
   if (!Number.isFinite(tsMs)) return 0.5;
   const ageDays = (Date.now() - tsMs) / 86_400_000;
   if (ageDays <= 0) return 1.0;
-  return Math.exp(-ageDays / halflifeDays);
+  return RECENCY_FLOOR + (1 - RECENCY_FLOOR) * Math.exp(-ageDays / halflifeDays);
 }
 
 /** Vectorize returns at most 50 matches when metadata comes along; a larger topK fails the whole query. */

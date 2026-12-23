@@ -315,6 +315,7 @@ export function channelTag(entry: InboxEntry, source = process.env.BRAIN_APP_SOU
   const file = entry.image_path || entry.file_path;
   if (file) meta.push(["image_path", String(file)]);
   if (entry.file_name) meta.push(["file_name", String(entry.file_name)]);
+  if (entry.type === "reaction") meta.push(["reaction", "1"]);
   if (entry.type === "voice") meta.push(["voice", "1"]);
   if (entry.type === "voice" && typeof entry.klang === "string" && entry.klang) meta.push(["klang", entry.klang]);
   if (entry.type === "voice" && typeof entry.gesang === "string" && entry.gesang) meta.push(["gesang", entry.gesang]);

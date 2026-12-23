@@ -9,6 +9,45 @@ const ref = (r: ChunkRef): ChunkRef => ({ filename: r.filename, chunkIndex: r.ch
 const validRef = (r: any): boolean => !!r && typeof r.filename === "string" &&
   /^[A-Za-z0-9._-]+\.md$/.test(r.filename) && Number.isInteger(r.chunkIndex) && r.chunkIndex >= 0;
 
+function collectVetoes(vetoes: Map<string, Veto[]>, data: any, requested: ChunkRef[]): void {
+  const allowed = new Set(requested.map(key));
+  for (const v of Array.isArray(data?.vetoes) ? data.vetoes : []) {
+    if (!v || !allowed.has(v.src) || typeof v.dst !== "string" ||
+        !["CORRECTED_BY", "SUPERSEDED_BY"].includes(v.type)) continue;
+    const list = vetoes.get(v.src) ?? [];
+    if (list.some((old) => old.dst === v.dst && old.type === v.type)) continue;
+    if (list.length < 2) list.push({
+      src: v.src, dst: v.dst, type: v.type,
+      note: typeof v.note === "string" ? v.note : null,
+      dst_content: typeof v.dst_content === "string" ? v.dst_content : null,
+    });
+    vetoes.set(v.src, list);
+  }
+}
+
+export async function fetchInletVetoes(
+  targets: ChunkRef[], url: string, token: string,
+): Promise<Map<string, Veto[]>> {
+  const vetoes = new Map<string, Veto[]>();
+  if (/^(0|off|false)$/i.test(process.env.INLET_EXPAND?.trim() || "") || !targets.length) return vetoes;
+  const refs = targets.filter(validRef).map(ref);
+  if (!refs.length) return vetoes;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    const res = await fetch(`${url}/expand`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ anchors: refs, veto_for: refs, neighbors: 0, episodeTopK: 0 }),
+      signal: AbortSignal.timeout(1_000),
+    });
+    if (!res.ok) return vetoes;
+    const data = await res.json();
+    if (data && typeof data === "object") collectVetoes(vetoes, data, refs);
+  } catch { /* Fail-open: missing vetoes must not suppress context. */ }
+  return vetoes;
+}
+
 export async function expandInletHits(
   top: Hit[], known: Hit[], query: string, url: string, token: string,
 ): Promise<{ hits: Hit[]; vetoes: Map<string, Veto[]> }> {
@@ -32,21 +71,6 @@ export async function expandInletHits(
       return data && typeof data === "object" ? data : null;
     } catch { return null; }
   }
-  function collect(data: any, requested: ChunkRef[]) {
-    const allowed = new Set(requested.map(key));
-    for (const v of Array.isArray(data?.vetoes) ? data.vetoes : []) {
-      if (!v || !allowed.has(v.src) || typeof v.dst !== "string" ||
-          !["CORRECTED_BY", "SUPERSEDED_BY"].includes(v.type)) continue;
-      const list = vetoes.get(v.src) ?? [];
-      if (list.some((old) => old.dst === v.dst && old.type === v.type)) continue;
-      if (list.length < 2) list.push({
-        src: v.src, dst: v.dst, type: v.type,
-        note: typeof v.note === "string" ? v.note : null,
-        dst_content: typeof v.dst_content === "string" ? v.dst_content : null,
-      });
-      vetoes.set(v.src, list);
-    }
-  }
   const data = await request({
     anchors: anchors.map(ref), query,
     exclude: known.filter(validRef).slice(0, 200).map(ref),
@@ -54,7 +78,7 @@ export async function expandInletHits(
   });
   if (!data) return fallback;
   // Veto collection is independent of result validity and of reranker scores.
-  collect(data, top);
+  collectVetoes(vetoes, data, top);
   const seen = new Set(known.map(key));
   const candidates: Hit[] = [];
   for (const r of Array.isArray(data.results) ? data.results : []) {
@@ -88,7 +112,7 @@ export async function expandInletHits(
     anchors: additions.map(ref), veto_for: additions.map(ref),
     neighbors: 0, episodeTopK: 0,
   });
-  collect(extra, additions);
+  collectVetoes(vetoes, extra, additions);
   return { hits, vetoes };
 }
 

@@ -86,7 +86,7 @@ function shellSingle(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-function renderScript(homeDefault: string): string {
+function renderScript(homeDefault: string, must: string[]): string {
   return `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -94,6 +94,7 @@ fail() { printf 'error: %s\\n' "$*" >&2; exit 1; }
 DEFAULT_HOME=${shellSingle(homeDefault)}
 HOME_DIR="$DEFAULT_HOME"
 HOME_SOURCE='built for this house'
+MUST=(${must.map(shellSingle).join(" ")})
 EXPLICIT_HOME=0
 ARGS=()
 while (( $# )); do
@@ -383,6 +384,14 @@ apply_letter() {
   done < "$PLAN"
   printf 'only replace and new were applied; merged counts .embervy-merged sidecars, diverged counts .embervy-new sidecars. Your changed files are untouched.\\n'
   printf 'summary: replace=%d already=%d kept=%d new=%d merged=%d diverged=%d deleted-upstream=%d\\n' "$replace" "$already" "$kept" "$fresh" "$merged" "$diverged" "$deleted"
+  local open=0 state path target
+  while read -r state _ path; do
+    [[ "$state" == merge-clean || "$state" == diverged ]] || continue
+    for target in "\${MUST[@]}"; do
+      [[ "$target" != "$path" ]] || { printf 'unresolved: %s\\n' "$path"; open=1; }
+    done
+  done < "$PLAN"
+  [[ "$open" == 0 ]] || { printf 'NOT COMPLETE: the update is in place, but the files above still hold your old version and the rest of the house needs the new one. Do not restart or cut yet. Resolve them (update.sh take <path>, or merge by hand), then run check. Do not run apply again.\\n'; exit 3; }
 }
 take_letter() {
   local path="\${2:-}" old new entry found=0
@@ -444,6 +453,17 @@ const MUST_RESOLVE = [
   { path: "Claude/app/server.ts", reason: "It carries TERMINAL_TMUX_SOCKET handling; leaving it stale makes the app look for the terminal on the old socket." },
 ];
 
+// Modules of one program load each other: one old file among new ones can stop the whole program.
+function mustResolve(path: string): string | undefined {
+  const named = MUST_RESOLVE.find((file) => file.path === path);
+  if (named) return named.reason;
+  return /^(?:Brain|Claude\/app|Claude\/scripts|shared\/scripts)\/[^/]+\.(?:ts|py)$/.test(path) && !/(?:\.test\.ts|_test\.py)$/.test(path)
+    ? "Other updated files need the new version of it; leaving it stale can stop them from loading." : undefined;
+}
+
+const mustResolveIn = (entries: Entry[]): string[] =>
+  entries.filter((entry) => entry.newHash !== "DELETED" && mustResolve(entry.path)).map((entry) => entry.path);
+
 function renderLetter(from: string, to: string, entries: Entry[], house: House, homeDefault: string, withdrawnFiles: number): string {
   const groups = new Map<string, string[]>();
   for (const entry of entries) {
@@ -455,7 +475,7 @@ function renderLetter(from: string, to: string, entries: Entry[], house: House, 
   }
   const files = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([folder, values]) => `### ${folder}\n\n${values.join("\n")}`).join("\n\n");
   const withdrawn = withdrawnFiles ? `\n\n${withdrawnFiles} withdrawn ${withdrawnFiles === 1 ? "file is" : "files are"} not listed and may remain in the house.` : "";
-  const critical = MUST_RESOLVE.filter(file => entries.some(entry => entry.path === file.path && entry.newHash !== "DELETED"));
+  const critical = mustResolveIn(entries).map((path) => ({ path, reason: mustResolve(path)! }));
   const resolution = critical.length ? `## Must resolve before reporting applied\n\n${critical.map(file => `- \`${file.path}\`: any \`.embervy-merged\` or \`diverged\` state must be resolved in the live file before reporting "applied". ${file.reason}`).join("\n")}\n\n` : "";
   const who = house === "claude"
     ? "The agent's own permission check can block `update.sh apply` as a deployment. The person runs `! bash update.sh apply` in the agent's terminal. The agent runs `bash update.sh check` before and after, then the doctor."
@@ -539,7 +559,7 @@ export function buildLetter(options: Options, cwd = process.cwd()): Entry[] {
     for (const id of blobs) known.push(`${digest(run(["git", "cat-file", "blob", id], repo))} ${e.path}`);
   }
   writeFileSync(join(out, "known.txt"), [...new Set(known)].join("\n") + (known.length ? "\n" : ""));
-  writeFileSync(join(out, "update.sh"), renderScript(resolve(cwd, options.homeDefault)));
+  writeFileSync(join(out, "update.sh"), renderScript(resolve(cwd, options.homeDefault), mustResolveIn(entries)));
   chmodSync(join(out, "update.sh"), 0o755);
   writeFileSync(join(out, "UPDATE.md"), renderLetter(from, to, entries, options.house, resolve(cwd, options.homeDefault), withdrawnFiles));
   return entries;

@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",
-    "hono": "^4.13.16",
+    "hono": "^4.13.28",
     "web-push": "^3.6.6"
   },
   "devDependencies": {
@@ -24,7 +24,7 @@
     "body-parser": "^2.4.0",
     "cross-spawn": "^7.1.0",
     "fast-uri": "^3.1.9",
-    "hono": "^4.13.16",
+    "hono": "^4.13.28",
     "ip-address": "^10.7.4",
     "proxy-addr": "^2.0.8",
     "qs": "^6.16.1",

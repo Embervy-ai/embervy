@@ -442,7 +442,8 @@ function menuSurface(extraRequest?: string) {
   const end = source.indexOf("  const modelToggle", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  const controls = new Function("document", "fetch", "t", "setTimeout", "clearTimeout", "copyPlainText", `
+  const confirms: string[] = [];
+  const controls = new Function("document", "fetch", "t", "setTimeout", "clearTimeout", "copyPlainText", "window", `
     let claudeAuthEnabled = false;
     ${source.slice(start, end)}
     return { loadBrainMenu: (...args) => {
@@ -462,7 +463,7 @@ function menuSurface(extraRequest?: string) {
   }, (key: string) => key, (run: () => Promise<void>, delay: number) => {
     timers.set(++nextTimer, { run, delay });
     return nextTimer;
-  }, (id: number) => timers.delete(id), async (text: string) => { copied.push(text); return true; });
+  }, (id: number) => timers.delete(id), async (text: string) => { copied.push(text); return true; }, { confirm: (q: string) => { confirms.push(q); return true; } });
   const body = elements["brain-menu-body"]!;
   const refresh = elements["brain-menu-refresh-btn"]!;
   const all = (node: MenuElement): MenuElement[] => [node, ...node.children.flatMap(all)];
@@ -486,7 +487,7 @@ function menuSurface(extraRequest?: string) {
     await pending;
   };
   const texts = () => all(body).map(node => node.textContent);
-  return { controls, elements, refresh, requests, change, fixture, load, texts, all, body, timers, copied };
+  return { controls, elements, refresh, requests, change, fixture, load, texts, all, body, timers, copied, confirms };
 }
 
 test("device routes reject stale windows and recheck cancellation after poll, probe and lock waits", async () => {
@@ -982,6 +983,54 @@ describe("Brain menu refresh surface", () => {
     expect(ui.refresh.hidden).toBe(true);
     await ui.refresh.listeners.click!();
     expect(ui.requests).toHaveLength(2);
+  });
+
+  test("restart adopts a chosen same-head model on the cut and keeps cross-head restart unchanged", async () => {
+    const menu = shapeBrainHeads(CURRENT_CATALOG)!;
+    expect(brainMenuCommand({ action: "restart" })).toEqual({ action: "restart", cmd: BRAIN_RESTART_COMMAND });
+    expect(brainMenuCommand({ action: "restart", head: "claude", model: "claude-fable-5-2" })).toEqual({
+      action: "restart", cmd: "/move claude claude-fable-5-2", move: true,
+    });
+    // Server context preserves [1m] for same-head restart and rejects cross-head restart.
+    expect(brainMenuCommand({ action: "restart", head: "claude", model: "claude-fable-5-2" }, menu)).toEqual({
+      action: "restart", cmd: "/move claude claude-fable-5-2[1m]", move: true,
+    });
+    expect(brainMenuCommand({ action: "restart", head: "gpt", model: "gpt-6.3-astra" }, menu)).toBeNull();
+    expect(brainMenuCommand({ action: "restart", head: "claude" })).toBeNull();
+    expect(brainMenuCommand({ action: "restart", head: "claude", model: "claude-fable-5-2", effort: "high" })).toBeNull();
+
+    // UI flow 1: untouched selection (current model) -> plain restart without head/model
+    const ui = menuSurface();
+    await ui.load();
+    const restartBtn = () => ui.all(ui.body).find(n => n.tagName === "button" && n.textContent === "brainMenu.restart")!;
+    const p0 = restartBtn().listeners.click!();
+    expect(ui.confirms.at(-1)).toBe("brainMenu.confirmRestart");
+    const req0 = ui.requests.at(-1)!;
+    expect(JSON.parse(String(req0.init.body))).toEqual({ action: "restart" });
+    req0.resolve(Response.json({ ok: true }));
+    await p0;
+
+    // UI flow 2: same-head different model -> confirmRestartOnto + { action: "restart", head, model }, then closes menu
+    ui.elements["brain-menu-overlay"]!.hidden = false;
+    ui.change("brainMenu.family", "Fable");
+    const p1 = restartBtn().listeners.click!();
+    expect(ui.confirms.at(-1)).toBe("brainMenu.confirmRestartOnto");
+    const req1 = ui.requests.at(-1)!;
+    expect(req1.path).toBe("/api/brain/command");
+    expect(JSON.parse(String(req1.init.body))).toEqual({ action: "restart", head: "claude", model: "claude-fable-5-1[1m]" });
+    req1.resolve(Response.json({ ok: true }));
+    await p1;
+    expect(ui.elements["brain-menu-overlay"]!.hidden).toBe(true);
+    expect(ui.controls.selection().family).toBe("Opus");
+
+    // UI flow 3: cross-head selection -> plain restart without head/model
+    ui.change("brainMenu.head", "gpt");
+    const p2 = restartBtn().listeners.click!();
+    expect(ui.confirms.at(-1)).toBe("brainMenu.confirmRestart");
+    const req2 = ui.requests.at(-1)!;
+    expect(JSON.parse(String(req2.init.body))).toEqual({ action: "restart" });
+    req2.resolve(Response.json({ ok: true }));
+    await p2;
   });
 
   test("the sign-in server and integration fixtures parse without loading server dependencies", () => {

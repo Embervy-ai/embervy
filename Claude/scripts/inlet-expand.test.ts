@@ -144,11 +144,11 @@ for (const worker of ["Claude/scripts/inlet-worker.ts"]) {
       expect(r.stdout.match(/⚠/g)).toHaveLength(1);
     });
 
-    test("no duplicates; five-hit / 500-character budget still applies", async () => {
+    test("no duplicates; five-hit / 1000-character single budget still applies", async () => {
       const hits = [anchor, anchor, ...Array.from({ length: 4 }, (_, i) => ({
         ...anchor, filename: `Session_${10 + i}.md`, content: `Search ${i}`, score: 0.7 - i * 0.1,
       }))];
-      const longNeighbor = { ...neighbor, content: "N".repeat(600) };
+      const longNeighbor = { ...neighbor, content: "N".repeat(1200) };
       const r = await run(worker, { hits, expand: (body) => Response.json({
         results: body.neighbors === 0 ? [] : [{ ...anchor, edge: "PREV" }, longNeighbor, longNeighbor,
           { ...neighbor, chunkIndex: 1, edge: "PREV", content: "Second neighbour" }, episode, { ...episode, chunkIndex: 2 }],
@@ -156,8 +156,8 @@ for (const worker of ["Claude/scripts/inlet-worker.ts"]) {
       expect(r.stdout.match(/Original statement/g)).toHaveLength(1);
       expect(r.stdout.match(/\[Session_/g)).toHaveLength(5);
       expect(r.stdout.match(/\[Session_1_part02.md\]/g)).toHaveLength(1);
-      expect(r.stdout).toContain("N".repeat(500));
-      expect(r.stdout).not.toContain("N".repeat(501));
+      expect(r.stdout).toContain("N".repeat(1000));
+      expect(r.stdout).not.toContain("N".repeat(1001));
       expect(r.stdout).toContain("Search 0");
       expect(r.stdout).toContain("Search 1");
       expect(r.stdout).not.toContain("Search 2");

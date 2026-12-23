@@ -125,6 +125,16 @@ describe("house appearance HTTP routes in an isolated house", () => {
       expect(res.status).toBe(403); expect(res.headers.get("cache-control")).toBe("private, no-store");
     }
   });
+  test("a page on a sibling subdomain cannot write with the person's cookie", async () => {
+    for (const path of ["/api/message", "/api/approval-settings", "/api/terminal/settings"]) {
+      for (const origin of ["https://other.example.test", "null"]) {
+        const res = await call(path, { text: "from elsewhere" }, { cookie, origin });
+        expect(res.status).toBe(403); expect(res.headers.get("cache-control")).toBe("private, no-store");
+      }
+    }
+    expect((await call("/api/message", { text: "from here" }, { cookie, origin: base })).status).toBe(200);
+    expect((await call("/api/message", { text: "no origin sent" }, { cookie })).status).toBe(200);
+  });
   test("first concurrent migration wins; subsequent opening never silently overwrites it", async () => {
     expect(await (await call()).json()).toEqual({ look: null });
     const results = await Promise.all(["First", "Second"].map(titleText => call("/api/house-look/migrate", { titleText })));

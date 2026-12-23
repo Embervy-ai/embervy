@@ -18,9 +18,13 @@ export function stoppedTool(content: unknown, isError = true): boolean {
 export class FlagHeldError extends Error {
   constructor(readonly stage: FlagStage, readonly uncertain = false) { super("Provider-held turn"); this.name = "FlagHeldError"; }
 }
-export function previousHeld(times: readonly string[] = []): string {
-  if (!times.length) return PREVIOUS_HELD;
-  return PREVIOUS_HELD.replace("The turn ended there.", `${times.length} message(s) from your person did not reach you (${times.join(", ")}). Their content was not kept; ask for it if it matters.`);
+export function previousHeld(times: readonly string[] = [], items: { tasks: readonly string[]; reminders: readonly string[] } = { tasks: [], reminders: [] }): string {
+  const lines = [
+    ...(times.length ? [`${times.length} message(s) from your person did not reach you (${times.join(", ")}). Their content was not kept; ask for it if it matters.`] : []),
+    ...(items.tasks.length ? [`It carried the notice that background task(s) ended: ${items.tasks.join(", ")}. It is not sent again; task_status and task_output have the result.`] : []),
+    ...(items.reminders.length ? [`It carried ${items.reminders.length} due reminder(s) of yours. They are not sent again; look at your own reminders.`] : []),
+  ];
+  return lines.length ? PREVIOUS_HELD.replace("The turn ended there.", lines.join(" ")) : PREVIOUS_HELD;
 }
 
 export function missingMessagesLine(times: readonly string[]): string {

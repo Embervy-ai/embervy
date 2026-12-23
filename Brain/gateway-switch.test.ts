@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   classifyReplyOrNote, firstTurnItem, gatewayPlan, gatewayRoomReply, historyFromConversationLog, historyToMarkdown,
-  isHousePrompt, isRoomTurn, isScheduledTurn, joinLateAppMessages, migrateReplyGateway, pipeTurnSpeech,
+  isHousePrompt, isReactionOnlyTurn, isRoomTurn, isScheduledTurn, joinLateAppMessages, migrateReplyGateway, pipeTurnSpeech,
   replyClassifierConfig, replyClassifierSnippet, replyGatewayOffPath, settleTurnSpeech, takeTurnItem,
 } from "./brain";
 import { ALIASES } from "./aliases";
+import { channelTag } from "./app-channel";
 import { CLI_NO_OUTPUT_PROMPT, isCliNoOutputPrompt, PipeVisibleContext, TurnAccumulator } from "./claude-pipe";
 
 function temporary(run: (dir: string) => void): void {
@@ -266,4 +267,29 @@ test("a scheduled prompt's prose stays with the agent; a failed reply is still o
   expect(gatewayPlan("app", quiet, prompt, file).forward).toBeNull();
   const normal = gatewayPlan("app", quiet, '<channel source="app" user="Sam" ts="x">hi</channel>', file);
   expect(normal.forward).not.toBeNull();
+}));
+
+
+test("pure emoji reactions carry reaction=1 and stay silent in gatewayPlan while mixed turns still forward", () => temporary((dir) => {
+  const file = join(dir, "off");
+  const reactTag = channelTag({ id: "r1", text: '[fire] on: "Done"', ts: "2026-12-18T11:30:00Z", type: "reaction" }, "app", "Sam");
+  expect(reactTag).toContain('reaction="1"');
+  expect(isReactionOnlyTurn(reactTag)).toBe(true);
+
+  const twoReacts = `${reactTag}\n\n${channelTag({ id: "r2", text: '[heart] on: "Nice"', ts: "2026-12-18T11:30:02Z", type: "reaction" }, "app", "Sam")}`;
+  expect(isReactionOnlyTurn(twoReacts)).toBe(true);
+
+  const normalTag = channelTag({ id: "m1", text: "One more thing", ts: "2026-12-18T11:30:05Z", type: "text" }, "app", "Sam");
+  expect(normalTag).not.toContain('reaction="1"');
+  expect(isReactionOnlyTurn(normalTag)).toBe(false);
+  expect(isReactionOnlyTurn(`${reactTag}\n\n${normalTag}`)).toBe(false);
+
+  const quiet = pipeTurnSpeech({ appReplyTexts: [], assistantText: "Sam reacted with fire; nothing needed.", finalContent: "Sam reacted with fire; nothing needed.", roomTexts: [] }, false);
+  expect(gatewayPlan("app", quiet, reactTag, file).forward).toBeNull();
+  expect(gatewayPlan("app", quiet, twoReacts, file).forward).toBeNull();
+  expect(gatewayPlan("app", quiet, `${reactTag}\n\n${normalTag}`, file).forward).not.toBeNull();
+
+  // Explicit failed reply on a reaction turn is still owed.
+  const failed = pipeTurnSpeech({ appReplyTexts: ["First"], undeliveredReplyTexts: ["Thanks"], assistantText: "", finalContent: "", roomTexts: [] }, false);
+  expect(gatewayPlan("app", failed, reactTag, file)).toEqual({ forward: null, owed: "⚡ Thanks" });
 }));

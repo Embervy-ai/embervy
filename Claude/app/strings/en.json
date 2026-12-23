@@ -350,6 +350,7 @@
   "brainMenu.whatModel": "Same head, new model: the conversation stays, there is no cut. The new model reads the conversation once without the cache.",
   "brainMenu.whatHead": "Head change: this is a cut. Brain archives this session, writes the bridge and starts again on {head}, in about a minute. The bridge carries the conversation ({depth}), not the details of tool calls.",
   "brainMenu.confirmRestart": "Restart Brain now?\n\nThis is a cut: Brain archives this session, writes the bridge and starts again in about a minute. The bridge carries the conversation ({depth}), not the details of tool calls.",
+  "brainMenu.confirmRestartOnto": "Restart Brain on {target}?\n\nThis is a cut: Brain archives this session, writes the bridge and starts again on {target}, in about a minute. The bridge carries the conversation ({depth}), not the details of tool calls.\n\nIf Brain is stuck, cancel and pick the running model: a plain restart does not wait.",
   "brainMenu.depthTurn": "the last turn",
   "brainMenu.depthTurns": "the last {count} turns",
   "brainMenu.depthSession": "the last session",

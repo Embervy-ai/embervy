@@ -49,7 +49,7 @@ function harness(fetch: Function, images: File[] = [], random: Partial<Crypto> |
   const run = new Function("field", "inputEl", "fetch", "localStorage", "addMessage", "window", "t", "images", "reply", "crypto", "setTimeout", `
     const keyFieldRow = field.nodes['key-field-row'], keyFieldInput = field.nodes['key-field-input'];
     const { setKeyFieldOpen, setPlusOpen } = field.api;
-    let lastSentText = '', lastSentTime = 0, messageSending = false, pendingImages = images, uploadsInFlight = 0;
+    let typedBefore = '', lastSentText = '', lastSentTime = 0, messageSending = false, pendingImages = images, uploadsInFlight = 0;
     let replyTo = reply;
     const DRAFT_KEY = 'draft', sendBtn = {}, attachmentFeatureEnabled = () => true;
     const hideImagePreview = () => {}, showImagePreview = () => {}, hideReplyBar = () => {}, showReplyBar = () => {};

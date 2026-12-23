@@ -6,6 +6,7 @@ import { composeDayLines } from "./day-line";
 import { contextLine, foreignContext } from "../scripts/context-text";
 import type { CalendarEntry } from "./store";
 import { cardLine } from "../../Claude/scripts/inlet-temporal";
+import { MERGED_MAX_CHARS, SINGLE_MAX_CHARS, sliceSafe } from "../../Claude/scripts/inlet-diversity";
 import { renderInletVetoes } from "../../Claude/scripts/inlet-expand";
 
 const repo = join(import.meta.dir, "../..");
@@ -77,7 +78,7 @@ test("the real inlet preserves subscription envelopes and bounds cached remote w
 test("archive filenames, day-card names and veto metadata cannot add context lines", () => {
   const source = readFileSync(join(repo, "Claude/scripts/inlet-worker.ts"), "utf8");
   const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(source.indexOf("function renderHit("), source.indexOf("// Missing date-range support")));
-  const render = new Function("contextLine", "renderInletVetoes", "DIVERSITY_ENABLED", `${code}; return renderHit;`)(contextLine, renderInletVetoes, true);
+  const render = new Function("contextLine", "renderInletVetoes", "sliceSafe", "MERGED_MAX_CHARS", "SINGLE_MAX_CHARS", "DIVERSITY_ENABLED", `${code}; return renderHit;`)(contextLine, renderInletVetoes, sliceSafe, MERGED_MAX_CHARS, SINGLE_MAX_CHARS, true);
   const result = render({ filename: attack, content: "archive excerpt", sources: [attack], score: 0.5 }, new Map());
   expect(result.split("\n")).toHaveLength(2);
   expect(result.split("\n")[0]).not.toMatch(/<\/?channel/);

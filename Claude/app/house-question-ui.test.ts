@@ -444,7 +444,7 @@ test("a permission holds the browser draft until an explicit send after the answ
   const state = source.slice(stateStart, source.indexOf("  function isImageFile(", stateStart));
   const body = source.slice(source.indexOf("  async function sendMessage() {"), source.indexOf("  function showImagePreview() {"));
   const send = new Function("inputEl", "fetch", "localStorage", "addMessage", "window", "t", `
-    let lastSentText = '', lastSentTime = 0, messageSending = false, pendingImages = [], uploadsInFlight = 0, replyTo = null;
+    let typedBefore = '', lastSentText = '', lastSentTime = 0, messageSending = false, pendingImages = [], uploadsInFlight = 0, replyTo = null;
     const DRAFT_KEY = 'draft', sendBtn = {}, attachmentFeatureEnabled = () => true;
     const hideImagePreview = () => {}, showImagePreview = () => {}, hideReplyBar = () => {}, showReplyBar = () => {};
     const uploadRefusal = () => 'upload refused';

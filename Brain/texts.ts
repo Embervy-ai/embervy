@@ -35,6 +35,7 @@ export const APP_NOTICE_KEYS: ReadonlySet<string> = new Set([
   "[Brain] The Claude sign-in works again. Your kept message is on its way.",
   "[Brain] Your message arrived but got no answer: the limit is reached, free again at {0}. Please send it again after that.",
   "[Brain] Your message arrived but got no answer: the head stopped with an error ({0}). Please send it again; /status shows more.",
+  "[Brain] This message got no answer either. Please send it again later.",
 ]);
 // Other programs parse these prefixes, so translations must preserve them.
 export const PROTOCOL_PREFIXES = ["SENSE ·", "[Brain]"] as const;

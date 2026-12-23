@@ -2733,7 +2733,10 @@ The external script polls `Brain/state/brain_context.json` every 60
 seconds by default. This record carries the running head's warn/cut
 values; `BRAIN_*_WATCHDOG_*` changes reach it through Brain at the next
 model call. An old timestamp alone is not a dead process. A dead or
-foreign pid suppresses threshold actions; context-limit errors from
+foreign pid suppresses threshold actions, and so does an open turn:
+Brain cuts by itself when it ends. The script steps in during a turn only
+when the window is nearly full or the record has not moved for 30
+minutes. Context-limit errors from
 failed turns are a separate cut trigger. The script logs warning/cut
 transitions, not a token line every idle minute.
 

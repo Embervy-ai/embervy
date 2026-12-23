@@ -2,6 +2,55 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.0.18 (2026-12-23)
+
+### After updating
+
+- **Deploy the memory worker again** (`shared/memory/README.md`, "Deploy"). It carries the repaired search in Lore (see Finding memories). No migration has to be run, and nothing stops working until you do. The archive worker is unchanged.
+- **Run `bun install --frozen-lockfile` in `Claude/app`** before you restart the app. The web framework moves to its repaired version (see Safety).
+- Restart the app and reload it once on each device. Brain takes its part with the next cut.
+- **Brain houses: restart the watchdog service too** (`embervy-brain-watchdog` by default, with `systemctl --user` in a house without root). It runs beside Brain and keeps its old version through a cut.
+
+### Nothing gets lost on the way
+
+- **Finished tasks and reminders wait until they can be read.** While Brain was holding a turn back for you, a finished background task or an escalated reminder was marked as delivered and then dropped. Both are now confirmed only when a turn has actually taken them. If the held turn itself carried such a notice, the agent is told with your next message what was in it.
+- **Messages that arrive while the phone is offline.** After a reconnect the app compares message ids instead of the last timestamp. The first message of an empty chat, a message overtaken by a newer one, and two messages with the same timestamp now all appear, in order.
+- **Messages sent while the agent is working (Claude Code).** Claude Code stores them in a separate record that the bridge and the archive skipped. They are now part of both.
+- **Several speakers in one stacked turn** keep their own names in the archive.
+- **A reminder you move comes back.** A todo that had already reminded the agent once was ignored when it was given a new time. It is now collected again.
+- **Later messages without an answer are named too.** While a provider was down, only the first unanswered message got a notice. Now the later ones get one too; scheduled rounds and reactions stay quiet.
+- **A refused `/move` keeps the session whole.** If the archive could not be reached, the switch was refused, but the session was already noted as saved, and its later part could be missing from the archive.
+- **The watchdog waits for the running step.** At the cut threshold it could stop Brain in the middle of a tool. It now leaves an open turn to Brain, which cuts when the turn ends, and steps in only when the window is nearly full or nothing has moved for half an hour.
+- **Dictation continues what you have typed.** Spoken text replaced it before.
+
+### Safety
+
+- **Approval cards show the end of a long command.** Cards showed the first 1,500 characters and did not say that something was missing. They now show the beginning and the end, and say how much lies between them.
+- **Only the app's own pages can write.** Other pages under the same domain could send requests with your sign-in, including messages in your name. They are now refused.
+- **Updates say when they are not finished.** If you changed a file that the rest of the update depends on, `update.sh apply` left your version in place and reported success, and Brain could fail to start afterwards. It now ends with exit code 3 and names the file.
+- **The app's web framework** (`hono`) moves from 4.13.18 to 4.13.28. The flaw reported on 22 December (GHSA-fchq-xxfc-3c5m) is in its adapter for AWS Lambda, which a house does not use. The versions in between also stop a request that only asks for the headers of a stream from leaving that stream running.
+- **A provider that does not answer cannot hold up a cut (Claude Code).** Writing the archive header stops after three minutes and leaves the plain header.
+
+### Finding memories
+
+- **Older entries in Lore can be found again.** A search lowered every match by its age, and far too much: after three months an entry kept about one hundredth of its score, so any recent everyday note came before it. Age now takes away at most 15 percent. Between equally good matches the newer one still comes first. Canon, and what the house puts next to a message on its own, were never affected.
+- **The best match stays in view.** When a hit was joined with the passage before it, a long neighbour could push the hit itself out of the shown text, and it was then treated as already seen. The excerpt is now built around the hit, the limits match the size of a stored passage, and only text that was really shown counts as seen. Notes marked as corrected or replaced are also respected for passages found by date.
+
+- **New houses: look first, then speak.** The template for the agent's own file named the order in which to look when something is missing, but not the step before it. It now also asks the agent to consider, before it answers, whether something it already knows could change the answer, and to look in Lore for it. Existing houses keep their file as it is.
+
+### App and Brain
+
+- **A newer model of the same provider** can be chosen in the Brain menu and is used from the restart on.
+- **A sign of life while an API head is thinking.** The status shows activity during long answers.
+- **The house doctor's report** opens at its beginning, no longer at its end.
+- **A reaction alone** no longer looks like an unanswered message.
+- **Gemini:** `BRAIN_AGY_LAZY_MCP` keeps named tool servers out of Antigravity's limited start-up budget. `brain.env.example` now names the measured window limit (786,432 tokens) and the advice to cut at 700,000 or below.
+- **The doctor** repeats a check once when a worker answers with a temporary server error.
+
+### Behind your own proxy
+
+- The new check on the app's own pages compares the address in the browser with the one the app sees. Houses set up by the installer need nothing. If you run your own HTTPS proxy, it must pass the original `Host` and `X-Forwarded-Proto`, or `EMBERVY_APP_URL` must name the address you open.
+
 ## 1.0.17 (2026-12-18)
 
 ### After updating

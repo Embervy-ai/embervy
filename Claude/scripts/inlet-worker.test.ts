@@ -15,7 +15,8 @@ function withoutWorkerTimestamps(stderr: string): string {
 
 type ContextOptions = {
   recent?: string; message?: string; failure?: string; root?: string;
-  env?: Record<string, string>; hits?: any[]; expanded?: any[]; lookup?: any;
+  env?: Record<string, string>; hits?: any[]; expanded?: any[]; vetoes?: any[];
+  files?: any[]; timeHits?: any[]; lookup?: any;
 };
 async function contextRun(options: ContextOptions = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'inlet-context-'));
@@ -44,10 +45,20 @@ async function contextRun(options: ContextOptions = {}) {
       if (url.origin === 'https://memory.test' && url.pathname === '/lookup')
         return Response.json(${JSON.stringify(options.lookup ?? { card: { description: 'entity context' }, recent: [], relations: [] })});
       if (url.origin === 'https://rag.test') {
-        if (url.pathname === '/search') return Response.json({ results: ${JSON.stringify(options.hits ?? [
-          {filename:'excerpt.md',chunkIndex:0,score:0.8,sources:['rerank'],content:'retrieved context'},
-        ])} });
-        if (url.pathname === '/expand') return Response.json({ results: ${JSON.stringify(options.expanded ?? [])}, vetoes: [] });
+        if (url.pathname === '/files') return Response.json({ files: ${JSON.stringify(options.files ?? [])} });
+        if (url.pathname === '/search') {
+          if (body?.dateFrom && body?.dateTo) return Response.json({
+            date_filter: { from: body.dateFrom, to: body.dateTo },
+            results: ${JSON.stringify(options.timeHits ?? [])},
+          });
+          return Response.json({ results: ${JSON.stringify(options.hits ?? [
+            {filename:'excerpt.md',chunkIndex:0,score:0.8,sources:['rerank'],content:'retrieved context'},
+          ])} });
+        }
+        if (url.pathname === '/expand') return Response.json({
+          results: body?.neighbors === 0 ? [] : ${JSON.stringify(options.expanded ?? [])},
+          vetoes: ${JSON.stringify(options.vetoes ?? [])},
+        });
       }
       throw new Error('Unexpected offline route');
     };
@@ -366,6 +377,147 @@ test('adjacent excerpts retain both identities in the repeat cache', async () =>
     expect(next.stdout).not.toContain('evidence 0');
     expect(next.stdout).toContain('evidence 5');
   });
+});
+
+test('a 1000-character PREV neighbour from expansion cannot displace the relevant anchor or falsely hide it behind the cache', async () => {
+  await withCache(async (root, env, file) => {
+    env.INLET_DIVERSITY = '1';
+    const overlap = 'O'.repeat(150);
+    const anchor = {
+      filename: 'Session_1.md', chunkIndex: 12, score: 0.92, sources: ['bm25', 'rerank'],
+      content: overlap + 'A'.repeat(820) + 'ANCHOR_FACT_MARKER_30_CHARS_OK',
+    };
+    const prev = {
+      filename: 'Session_1.md', chunkIndex: 11, score: null, edge: 'PREV',
+      content: 'P'.repeat(850) + overlap,
+    };
+    const first = await contextRun({root, env, hits: [anchor], expanded: [prev]});
+    expect(first.stdout).toContain('[Session_1.md#11–12]');
+    expect(first.stdout).toContain('ANCHOR_FACT_MARKER_30_CHARS_OK');
+    expect(first.stdout).toContain('P'.repeat(200) + overlap);
+    expect(JSON.parse(readFileSync(file, 'utf8')).shown.map((entry: any) => entry[0]).sort())
+      .toEqual(['Session_1.md#11', 'Session_1.md#12']);
+  });
+});
+
+test('a three-chunk chain keeps the overflow chunk visible instead of dropping it behind the cache', async () => {
+  await withCache(async (root, env, file) => {
+    env.INLET_DIVERSITY = '1';
+    const ov1 = 'X'.repeat(150);
+    const ov2 = 'Y'.repeat(150);
+    const c12 = { filename: 'Chain.md', chunkIndex: 12, score: 0.95, sources: ['rerank'], content: ov2 + 'T'.repeat(820) + 'TOP_ANCHOR_MARKER_30_CHARS_END' };
+    const c11 = { filename: 'Chain.md', chunkIndex: 11, score: 0.85, sources: ['rerank'], content: ov1 + 'M'.repeat(700) + ov2 };
+    const c10 = { filename: 'Chain.md', chunkIndex: 10, score: 0.75, sources: ['rerank'], content: 'EARLY_HIT_MARKER_' + 'C'.repeat(833) + ov1 };
+    const first = await contextRun({root, env, hits: [c12, c11, c10]});
+    expect(first.stdout).toContain('[Chain.md#11–12]');
+    expect(first.stdout).toContain('TOP_ANCHOR_MARKER_30_CHARS_END');
+    expect(first.stdout).toContain('[Chain.md] (75%');
+    expect(first.stdout).toContain('EARLY_HIT_MARKER_');
+    expect(JSON.parse(readFileSync(file, 'utf8')).shown.map((entry: any) => entry[0]).sort())
+      .toEqual(['Chain.md#10', 'Chain.md#11', 'Chain.md#12']);
+  });
+});
+
+test('clipped side neighbours in a three-chunk chain are shown for context without being suppressed in the repeat cache', async () => {
+  await withCache(async (root, env, file) => {
+    env.INLET_DIVERSITY = '1';
+    const ov1 = 'L'.repeat(150);
+    const ov2 = 'R'.repeat(150);
+    const c10 = { filename: 'Triad.md', chunkIndex: 10, score: 0.82, sources: ['rerank'], content: 'HEAD_CLIPPED_MARKER_' + 'P'.repeat(830) + ov1 };
+    const c11 = { filename: 'Triad.md', chunkIndex: 11, score: 0.95, sources: ['rerank'], content: ov1 + 'A'.repeat(700) + ov2 };
+    const c12 = { filename: 'Triad.md', chunkIndex: 12, score: 0.81, sources: ['rerank'], content: ov2 + 'N'.repeat(830) + 'TAIL_CLIPPED_MARKER_' };
+    const first = await contextRun({root, env, hits: [c11, c10, c12]});
+    expect(first.stdout).toContain('[Triad.md#10–12]');
+    expect(first.stdout).toContain(c11.content);
+    expect(first.stdout).not.toContain('HEAD_CLIPPED_MARKER_');
+    expect(first.stdout).not.toContain('TAIL_CLIPPED_MARKER_');
+    // Only the fully delivered anchor is suppressed; the clipped neighbours remain eligible later.
+    expect(JSON.parse(readFileSync(file, 'utf8')).shown.map((entry: any) => entry[0]))
+      .toEqual(['Triad.md#11']);
+  });
+});
+
+test('an unmerged 1000-character hit renders its tail and avoids splitting UTF-16 surrogates', async () => {
+  await withCache(async (root, env, file) => {
+    env.INLET_DIVERSITY = '1';
+    const full = { filename: 'Full.md', chunkIndex: 4, score: 0.9, sources: ['rerank'], content: 'a'.repeat(970) + 'END_AT_OFFSET_970_OK_30_CHARS!' };
+    const emoji = { filename: 'Emoji.md', chunkIndex: 0, score: 0.85, sources: ['rerank'], content: 'e'.repeat(999) + '💬overflow' };
+    const res = await contextRun({root, env, hits: [full, emoji]});
+    expect(res.stdout).toContain('END_AT_OFFSET_970_OK_30_CHARS!');
+    expect(res.stdout).not.toContain('\ufffd');
+    expect(JSON.parse(readFileSync(file, 'utf8')).shown.map((entry: any) => entry[0]).sort())
+      .toEqual(['Emoji.md#0', 'Full.md#4']);
+  });
+});
+
+test('when every search hit was recently shown, an unseen expansion neighbour appends instead of replacing the fallback anchors', async () => {
+  await withCache(async (root, env, file) => {
+    env.INLET_DIVERSITY = '1';
+    const docA = { filename: 'Doc_A.md', chunkIndex: 5, score: 0.9, sources: ['rerank'], content: 'ANCHOR_A_TEXT' };
+    const docB = { filename: 'Doc_B.md', chunkIndex: 2, score: 0.8, sources: ['rerank'], content: 'ANCHOR_B_TEXT' };
+    const nextA = { filename: 'Doc_A.md', chunkIndex: 6, score: null, edge: 'NEXT', content: 'NEIGHBOUR_AFTER_A' };
+    writeFileSync(file, JSON.stringify({ version: 1, shown: [['Doc_A.md#5', 9], ['Doc_B.md#2', 9]] }));
+    const res = await contextRun({root, env, hits: [docA, docB], expanded: [nextA]});
+    expect(res.stdout).toContain('ANCHOR_A_TEXT');
+    expect(res.stdout).toContain('ANCHOR_B_TEXT');
+    expect(res.stdout).toContain('NEIGHBOUR_AFTER_A');
+  });
+});
+
+test('a correction warning survives deduplication into the time window and merged time hits free chronicle slots', async () => {
+  await withCache(async (root, env) => {
+    const touchFile = join(root, 'touch.json');
+    env.INLET_DIVERSITY = '1';
+    env.INLET_TEMPORAL = '1';
+    env.INLET_NOW = '2026-10-02T12:00:00Z';
+    env.INLET_TOUCH_FILE = touchFile;
+    const t0 = { filename: 'Session_50.md', chunkIndex: 3, score: 0.88, date: '2026-10-01', sources: ['bm25', 'rerank'], content: 'We agreed the dosage is 20mg. ' + 'x'.repeat(40) };
+    const t1 = { filename: 'Session_50.md', chunkIndex: 4, score: 0.82, date: '2026-10-01', sources: ['bm25', 'rerank'], content: 'x'.repeat(40) + ' Follow-up note.' };
+    const others = Array.from({ length: 4 }, (_, i) => ({
+      filename: `Other_${i}.md`, chunkIndex: 0, score: 0.7 - i * 0.05, sources: ['rerank'], content: `other chronicle ${i}`,
+    }));
+    const res = await contextRun({
+      root, env, message: 'What happened yesterday with the dosage?',
+      files: [{ filename: 'Session_50.md', date: '2026-10-01', themes: 'dosage', summary: 'dosage talk' }],
+      timeHits: [t0, t1],
+      hits: [t0, ...others],
+      vetoes: [{ src: 'Session_50.md_chunk_3', dst: 'memory:42', type: 'CORRECTED_BY', note: 'Dosage was changed to 10mg' }],
+    });
+    expect(res.stdout).toContain('## Time window (RAG)');
+    expect(res.stdout).toContain('[Session_50.md#3–4]');
+    expect(res.stdout).toContain('⚠ Corrected by → memory:42: Dosage was changed to 10mg');
+    expect(JSON.parse(readFileSync(touchFile, 'utf8')).ids).toContain(42);
+    // Two merged time hits occupy one excerpt slot, leaving four slots for Chronicle.
+    for (let i = 0; i < 4; i++) expect(res.stdout).toContain(`other chronicle ${i}`);
+  });
+});
+
+test('time-window hits absent from meaning search or suppressed by repeat cache still show their correction warnings', async () => {
+  for (const mode of ['date-only', 'recently-shown'] as const) {
+    await withCache(async (root, env, file) => {
+      const touchFile = join(root, 'touch.json');
+      env.INLET_DIVERSITY = '1';
+      env.INLET_TEMPORAL = '1';
+      env.INLET_NOW = '2026-10-02T12:00:00Z';
+      env.INLET_TOUCH_FILE = touchFile;
+      const target = { filename: 'Session_50.md', chunkIndex: 3, score: 0.88, date: '2026-10-01', sources: ['bm25', 'rerank'], content: 'We agreed the dosage is 20mg (OUTDATED).' };
+      const other = { filename: 'Other_0.md', chunkIndex: 0, score: 0.75, sources: ['rerank'], content: 'unrelated chronicle hit' };
+      if (mode === 'recently-shown') {
+        writeFileSync(file, JSON.stringify({ version: 1, shown: [['Session_50.md#3', 9]] }));
+      }
+      const res = await contextRun({
+        root, env, message: 'What happened yesterday?',
+        files: [{ filename: 'Session_50.md', date: '2026-10-01', themes: 'dosage', summary: 'dosage talk' }],
+        timeHits: [target],
+        hits: mode === 'recently-shown' ? [target, other] : [other],
+        vetoes: [{ src: 'Session_50.md_chunk_3', dst: 'memory:42', type: 'CORRECTED_BY', note: 'Dosage was changed to 10mg' }],
+      });
+      expect(res.stdout).toContain('## Time window (RAG)');
+      expect(res.stdout).toContain('We agreed the dosage is 20mg (OUTDATED).');
+      expect(res.stdout).toContain('⚠ Corrected by → memory:42: Dosage was changed to 10mg');
+      expect(JSON.parse(readFileSync(touchFile, 'utf8')).ids).toContain(42);
+    });
+  }
 });
 
 test('temporal cards and their excerpts ignore the chronicle repeat cache', async () => {

@@ -19,6 +19,11 @@ export class AgyProviderBannerError extends Error {
   }
 }
 
+/** Parse comma-separated MCP server names to omit from agy's eagerMcpServers list. */
+export function parseAgyLazyMcp(raw: string | undefined): Set<string> {
+  return new Set((raw ?? "").split(",").map(s => s.trim()).filter(Boolean));
+}
+
 export interface AgyMcpServer {
   name: string; command: string; args: string[]; env?: Array<{ name: string; value: string }>;
   /** Private launch description; must never be supplied directly over ACP. */
@@ -34,7 +39,7 @@ export interface AgyPipeOptions extends Pick<PipeOptions,
   "logEvent" | "onToolUse" | "onCanonicalEvent" | "onTuiStep" | "onUsage" | "onSuccessfulTurn" | "onTurnBoundary" | "toolRecords"> {
   cwd: string; binary?: string | readonly string[]; env?: Record<string, string | undefined>;
   imageConfig?: AppImageConfig;
-  systemPrompt: string; bridge?: string; mcpServers?: AgyMcpServer[]; model?: string; effort?: string | null;
+  systemPrompt: string; bridge?: string; mcpServers?: AgyMcpServer[]; lazyMcpServers?: ReadonlySet<string>; model?: string; effort?: string | null;
   geminiDir?: string; appDataDir?: string; relay?: AgyRelayOptions;
   onWindowUsage?: (used: number) => void;
   onLiveActivity?: (snapshot: AgyLiveActivity | null) => void;
@@ -134,7 +139,14 @@ export class AgyPipe implements HeadPipe {
       if (version !== "1.5.16" && version !== "1.5.17") this.log({ type: "agy_pipe_version_warning", expected: "1.5.16 or 1.5.17", version });
       const servers = this.options.relay
         ? await (this.relay = new AgyRelay(this.options.relay)).start(this.servers) : this.servers;
-      const eagerMcpServers = servers.map(s => s.name);
+      const lazy = this.options.lazyMcpServers;
+      const names = servers.map(s => s.name);
+      const eagerMcpServers = names.filter(name => !lazy?.has(name));
+      if (lazy?.size) {
+        const lazyMatched = names.filter(name => lazy.has(name));
+        const unmatched = [...lazy].filter(name => !names.includes(name));
+        this.log({ type: "agy_mcp_servers", eager: eagerMcpServers, lazy: lazyMatched, ...(unmatched.length ? { unmatched } : {}) });
+      }
       const session = await this.request("session/new", { cwd: this.options.cwd,
         mcpServers: servers, _meta: { antigravity: { systemPrompt: { append: this.append }, ...(eagerMcpServers.length ? { eagerMcpServers } : {}) } } });
       if (typeof session?.sessionId !== "string" || !session.sessionId) throw new Error("AgyPipe: session/new missing sessionId");

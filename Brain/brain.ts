@@ -47,7 +47,7 @@ import { splitArchive } from "./rag-split";
 import { ToolRecordPolicy, isThinkingRecord } from "./pipe-canonical";
 import { isCliNoOutputPrompt, ClaudePipe, PipeStoppedError, withPipeErrorContext, PipeNotSentError, PipeHeldInterjectionError, pipeWatchdogTokens, anthropicUsage, UNKNOWN_MODEL, usageNumber, type PipeUsageSample, type UsageTokens, type UsageSource, type SelfTurnEvent, type SelfTurnKind, type SendResult, type PipeOptions } from "./claude-pipe";
 import type { HeadPipe } from "./pipe-seam";
-import { AgyPipe, AgyProviderBannerError, type AgyPipeOptions, type AgyLiveActivity } from "./agy-pipe";
+import { AgyPipe, AgyProviderBannerError, parseAgyLazyMcp, type AgyPipeOptions, type AgyLiveActivity } from "./agy-pipe";
 import { AgyAuthenticationError, AgyProcessEndedError, agyTurnEffects, agyLoginCommand } from "./agy-acp";
 import { loadAgyMcpServers } from "./agy-mcp";
 import { isClaudeCliPipe, isNativeClaudePipe } from "./heads";
@@ -70,7 +70,7 @@ import { loadPinsAny, renderHousePinBlock, savePinsAny, type PinsFormat } from "
 import type { DriftGuardState } from "./drift-guard";
 import { HEAD_NAMES, visibleHeadNames, cachePingMinutes, validateTargetEffort, birthEffort, effortLevelsFor, gptServedModelMatches, headChoices, headChoicesText, selectedModelMissing, selectedModelWarning, catalogModel, headEffortSupport, modelMatches, parseEffort, parseHeadCommand, pipeUnsetEnv, requestEffort, resolveHead, resolveHeadChoice, systemPromptMode, watchdogThresholds, WATCHDOG_CUT_CEILING, type HeadSpec, type Transport, type WatchdogThresholds } from "./heads";
 import {
-  appendDueReminders, lateReminders, markRemindersDelivered, readCalendars, readFreshWarning, readPendingReminders, renderSense,
+  appendDueReminders, lateReminders, markRemindersDelivered, readCalendars, readFreshWarning, readPendingReminders, renderSense, reopenRemindersDelivered,
   REMINDER_TAG, reminderEscalationText, weatherCacheFromOpenMeteo, weatherLine, type SenseState, type WeatherCache,
 } from "./sense";
 import { appMcpServer, appBroadcast, appReplySpeech, isAppReplyTool, ApprovalWaits, approvalFailure, channelTag, commitCursor, inboxConsoleLine, houseLocal, isForeignEntry, isPeerTool, isRoomTool, loadCursor, toolCallSpeech, readInbox, saveCursor, inboxBatchBytes, type InboxCursor } from "./app-channel";
@@ -382,7 +382,7 @@ export interface PipeProfile {
 
 export function readPipeProfile(env: Record<string, string | undefined>, head?: HeadSpec): PipeProfile {
   const agy = head?.pipeKind === "agy";
-  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
+  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_LAZY_MCP", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
   const selected = Object.fromEntries(keys.map((key) => [key, env[key]]));
   // For the reminder, unset means "0", not empty; /reload must notice that change.
   const stamps = Object.fromEntries(keys.map((key) => [key, createHash("sha256")
@@ -532,6 +532,8 @@ export interface RuntimeState {
   flagSteerRecovery?: QueueItem[];
   flagDiscardedTimes?: string[];
   flagMissingTimes?: string[];
+  flagMissingItems?: { tasks: string[]; reminders: string[] };
+  turnSenseReminders?: Array<number | string>;
   flagUncertainNoticeAt?: number;
   model: string;
   systemPrompt: string;
@@ -542,6 +544,7 @@ export interface RuntimeState {
   lastPromptTokens: number;
   liveTurn?: LiveTokensSnapshot | AgyLiveActivity | null;
   apiTool?: string | null;
+  apiTurnOpen?: boolean;
   watchdogWarnedAt: number;
   wakeLoaded: boolean;
   rolledIndex: number;
@@ -561,6 +564,10 @@ export interface RuntimeState {
   pipeBirths?: number;
   pipeFirstSendPending?: boolean;
   claudeTurnSteers?: QueueItem[];
+  /** What the person wrote into the running turn after it began. */
+  joinedPersonTexts?: string[];
+  /** After internal turns that never reached the head: how many in a row, and when to try the next one. */
+  internalRetry?: { failures: number; at: number };
   wakeSentToPipe?: boolean;
   bridgeText?: string | null;
   sessionStartIndex?: number;
@@ -1067,12 +1074,58 @@ function syncResidentLiveView(): void {
   for (const event of events) liveHelper("resident", event);
 }
 
+const queuedTaskDeliveries = new Set<string>();
+const queuedReminderDeliveries = new Set<string>();
+
+const INTERNAL_RETRY_MINUTES = [1, 2, 5, 30];
+
+/** A message the person typed or spoke: no reaction, schedule, house prompt, mail or room. */
+function fromPerson(item: Pick<QueueItem, "source" | "text" | "personTimes">): boolean {
+  return item.source === "app" && Boolean(item.personTimes?.length) 
+    && !item.text.includes("[gateway:silent]") && !isReactionOnlyTurn(item.text) && !isScheduledTurn(item.text) && !isRoomTurn(item.text) && !isPeerTurn(item.text);
+}
+
+export function internalTurnBlocked(state: RuntimeState | null, isShuttingDown = false): boolean {
+  if (!state || isShuttingDown) return true;
+  if (state.flagAwaitHuman) return true;
+  if (claudeAuthBlocked(state)) return true;
+  if (Date.now() < (state.internalRetry?.at ?? 0)) return true;
+  return skipAgySelfTurn(state, { kind: "internal" });
+}
+
+function releaseInternalDelivery(item: QueueItem): void {
+  if (item.taskDeliveryId && !queue.some((entry) => entry.taskDeliveryId === item.taskDeliveryId)) {
+    queuedTaskDeliveries.delete(item.taskDeliveryId);
+  }
+  if (item.reminderDeliveryIds?.length) {
+    const stillQueued = new Set(queue.flatMap((entry) => (entry.reminderDeliveryIds ?? []).map(String)));
+    for (const id of item.reminderDeliveryIds) {
+      if (!stillQueued.has(String(id))) queuedReminderDeliveries.delete(String(id));
+    }
+  }
+}
+
+function enqueueLateReminders(state: RuntimeState, allowBehindInternal = false): boolean {
+  const pipeBusy = Boolean(state.pipe?.isBusy());
+  const blockedQueue = allowBehindInternal ? queue.some((entry) => entry.kind !== "internal") : queue.length > 0;
+  if (busy || pipeBusy || blockedQueue || internalTurnBlocked(state, shuttingDown)) return false;
+  const late = lateReminders(readPendingReminders(REMINDERS_PENDING), new Date(), REMINDERS_ESCALATE_MIN)
+    .filter((row) => !queuedReminderDeliveries.has(String(row.id)));
+  if (!late.length) return false;
+  const ids = late.map((row) => row.id);
+  for (const id of ids) queuedReminderDeliveries.add(String(id));
+  queue.push({ kind: "internal", source: "internal", text: reminderEscalationText(late, REMINDERS_ESCALATE_MIN), reminderDeliveryIds: ids });
+  return true;
+}
+
 const taskRegistry = new TaskRegistry(join(STATE_DIR, "resident-tasks.json"), (task, opts) => {
   syncResidentLiveView();
-  queue.push({ kind: "internal", source: "internal", text: `[task] ${buildCompletionMessage(task, opts)}`, skipInlet: true });
-  logEvent({ type: "task_done_announced", id: task.id, label: task.label, exit: task.exit });
+  if (internalTurnBlocked(shutdownState, shuttingDown) || queuedTaskDeliveries.has(task.id)) return false;
+  queuedTaskDeliveries.add(task.id);
+  queue.push({ kind: "internal", source: "internal", text: `[task] ${buildCompletionMessage(task, opts)}`, skipInlet: true, taskDeliveryId: task.id, taskDeliveryMeta: { label: task.label, exit: task.exit } });
   setTimeout(() => { if (shutdownState) void processQueue(shutdownState); }, 0);
-  return true;
+  // Delivery is confirmed only once handleItem actually accepts the turn (never while a hold or shutdown can still drop it).
+  return false;
 });
 
 function residentToolOffered(name: string): boolean {
@@ -1615,6 +1668,36 @@ export function isHousePrompt(message: Message, content: string): boolean {
   return syntheticInputs.has(message) || isScheduledTurn(content) || housePromptLine().test(content);
 }
 
+function channelBlockSpeaker(openTag: string, block: string, userName: string): string {
+  const kind = openTag.match(/\bkind="([^"]+)"/)?.[1];
+  if (kind === "scheduled") return tr(SCHEDULED_SPEAKER);
+  if (kind === "email") {
+    const fromAttr = openTag.match(/\bfrom="([^"]+)"/)?.[1]?.trim();
+    return fromAttr || "Email";
+  }
+  if (kind === "room" || kind === "peer") {
+    const fromAttr = openTag.match(/\bfrom="([^"]+)"/)?.[1]?.trim();
+    return fromAttr || roomUserSpeaker(block, userName);
+  }
+  if (/\buser="[^"]*"/.test(openTag)) return userName;
+  return userLineSpeaker(block, userName);
+}
+
+export function splitArchiveUserBlocks(content: string, isHuman: boolean, userName = USER_NAME): Array<{ speaker: string; content: string }> {
+  const matches = [...content.matchAll(/<channel\b([^>]*)>[\s\S]*?<\/channel>/g)];
+  if (matches.length >= 2) {
+    const remainder = content.replace(/<channel\b[^>]*>[\s\S]*?<\/channel>/g, "").trim();
+    const allTagged = matches.every((m) => /\bsource="[^"]+"/.test(m[1]) && /\bmessage_id="[^"]*"/.test(m[1]));
+    if (!remainder && allTagged) {
+      return matches.map((m) => ({
+        speaker: channelBlockSpeaker(m[1], m[0], userName),
+        content: m[0].trim(),
+      }));
+    }
+  }
+  return [{ speaker: isHuman ? userName : userLineSpeaker(content, userName), content }];
+}
+
 export function historyToMarkdown(history: Message[], header: { name: string; date: string }, style: "brain" | "house" = ARCHIVE_PARK_DIR ? "house" : "brain"): string {
   history = safeConversation(history.filter(message => !isThinkingRecord(message)), true);
   const records = resolveOutreachRecords(history.map(speechRecord));
@@ -1637,7 +1720,9 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
         const content = (message.content ?? "").trim();
         if (isHousePrompt(message, content)) continue;
         if (!content || isBridgeBlock(message, content)) continue;
-        out += `\n---\n\n**${humanInputs.has(message) ? USER_NAME : userLineSpeaker(content)}**\n\n${content}\n`;
+        for (const block of splitArchiveUserBlocks(content, humanInputs.has(message), USER_NAME)) {
+          out += `\n---\n\n**${block.speaker}**\n\n${block.content}\n`;
+        }
       } else if (message.role === "assistant") {
         const content = archiveSpeech(message);
         if (content) out += `\n---\n\n**${WORKER_NAME}**\n\n${content}\n`;
@@ -1663,7 +1748,9 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
       const content = (message.content ?? "").trim();
       if (isHousePrompt(message, content)) continue;
       if (!content || isBridgeBlock(message, content)) continue;
-      lines.push(`**${humanInputs.has(message) ? USER_NAME : userLineSpeaker(content)}**`, "", content, "");
+      for (const block of splitArchiveUserBlocks(content, humanInputs.has(message), USER_NAME)) {
+        lines.push(`**${block.speaker}**`, "", block.content, "");
+      }
     } else if (message.role === "assistant") {
       const content = archiveSpeech(message);
       if (!content) continue;
@@ -1686,7 +1773,9 @@ export function extractBridge(history: Message[], turns = 40, speech = assistant
     if (message.role === "user") {
       const content = (message.content ?? "").trim();
       if (content.startsWith("[bridge ")) continue;
-      lines.push(`**${userLineSpeaker(content)}**`, "", content, "");
+      for (const block of splitArchiveUserBlocks(content, humanInputs.has(message), USER_NAME)) {
+        lines.push(`**${block.speaker}**`, "", block.content, "");
+      }
     } else {
       const content = speech(message);
       if (content) lines.push(`**${WORKER_NAME}**`, "", content, "");
@@ -2911,6 +3000,14 @@ export function projectTextForHead(text: string, model: string, substrateDrift: 
   return PROJECTION.text(text, model, substrateDrift);
 }
 
+// The app refuses a card above 2,000 characters. A long command keeps its end, and the gap says so:
+// the person decides on what the card shows.
+export function approvalDetail(input: unknown): string {
+  const text = JSON.stringify(input, null, 2) ?? "";
+  if (text.length <= 1900) return text;
+  return `${text.slice(0, 1500)}\n${tr`… ${text.length - 1800} characters not shown …`}\n${text.slice(-300)}`;
+}
+
 async function approvalGate(name: string, args: Record<string, unknown>, displayName = name, state?: RuntimeState): Promise<string | null> {
   const match = approvalMatch(approvalSettings?.() ?? APPROVAL_RULES, APPROVAL_MODE, name, args, { cwd: workspaceRoot() ?? process.cwd() });
   if (!match) return null;
@@ -2919,7 +3016,7 @@ async function approvalGate(name: string, args: Record<string, unknown>, display
     logEvent({ type: "approval_decision", tool: displayName, decision: "error", outcome: "unreachable", wait_ms: 0, ...match });
     return "error: approval endpoint unreachable: BRAIN_APP_URL is not set — action not performed";
   }
-  const detail = JSON.stringify(toolRecords.input(displayName, undefined, args), null, 2).slice(0, 1500);
+  const detail = approvalDetail(toolRecords.input(displayName, undefined, args));
   const title = tr("{0}: {1} — {2}", WORKER_NAME, displayName, tr(match.label));
   const pipe = state?.pipe;
   const settled = pipe && "waitForApproval" in pipe && typeof pipe.waitForApproval === "function"
@@ -2996,6 +3093,8 @@ function writeContextState(state: RuntimeState, promptTokens: number, immediate 
     tokens: promptTokens, window: head.contextWindow, warn_tokens: t.warn, cut_tokens: t.cut,
     ...(head.pipeKind === "agy" ? {} : { account: head.transport === "pipe" ? ACCOUNT.name() : null }),
     ...(state.liveTurn ? turnFields(state.liveTurn) : {}),
+    // The fields above outlive their turn; this one does not.
+    turn_open: pipeTurnOpen(state) || Boolean(state.apiTurnOpen),
     ...pendingTaskFields(pendingTasks),
   };
   try {
@@ -3025,6 +3124,16 @@ export interface WatchdogStateInput {
   tool?: string | null;
   queued?: number;
   last_event_ts?: string;
+}
+
+export function openTurnLastEventTs(
+  transport: Transport,
+  pipeOpen: boolean,
+  apiOpen: boolean,
+  liveTurn: LiveTokensSnapshot | AgyLiveActivity | null | undefined,
+): string | undefined {
+  const open = transport === "pipe" ? pipeOpen : apiOpen;
+  return open && liveTurn?.lastEventAt !== undefined ? new Date(liveTurn.lastEventAt).toISOString() : undefined;
 }
 
 export function watchdogStateRecord(input: WatchdogStateInput): Record<string, unknown> {
@@ -3121,8 +3230,7 @@ function flushWatchdogState(state: RuntimeState, tokens: number): void {
     tool: currentHead(state).transport === "pipe"
       ? (pipeTurnOpen(state) ? state.liveTurn?.tool : null) : (state.apiTool ?? null),
     queued: queuedMessageCount(queue),
-    last_event_ts: pipeTurnOpen(state) && state.liveTurn?.lastEventAt !== undefined
-      ? new Date(state.liveTurn.lastEventAt).toISOString() : undefined,
+    last_event_ts: openTurnLastEventTs(head.transport, pipeTurnOpen(state), Boolean(state.apiTurnOpen), state.liveTurn),
   });
   try {
     mkdirSync(dirname(WATCHDOG_STATE_FILE), { recursive: true });
@@ -3263,7 +3371,13 @@ interface PreparedContext {
   commit: () => void;
 }
 
-export async function prepareContextBlock(state: RuntimeState, userText: string, inletEnabled: boolean, clearFlagInlet = true): Promise<PreparedContext> {
+export async function prepareContextBlock(
+  state: RuntimeState,
+  userText: string,
+  inletEnabled: boolean,
+  clearFlagInlet = true,
+  skipReminderIds?: ReadonlySet<string>,
+): Promise<PreparedContext> {
   const parts: string[] = [];
   approvalSettings?.();
   const pins = preparePinsBlock(state);
@@ -3272,7 +3386,8 @@ export async function prepareContextBlock(state: RuntimeState, userText: string,
   let sense: ReturnType<typeof renderSense> | undefined;
   if (SENSE_ON) {
     const head = currentHead(state);
-    const reminders = readPendingReminders(REMINDERS_PENDING);
+    const reminders = readPendingReminders(REMINDERS_PENDING)
+      .filter((row) => !skipReminderIds?.has(String(row.id)));
     const warning = readFreshWarning(CONTEXT_WARNING_FILE, PROCESS_STARTED_MS);
     const delivered = state.servedModel ?? head.model;
     const previous = state.senseState && head.name === "gpt" && gptServedModelMatches(head.model, delivered)
@@ -3308,11 +3423,24 @@ export async function prepareContextBlock(state: RuntimeState, userText: string,
       if (state.pendingDriftMarker === drift) state.pendingDriftMarker = null;
       if (sense.deliveredReminderIds.length) {
         // A receipt failure must not turn an accepted write into a resend.
+        (state.turnSenseReminders ??= []).push(...sense.deliveredReminderIds);
         try { markRemindersDelivered(REMINDERS_PENDING, sense.deliveredReminderIds, "sense", new Date()); }
         catch (error) { logEvent({ type: "reminder_receipt_failed", error: String(error) }); }
       }
     },
   };
+}
+
+// What a held turn carried besides the person's words. The agent learns of it in the line about the
+// held turn; nothing is sent again by itself, because the entry may be what the provider stopped.
+// Only ids and counts: the content stays with task_status and the agent's own reminders.
+function noteHeldItems(state: RuntimeState, taskId?: string | null, reminderIds: Array<number | string> = []): void {
+  const reminders = [...reminderIds, ...(state.turnSenseReminders?.splice(0) ?? [])];
+  if (!taskId && !reminders.length) return;
+  const held = state.flagMissingItems ??= { tasks: [], reminders: [] };
+  held.tasks = [...new Set([...held.tasks, ...(taskId ? [taskId] : [])])];
+  held.reminders = [...new Set([...held.reminders, ...reminders.map(String)])];
+  logEvent({ type: "held_turn_carried", task: taskId ?? null, reminders: reminders.length });
 }
 
 let cutInProgress = false;
@@ -3364,11 +3492,20 @@ export function gatewayPeerReply(peerTurn: boolean, toolName: string): boolean {
   return peerTurn && isPeerTool(toolName);
 }
 
+export function isReactionOnlyTurn(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed) return false;
+  const tags = [...trimmed.matchAll(/<channel\b([^>]*)>[\s\S]*?<\/channel>/g)];
+  if (!tags.length) return false;
+  if (trimmed.replace(/<channel\b[^>]*>[\s\S]*?<\/channel>/g, "").trim()) return false;
+  return tags.every((match) => /\breaction="1"/.test(match[1]));
+}
+
 export function gatewayPlan(source: string, speech: TurnSpeech, prompt = "", file = REPLY_GATEWAY_OFF_FILE, replyExpected = false, scheduled = isScheduledTurn(prompt)): { forward: string | null; owed: string | null } {
   if (existsSync(file) || speech.silent || isCliNoOutputPrompt(prompt)) return { forward: null, owed: null };
   // Startup greetings owe the person an answer without making other internal prose public.
   const replySource = replyExpected ? "app" : source;
-  if (scheduled) return { forward: null, owed: gatewayOwed(replySource, speech.missing) };
+  if (scheduled || isReactionOnlyTurn(prompt)) return { forward: null, owed: gatewayOwed(replySource, speech.missing) };
   return { forward: gatewayText(replySource, speech.replied, speech.prose), owed: gatewayOwed(replySource, speech.missing) };
 }
 
@@ -3469,7 +3606,7 @@ export function pipeBuiltinDisallowedTools(head: { name: string }, env: Record<s
 }
 
 let agyGlobalConfigWarned = false;
-export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<AgyPipeOptions, "mcpServers" | "logEvent" | "relay" | "onWindowUsage" | "onCompaction" | "onLiveActivity">): HeadPipe {
+export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<AgyPipeOptions, "mcpServers" | "lazyMcpServers" | "logEvent" | "relay" | "onWindowUsage" | "onCompaction" | "onLiveActivity">): HeadPipe {
   if (head.pipeKind === "agy") return new AgyPipe({
     ...agy,
     env: Object.keys(head.pipeEnv).length ? { ...head.pipeEnv } : undefined,
@@ -3626,7 +3763,7 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
       if (step.kind === "term-out" && step.body?.trim()) state.modelAnswers = (state.modelAnswers ?? 0) + 1;
     },
     onHelperActivity: (event) => liveHelper(pipeLiveSource, event),
-  }, { mcpServers: agyServers,
+  }, { mcpServers: agyServers, ...(agy ? { lazyMcpServers: parseAgyLazyMcp(env.BRAIN_AGY_LAZY_MCP) } : {}),
     onLiveActivity: snapshot => {
       if (state.pipe !== pipe) return;
       const boundary = !state.liveTurn || !snapshot || state.liveTurn.tool !== snapshot.tool;
@@ -3725,7 +3862,7 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
   }
   const check = takeHouseCheck();
   if (check) payload = `${check}\n\n---\n\n${payload}`;
-  if (state.flagPreviousHeld) payload = `${previousHeld(state.flagMissingTimes)}\n\n${payload}`;
+  if (state.flagPreviousHeld) payload = `${previousHeld(state.flagMissingTimes, state.flagMissingItems)}\n\n${payload}`;
   let result: SendResult;
   try {
     result = await withGptRecovery(state, head, () => pipe.send(payload, { onWritten: () => { writtenPipeInputs.set(pipe, userMessage); delivery?.onWritten?.(); pushUser(); }, messageId: delivery?.messageId, usageSource, ...(head.pipeKind === "agy" ? { appImages: delivery?.appImages, steerable: delivery?.steerable } : {}) }), recovery, false);
@@ -3907,6 +4044,7 @@ function onPipeSelfTurn(state: RuntimeState, pipe: HeadPipe, event: SelfTurnEven
       retainHeldConversation(state, flagTurn, event.heldStage, event.heldUncertain);
       state.flagPreviousHeld = true;
       state.flagAwaitHuman = true;
+      noteHeldItems(state);
       announceHeld(state, event.heldStage, event.heldUncertain === true, { turn: flagTurn, omitted: null });
       state.claudeTurnSteers = undefined;
       queue.unshift(...(state.flagSteerRecovery?.splice(0) ?? []));
@@ -3923,6 +4061,7 @@ function onPipeSelfTurn(state: RuntimeState, pipe: HeadPipe, event: SelfTurnEven
       return;
     }
     state.claudeTurnSteers = undefined;
+    state.turnSenseReminders = undefined; // steered into this turn and taken by it
     const head = currentHead(state);
     const speech = pipeTurnSpeech(result);
     const answer = speech.answer;
@@ -4244,6 +4383,7 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
           state.history.push(steer);
           logTurn(steer);
           commitAppItem(item);
+          if (fromPerson(item)) (state.joinedPersonTexts ??= []).push(item.text);
           logEvent({ type: "api_steering_injected", characters: item.text.length });
         }
         // All results of the preceding assistant call are now appended. Only
@@ -4289,7 +4429,8 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
       for (const toolCall of choice.message.tool_calls) {
         if (gatewayRoomReply(roomTurn, toolCall.function.name) || gatewayPeerReply(peerTurn, toolCall.function.name)) lastTurnSpeech.replied = true;
         state.apiTool = toolCall.function.name;
-        writeWatchdogState(state, state.lastPromptTokens);
+        if (state.liveTurn && "main" in state.liveTurn) state.liveTurn = { ...state.liveTurn, lastEventAt: Date.now() };
+        writeWatchdogState(state, state.lastPromptTokens, true);
         const result = await executeToolCall(state, toolCall);
         if (isMailCall(toolCall) && toolOutreachDelivered(result)) {
           const calls = mailCalls.get(choice.message) ?? [];
@@ -4314,7 +4455,8 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
         state.history.push(toolMessage);
         logTurn(toolMessage);
         state.apiTool = null;
-        writeWatchdogState(state, state.lastPromptTokens);
+        if (state.liveTurn && "main" in state.liveTurn) state.liveTurn = { ...state.liveTurn, lastEventAt: Date.now() };
+        writeWatchdogState(state, state.lastPromptTokens, true);
       }
     }
 
@@ -4370,6 +4512,7 @@ export interface TurnOptions {
   /** Trusted inbox metadata, never extracted from userText. */
   appImages?: AppImageRef[];
   skipInlet?: boolean;
+  skipReminderIds?: ReadonlySet<string>;
   retryMessage?: Message;
   selfKind?: "scheduled" | "silent";
   kind?: "user" | "cache_ping" | "internal";
@@ -4394,10 +4537,13 @@ export async function runTurn(state: RuntimeState, userText: string, inletEnable
       logTurn({ role: "system", content: null, flag_action: "complete", flag_turn: turn.id });
       state.flagPreviousHeld = false;
       state.flagMissingTimes = undefined;
+      state.flagMissingItems = undefined;
+      state.turnSenseReminders = undefined;
       state.previousTurnNotice = undefined;
       return answer;
     } catch (error) {
       if (error instanceof PipeHeldInterjectionError) {
+        noteHeldItems(state);
         // The self-turn callback owns the single hold notice. Remove this
         // interjection's original record before its bounded queue redelivery.
         retainHeldConversation(state, turn.id, error.stage, error.uncertain, false);
@@ -4452,7 +4598,7 @@ async function runTurnAttempt(state: RuntimeState, userText: string, inletEnable
   if (head.transport === "api") await maybeRollToRag(state);
   // A held turn reuses context already acknowledged on the first write.
   const preparedContext = opts.flagBlock === undefined
-    ? await prepareContextBlock(state, userText, inletEnabled && !opts.skipInlet)
+    ? await prepareContextBlock(state, userText, inletEnabled && !opts.skipInlet, true, opts.skipReminderIds)
     : { block: opts.flagBlock, commit() {} };
   const { block } = preparedContext;
   state.flagContextBlock = block;
@@ -4616,6 +4762,9 @@ interface QueueItem {
   replyExpected?: boolean;
   mergedCount?: number;
   retryMessage?: Message;
+  taskDeliveryId?: string;
+  taskDeliveryMeta?: { label: string; exit: number | null };
+  reminderDeliveryIds?: Array<number | string>;
 }
 
 /** App messages waiting next to each other go in as one turn, so a burst is
@@ -5000,7 +5149,7 @@ async function persistHeadChoice(state: RuntimeState, head: HeadSpec, move?: { t
       const effortUpdates = { [currentHead(state).name]: state.effort ?? null, [head.name]: effort };
       const cfg = wakeBridgeConfig(move?.bridgeSessions);
       const artifacts = move ? [BRIDGE_FILE, ...(JUMP.bridge ? [JUMP.bridge.livesFile(BRIDGE_FILE)] : []),
-        join(STATE_DIR, "bridge-written.json"), ARCHIVED_MARKER(), ...(UPLOAD_LEDGER ? [UPLOAD_LEDGER] : []), ...(cfg.noBridgeMarker ? [cfg.noBridgeMarker] : [])]
+        join(STATE_DIR, "bridge-written.json"), ARCHIVED_MARKER(), ARCHIVE_LEDGER(), PENDING_UPLOADS(), ...(UPLOAD_LEDGER ? [UPLOAD_LEDGER] : []), ...(cfg.noBridgeMarker ? [cfg.noBridgeMarker] : [])]
         .map(snapshotFileBytes) : [];
       const before = { move: state.move, archiveStarted: state.archiveStarted, liveSegmentNames: [...state.liveSegmentNames] };
       return adapterOperation(head, {
@@ -5016,9 +5165,14 @@ async function persistHeadChoice(state: RuntimeState, head: HeadSpec, move?: { t
         rollback: async () => {
           Object.assign(state, before);
           const failures: string[] = [];
+          const partial = move ? archiveLedger().get(SESSION_ID)?.path : undefined;
           for (const restore of [transaction.rollback, restoreEffort, ...artifacts]) {
             try { await restore(); } catch (error) { failures.push(String(error)); }
           }
+          // The session goes on: a receipt for its first half would keep the whole one out of the archive.
+          if (move) archiveReceipts = undefined;
+          try { if (partial && !archiveLedger().has(SESSION_ID)) rmSync(partial, { force: true }); }
+          catch (error) { logEvent({ type: "partial_archive_left", path: partial, error: String(error) }); }
           if (failures.length) throw new Error(failures.join("; "));
         },
       });
@@ -5062,6 +5216,7 @@ function statusText(state: RuntimeState): string {
 export async function handleCommand(state: RuntimeState, line: string, source: "terminal" | "app" | "internal", headLockHeld = false): Promise<{ text: string; exit?: "respawn" | "stop" }> {
   const [commandRaw, ...rest] = line.trim().split(/\s+/);
   const command = canonicalCommand(commandRaw);
+  state.internalRetry = undefined; // the person is changing something: try again right away
   const argument = rest.join(" ");
   if (source === "app" && !APP_COMMANDS.has(command)) return { text: tr`${command}: not allowed in the app channel` };
   switch (command) {
@@ -5368,7 +5523,7 @@ function firstQueuedUser(): QueueItem | undefined {
 
 function canDrainUser(state: RuntimeState): boolean {
   const item = firstQueuedUser();
-  return !shuttingDown && !awaitingPipeWrite && !claudeAuthBlocked(state)
+  return !shuttingDown && !awaitingPipeWrite && !claudeAuthBlocked(state) && !state.flagAwaitHuman
     && currentKind !== "cache_ping" && currentKind !== "command" && !!item
     // Recovery must use normal delivery and reuse any existing message record.
     && !item.holdRedelivery && !item.notSentRetried && !item.retryMessage
@@ -5436,6 +5591,7 @@ async function steerWithContext(state: RuntimeState, item: QueueItem): Promise<b
     }
     state.history.push(message);
     logTurn(message);
+    if (fromPerson(item)) (state.joinedPersonTexts ??= []).push(item.text);
     if (claudeAuthProfile(state)) (state.claudeTurnSteers ??= []).push({ ...item, retryMessage: message });
     logEvent({ type: "pipe_steering_sent", characters: item.text.length, context_characters: block?.length ?? 0, ...(hold ? { uuid } : {}) });
     return true;
@@ -5526,6 +5682,7 @@ export function agyRetryItem(item: QueueItem, deliveries: QueueItem[], retry: { 
     text: retry.retryText ?? deliveries.map(entry => entry.text).join("\n\n"), retryMessage: retry.retryMessage,
     appImages: deliveries.flatMap(entry => entry.appImages ?? []),
     appCommits: written ? [] : deliveries.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+    ...(written ? { taskDeliveryId: undefined, taskDeliveryMeta: undefined, reminderDeliveryIds: undefined } : {}),
   };
 }
 
@@ -5542,7 +5699,17 @@ async function agyDenialNotice(state: RuntimeState, item: QueueItem, names?: str
   else console.log(notice);
 }
 
+let flagHoldResumed = false;
+
 async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
+  try {
+    await handleItemBody(state, item);
+  } finally {
+    releaseInternalDelivery(item);
+  }
+}
+
+async function handleItemBody(state: RuntimeState, item: QueueItem): Promise<void> {
   if (item.kind === "command") {
     commitAppItem(item);
     let result: Awaited<ReturnType<typeof handleCommand>>;
@@ -5579,6 +5746,19 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     return;
   }
   if (state.flagAwaitHuman && item.kind === "internal") return;
+  if (item.kind === "internal" && claudeAuthBlocked(state)) return;
+  if (item.taskDeliveryId && taskRegistry.isDelivered(item.taskDeliveryId)) return;
+  if (item.reminderDeliveryIds?.length) {
+    const stillOpen = readPendingReminders(REMINDERS_PENDING).filter((row) => !row.delivered);
+    const openById = new Map(stillOpen.map((row) => [String(row.id), row]));
+    const remaining = item.reminderDeliveryIds.filter((id) => openById.has(String(id)));
+    if (!remaining.length) return;
+    if (remaining.length < item.reminderDeliveryIds.length) {
+      item.reminderDeliveryIds = remaining;
+      item.text = reminderEscalationText(remaining.map((id) => openById.get(String(id))!), REMINDERS_ESCALATE_MIN);
+    }
+  }
+  const wasAwaitingHuman = Boolean(state.flagAwaitHuman);
   const deferredCommit = currentHead(state).transport === "pipe";
   if (!deferredCommit) commitAppItem(item);
   const deliveryItems = [item];
@@ -5589,33 +5769,82 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
   let firstTurnClaimed = false;
   const modelAnswers = state.modelAnswers ?? 0;
   const apiActivity = currentHead(state).transport === "api";
+  let apiHeartbeat: ReturnType<typeof setInterval> | null = null;
   if (apiActivity) {
     const startedAt = Date.now();
+    state.apiTurnOpen = true;
     state.liveTurn = { main: 0, helpers: 0, startedAt, estimated: true, lastEventAt: startedAt };
-    writeContextState(state, state.lastPromptTokens);
+    writeContextState(state, state.lastPromptTokens, true);
+    // API turns do not stream tokens, so pulse lastEventAt across legitimate reasoning (up to 5 min
+    // since the last real tool/turn activity), then stop so genuine hangs still surface as stalledHead.
+    let quietSince = startedAt;
+    let lastBeatAt = startedAt;
+    apiHeartbeat = setInterval(() => {
+      if (!state.apiTurnOpen || !state.liveTurn || !("main" in state.liveTurn)) return;
+      const now = Date.now();
+      if ((state.liveTurn.lastEventAt ?? 0) > lastBeatAt) quietSince = state.liveTurn.lastEventAt!;
+      if (now - quietSince > 5 * 60_000) return;
+      lastBeatAt = now;
+      state.liveTurn = { ...state.liveTurn, lastEventAt: now };
+      writeWatchdogState(state, state.lastPromptTokens);
+    }, 25_000);
+    apiHeartbeat.unref();
   }
+  let confirmedTaskId: string | null = null;
+  let confirmedReminderIds: Array<number | string> = [];
+  const confirmThisTurn = () => {
+    if (item.taskDeliveryId && taskRegistry.confirmDelivered(item.taskDeliveryId)) {
+      confirmedTaskId = item.taskDeliveryId;
+      logEvent({
+        type: "task_done_announced",
+        id: item.taskDeliveryId,
+        label: item.taskDeliveryMeta?.label ?? null,
+        exit: item.taskDeliveryMeta?.exit ?? null,
+      });
+    }
+    if (item.reminderDeliveryIds?.length && !confirmedReminderIds.length) {
+      try {
+        markRemindersDelivered(REMINDERS_PENDING, item.reminderDeliveryIds, "brain", new Date());
+        confirmedReminderIds = [...item.reminderDeliveryIds];
+        logEvent({ type: "reminders_escalated", ids: item.reminderDeliveryIds });
+      } catch (error) {
+        logEvent({ type: "reminder_receipt_failed", error: String(error) });
+      }
+    }
+  };
   try {
     if (!item.retryMessage) {
       if (!commitFirstTurn(item)) return;
       firstTurnClaimed = Boolean(item.firstTurnMarker);
     }
+    if (!deferredCommit) confirmThisTurn();
     lastTurnSpeech = { replied: false, prose: "", missing: [] };
     turnStarted = true;
-    const answer = await runTurn(state, item.text, inletOn, { kind: item.kind === "internal" ? "internal" : "user", source: item.source, selfKind: item.selfKind, retryMessage: item.retryMessage, skipInlet: item.skipInlet, appImages: item.appImages, holdRedelivery: item.holdRedelivery,
+    state.joinedPersonTexts = undefined;
+    const answer = await runTurn(state, item.text, inletOn, { kind: item.kind === "internal" ? "internal" : "user", source: item.source, selfKind: item.selfKind, retryMessage: item.retryMessage, skipInlet: item.skipInlet, skipReminderIds: item.reminderDeliveryIds?.length ? new Set(item.reminderDeliveryIds.map(String)) : undefined, appImages: item.appImages, holdRedelivery: item.holdRedelivery,
       messageId: item.messageId, deliveryItems, notSentRetried: item.notSentRetried,
       onWritten: () => {
         written = true;
         awaitingPipeWrite = false;
-        if (deferredCommit) commitAppItem(item);
+        if (deferredCommit) {
+          commitAppItem(item);
+          confirmThisTurn();
+        }
         // Finish the write's history/receipt bookkeeping before steering tails.
         queueMicrotask(() => { void processQueue(state); });
       },
     });
     turnCompleted = true;
+    state.turnSenseReminders = undefined;
+    if (wasAwaitingHuman && !state.flagAwaitHuman) flagHoldResumed = true;
     console.log(`\n${WORKER_NAME}:\n${answer}\n`);
     state.claudeTurnSteers = undefined;
     turnFailureNoticeSent = false; // a turn that works ends a run of failures
-    gatewayAfterTurn(item, lastTurnSpeech, currentHead(state).pipeKind === "agy");
+    state.internalRetry = undefined;
+    // A question that joined a turn opened by a reaction is owed its answer. Scheduled rounds and
+    // reminders stay private: their prose cannot be told apart from an answer here.
+    const joined = !isReactionOnlyTurn(item.text) ? [] : [...deliveryItems.filter(fromPerson).map((entry) => entry.text), ...(state.joinedPersonTexts ?? [])];
+    gatewayAfterTurn(joined.length ? { source: "app", text: joined.join("\n\n") } : item, lastTurnSpeech, currentHead(state).pipeKind === "agy");
     await agyDenialNotice(state, item, lastTurnSpeech.deniedTools);
   } catch (error) {
     if (error instanceof PipeNotSentError && error.cause instanceof ClaudeAuthExpiredError) error = error.cause;
@@ -5679,7 +5908,22 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     // Terminal failures before stdin acceptance still consume every receipt:
     // the human is notified, so restart must not deliver the same input again.
     if (deferredCommit && !written) for (const entry of deliveryItems) commitAppItem(entry);
+    // The notice stays open, so the next idle tick would send it again; a head that cannot start gets longer and longer pauses.
+    if (item.kind === "internal" && !written && !turnCompleted) {
+      const failures = (state.internalRetry?.failures ?? 0) + 1;
+      state.internalRetry = { failures, at: Date.now() + INTERNAL_RETRY_MINUTES[Math.min(failures, INTERNAL_RETRY_MINUTES.length) - 1]! * 60_000 };
+    }
     if (error instanceof PipeHeldInterjectionError) {
+      // An internal task/reminder caught in an unrelated held self-turn must stay
+      // undelivered so it re-announces once the human clears flagAwaitHuman.
+      if (item.kind === "internal") {
+        if (confirmedTaskId) taskRegistry.reopenDelivered(confirmedTaskId);
+        if (confirmedReminderIds.length) {
+          try { reopenRemindersDelivered(REMINDERS_PENDING, confirmedReminderIds); }
+          catch (reopenErr) { logEvent({ type: "reminder_receipt_failed", error: String(reopenErr) }); }
+        }
+        return;
+      }
       if (!item.holdRedelivery && (!error.uncertain || error.stage === "first turn after a cut")) {
         if (firstTurnClaimed) releaseFirstTurn(item);
         const retry = error as PipeHeldInterjectionError & { retryText?: string };
@@ -5687,12 +5931,17 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
           personTimes: deliveryItems.flatMap(entry => entry.personTimes ?? []),
           appImages: deliveryItems.flatMap(entry => entry.appImages ?? []),
           appCommits: deliveryItems.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+          ...(written ? { taskDeliveryId: undefined, taskDeliveryMeta: undefined, reminderDeliveryIds: undefined } : {}),
           retryMessage: undefined, holdRedelivery: true });
         logEvent({ type: "pipe_held_interjection_requeued", message_id: item.messageId ?? null, count: deliveryItems.length });
       }
       return; // The held self-turn emitted the notice, including on a second hold.
     }
-    if (error instanceof FlagHeldError) return; // Already notified; never retry or gateway a held turn.
+    if (error instanceof FlagHeldError) {
+      // Already notified; never retry or gateway a held turn.
+      noteHeldItems(state, confirmedTaskId, confirmedReminderIds);
+      return;
+    }
     if (error instanceof ClaudeAuthExpiredError) {
       // The auth retry delivers the claimed first turn in this life once the sign-in is back.
       expireClaudeAuth(state);
@@ -5701,6 +5950,7 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
         personTimes: deliveryItems.flatMap(entry => entry.personTimes ?? []),
         appImages: deliveryItems.flatMap(entry => entry.appImages ?? []),
         appCommits: deliveryItems.flatMap(entry => entry.appCommits ?? [{ commitOffset: entry.commitOffset, messageId: entry.messageId }]),
+        ...(written ? { taskDeliveryId: undefined, taskDeliveryMeta: undefined, reminderDeliveryIds: undefined } : {}),
         retryMessage: retry.retryMessage ?? item.retryMessage }, ...(state.claudeTurnSteers ?? []));
       state.claudeTurnSteers = undefined;
       return;
@@ -5718,7 +5968,12 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     // Shutdown awaits approvals and archiving before stopPipe; other failures can arrive meanwhile.
     else if (shuttingDown) logEvent({ type: "turn_error_notice_skipped", reason: "shutdown" });
     else if (item.source === "app" && !workStarted && !effects?.deniedTools.length && !(turnStarted && lastTurnSpeech.replied)) {
-      if (turnFailureNoticeSent) logEvent({ type: "turn_error_notice_suppressed" });
+      if (turnFailureNoticeSent) {
+        // Only for what the person wrote: hourly wakes must not ring all night.
+        const wrote = deliveryItems.some(fromPerson) || Boolean(state.joinedPersonTexts?.length);
+        if (wrote) notifyApp(rateLimit?.status === "rejected" ? turnFailureNotice(error, rateLimit) : tr("[Brain] This message got no answer either. Please send it again later."));
+        logEvent({ type: wrote ? "turn_error_notice_repeated" : "turn_error_notice_suppressed" });
+      }
       else {
         turnFailureNoticeSent = true;
         notifyApp(turnFailureNotice(error, rateLimit));
@@ -5734,10 +5989,12 @@ async function handleItem(state: RuntimeState, item: QueueItem): Promise<void> {
     await agyDenialNotice(state, item, effects?.deniedTools);
   } finally {
     awaitingPipeWrite = false;
+    if (apiHeartbeat) clearInterval(apiHeartbeat);
     if (apiActivity) {
+      state.apiTurnOpen = false;
       state.apiTool = null;
       state.liveTurn = null;
-      writeContextState(state, state.lastPromptTokens);
+      writeContextState(state, state.lastPromptTokens, true);
     }
   }
 }
@@ -5836,6 +6093,13 @@ async function processQueue(state: RuntimeState): Promise<void> {
       try { mkdirSync(STATE_DIR, { recursive: true }); writeFileSync(STOP_MARKER, new Date().toISOString()); } catch { /* best effort */ }
     }
     await shutdown(state, state.move ? "move" : why === "respawn" ? "command" : why);
+    return;
+  }
+  if (flagHoldResumed && !shuttingDown && !exitRequest && !state.cutoffRequested && !pipeTurnOpen(state)) {
+    flagHoldResumed = false;
+    if (SHELL_ON) taskRegistry.tick();
+    enqueueLateReminders(state, true);
+    if (queue.length) void processQueue(state);
   }
 }
 
@@ -5882,12 +6146,7 @@ function idleTick(state: RuntimeState): void {
   if (SHELL_ON) taskRegistry.tick();
   if (REMINDERS_COLLECT) void collectReminders();
   const pipeBusy = Boolean(state.pipe?.isBusy());
-  const late = lateReminders(readPendingReminders(REMINDERS_PENDING), new Date(), REMINDERS_ESCALATE_MIN);
-  if (late.length && !busy && !pipeBusy && queue.length === 0 && !skipAgySelfTurn(state, { kind: "internal" })) {
-    markRemindersDelivered(REMINDERS_PENDING, late.map((row) => row.id), "brain", new Date());
-    queue.push({ kind: "internal", source: "internal", text: reminderEscalationText(late, REMINDERS_ESCALATE_MIN) });
-    logEvent({ type: "reminders_escalated", ids: late.map((row) => row.id) });
-  }
+  enqueueLateReminders(state);
   const head = currentHead(state);
   if (isNativeClaudePipe(head)) LIMITS.snapshot(ACCOUNT.name());
   const overage = rateLimitBlocks(state.lastRateLimit, Date.now());
@@ -5998,7 +6257,7 @@ export async function handleControlTool(state: RuntimeState, name: string, args:
         ? { behavior: "allow", updatedInput: args.input }
         : { behavior: "deny", message: OWN_SKILLS_DENIAL }) };
     }
-    const detail = JSON.stringify(toolRecords.input(toolName, args?.tool_use_id, args?.input ?? {}), null, 2).slice(0, 1500);
+    const detail = approvalDetail(toolRecords.input(toolName, args?.tool_use_id, args?.input ?? {}));
     const match = pipeApprovalMatch(approvalSettings?.() ?? APPROVAL_RULES, APPROVAL_MODE, toolName, args?.input ?? {}, { cwd: pipeEnvironment(state).BRAIN_CLAUDE_CWD ?? HERE, scratch: pipeEnvironment(state).BRAIN_APPROVAL_SCRATCH ?? "" });
     if (approvalSettings && !match) return { ok: true, text: JSON.stringify({ behavior: "allow", updatedInput: args?.input ?? {} }) };
     if (!APP_URL) {

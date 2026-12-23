@@ -442,6 +442,22 @@ describe("update letter", () => {
     }
   }
 
+  test.each(["merge-clean", "diverged"])("apply says so when a file the rest needs keeps its old version (%s)", (state) => {
+    const { letter, house } = mergeFixture(baseText, upstreamText, state === "merge-clean" ? residentText : "conflicting\n", "Brain/sense.ts");
+    const apply = run(["bash", join(letter, "update.sh"), "--home", house, "apply"], letter);
+    expect(apply.exitCode).toBe(3);
+    expect(apply.stdout.toString()).toContain("unresolved: Brain/sense.ts");
+    expect(apply.stdout.toString()).toContain("Do not restart or cut yet");
+    operation(letter, house, "back");
+    expect(readFileSync(join(house, "Brain/sense.ts"), "utf8")).toBe(state === "merge-clean" ? residentText : "conflicting\n");
+    for (const [path, code] of [["Brain/resident-tools.ts", 3], ["Claude/scripts/inlet-expand.ts", 3], ["Claude/app/brain-menu.ts", 3], ["Claude/scripts/transcript_speech.py", 3], ["Claude/app/public/app.js", 0], ["Brain/sense.test.ts", 0], ["docs/inlet.md", 0]] as const) {
+      const other = mergeFixture(baseText, upstreamText, residentText, path);
+      expect(run(["bash", join(other.letter, "update.sh"), "--home", other.house, "apply"], other.letter).exitCode).toBe(code);
+    }
+    const clean = mergeFixture(baseText, upstreamText, baseText, "Brain/sense.ts");
+    expect(operation(clean.letter, clean.house, "apply")).not.toContain("NOT COMPLETE");
+  });
+
   test("merges separate edits, checks without writes, and restores exact resident bytes and metadata", () => {
     const { letter, house } = mergeFixture(baseText, upstreamText, residentText);
     const before = listing(house);

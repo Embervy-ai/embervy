@@ -211,16 +211,37 @@ export function markRemindersDelivered(path: string, ids: Array<number | string>
   renameSync(tmp, path);
 }
 
+export function reopenRemindersDelivered(path: string, ids: Array<number | string>): void {
+  if (!ids.length || !existsSync(path)) return;
+  const wanted = new Set(ids.map(String));
+  const rows = readPendingReminders(path).map((row) => {
+    if (!wanted.has(String(row.id)) || !row.delivered) return row;
+    const { delivered_via: _via, delivered_at: _at, ...rest } = row;
+    return { ...rest, delivered: false };
+  });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : ""), "utf8");
+  renameSync(tmp, path);
+}
+
 export function appendDueReminders(path: string, due: Array<{ id: number | string; due_at?: string; content?: string }>, now: Date): Array<number | string> {
   if (!due.length) return [];
   mkdirSync(dirname(path), { recursive: true });
-  const existing = new Set(readPendingReminders(path).map((row) => String(row.id)));
-  const fresh = due.filter((todo) => !existing.has(String(todo.id)));
+  const rows = readPendingReminders(path);
+  // A rescheduled todo keeps its id: only the same id at the same time is already known.
+  const known = new Map(rows.map((row) => [String(row.id), row.due_at ?? null]));
+  const fresh = due.filter((todo) => !known.has(String(todo.id)) || Boolean(todo.due_at && known.get(String(todo.id)) !== todo.due_at));
+  const replaced = new Set(fresh.map((todo) => String(todo.id)));
   const lines = fresh.map((todo) => JSON.stringify({
     id: todo.id, due_at: todo.due_at, content: (todo.content ?? "").trim(),
     collected_at: now.toISOString(), delivered: false,
   }));
-  if (lines.length) writeFileSync(path, (existsSync(path) ? readFileSync(path, "utf8") : "") + lines.join("\n") + "\n", "utf8");
+  if (lines.length) {
+    const kept = rows.filter((row) => !replaced.has(String(row.id))).map((row) => JSON.stringify(row));
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, [...kept, ...lines].join("\n") + "\n", "utf8");
+    renameSync(tmp, path);
+  }
   return due.map((todo) => todo.id);
 }
 

@@ -16,7 +16,7 @@ CONTEXT_LIMIT_MARKERS="${WATCHDOG_CONTEXT_LIMIT_MARKERS:-prompt is too long|cont
 decide_action() {
   local state_json="$1" stale="${2:-0}"
   python3 - "$state_json" "$stale" "${WATCHDOG_WARN_TOKENS:-}" "${WATCHDOG_CUT_TOKENS:-}" "$BRAIN_LOG_DIR" "$CONTEXT_LIMIT_MARKERS" <<'PY'
-import json, os, re, sys
+import datetime, json, os, re, sys
 path, stale, warn_env, cut_env, log_dir, markers = sys.argv[1:7]
 try:
     s = json.load(open(path))
@@ -53,7 +53,23 @@ if limit_hit():
     print(f"cut {tokens} {pct} {cut} {pid} {sid} context-limit error in event log"); raise SystemExit(0)
 if stale == "1":
     print(f"stale {tokens} {pct} {cut} {pid} {sid} process not alive"); raise SystemExit(0)
-if tokens >= cut:
+# Brain cuts by itself when the open turn ends, so a cut from here would stop a
+# tool halfway. Step in only when the window is nearly full, or when the state
+# has not moved for so long that nobody is going to end that turn.
+def turn_running():
+    if s.get("turn_open") is not True:
+        return False
+    window = s.get("window")
+    if isinstance(window, (int, float)) and window > cut and tokens >= cut + (window - cut) * 0.6:
+        return False
+    try:
+        seen = datetime.datetime.fromisoformat(str(s.get("ts")).replace("Z", "+00:00"))
+        return (datetime.datetime.now(datetime.timezone.utc) - seen).total_seconds() < 1800
+    except (TypeError, ValueError):
+        return False
+if tokens >= cut and turn_running():
+    print(f"none {tokens} {pct} {cut} {pid} {sid} turn open, Brain cuts at its end")
+elif tokens >= cut:
     print(f"cut {tokens} {pct} {cut} {pid} {sid} token threshold")
 elif tokens >= warn:
     print(f"warn {tokens} {pct} {cut} {pid} {sid} token threshold")

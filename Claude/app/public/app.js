@@ -1494,19 +1494,24 @@
     }
   }
 
-  function addMessage(role, text, ts, id, imageUrl, audioUrl, duration, replyMeta, approvalMeta) {
+  function addMessage(role, text, ts, id, imageUrl, audioUrl, duration, replyMeta, approvalMeta, insertOpts) {
     if (approvalMeta?.source === "email") role = "email";
-    if (id && messageIds.has(id)) return;
-    if (id) messageIds.add(id);
+    const dedupKey = id
+      ? String(id)
+      : (insertOpts?.dedupKey || ((ts || text || imageUrl || audioUrl)
+        ? `\u0000anon:${role || ""}\u0000${ts || ""}\u0000${text || ""}\u0000${imageUrl || ""}\u0000${audioUrl || ""}`
+        : null));
+    if (dedupKey && messageIds.has(dedupKey)) return null;
+    if (dedupKey) messageIds.add(dedupKey);
     if (ts && (!lastSeenTs || ts > lastSeenTs)) lastSeenTs = ts;
     if (role !== "email" && !["approval", "email-approval"].includes(approvalMeta?.source)) {
-      if (typeof text === "string" && text.startsWith("[GAME]")) return;
+      if (typeof text === "string" && text.startsWith("[GAME]")) return null;
       if (role === "assistant") window.AgentGames?.handleAgentMessage(text, ts);
     }
 
     const audio = role === "email" ? "" : safeMediaUrl(audioUrl);
     if (audio) {
-      return addVoiceMessage(role, text, ts, id, audio, duration, replyMeta);
+      return addVoiceMessage(role, text, ts, id, audio, duration, replyMeta, insertOpts);
     }
 
     if (role === "assistant") { showTyping(false); if (workingEl) workingEl.hidden = true; }
@@ -1541,17 +1546,21 @@
     // Read "at the bottom" before appending: the new message's height would push
     // the view out of the slack and stop the reply from being followed.
     const wasAtBottom = atBottom();
-    messagesEl.appendChild(div);
+    const insertBefore = insertOpts?.insertBefore && insertOpts.insertBefore.parentNode === messagesEl
+      ? insertOpts.insertBefore : null;
+    if (insertBefore) messagesEl.insertBefore(div, insertBefore);
+    else messagesEl.appendChild(div);
     positionClosedHouseQuestions();
-    scrollToBottom(role === "user" || wasAtBottom);
+    if (!insertOpts?.preserveScroll) scrollToBottom(role === "user" || wasAtBottom);
     if (approvalId) {
       updateApproval(approvalId, approvalStates.get(approvalId) || "pending");
       refreshApproval(approvalId);
     }
     if (emailId) refreshMailApproval(emailId);
+    return div;
   }
 
-  function addVoiceMessage(role, text, ts, id, audioUrl, duration, replyMeta) {
+  function addVoiceMessage(role, text, ts, id, audioUrl, duration, replyMeta, insertOpts) {
     const div = document.createElement("div");
     div.className = `message ${role} voice-message`;
     if (ts && Number.isFinite(new Date(ts).getTime())) div.dataset.messageTs = String(new Date(ts).getTime());
@@ -1612,9 +1621,13 @@
     // Read "at the bottom" before appending: the new message's height would push
     // the view out of the slack and stop the reply from being followed.
     const wasAtBottom = atBottom();
-    messagesEl.appendChild(div);
+    const insertBefore = insertOpts?.insertBefore && insertOpts.insertBefore.parentNode === messagesEl
+      ? insertOpts.insertBefore : null;
+    if (insertBefore) messagesEl.insertBefore(div, insertBefore);
+    else messagesEl.appendChild(div);
     positionClosedHouseQuestions();
-    scrollToBottom(role === "user" || wasAtBottom);
+    if (!insertOpts?.preserveScroll) scrollToBottom(role === "user" || wasAtBottom);
+    return div;
   }
 
   function formatDuration(seconds) {
@@ -2098,7 +2111,18 @@
       div.textContent = JSON.stringify(data).slice(0, 500);
     }
     main.appendChild(div);
-    main.scrollTop = main.scrollHeight;
+    const reportTop = div.offsetParent === main
+      ? div.offsetTop
+      : (typeof div.offsetTop === "number" && typeof main.offsetTop === "number"
+        ? div.offsetTop - main.offsetTop
+        : null);
+    if (typeof reportTop === "number" && Number.isFinite(reportTop)) {
+      main.scrollTop = Math.max(0, reportTop);
+    } else if (typeof div.scrollIntoView === "function") {
+      div.scrollIntoView({ block: "start" });
+    } else {
+      main.scrollTop = main.scrollHeight;
+    }
   }
 
   let replyTo = null;
@@ -2419,6 +2443,7 @@
     if (pendingImages.length > 0) {
       const files = pendingImages.slice().filter(attachmentFeatureEnabled);
       const caption = text;
+      typedBefore = "";
       if (files.length !== pendingImages.length) {
         pendingImages = files;
         if (files.length > 0) showImagePreview();
@@ -2515,6 +2540,7 @@
       }
       if (pendingTextSend === sentAttempt) pendingTextSend = null;
       lastSentText = text;
+      typedBefore = ""; // sent, so a running dictation starts over
       lastSentTime = Date.now();
       if (inputEl.value === draft) {
         inputEl.value = "";
@@ -2788,10 +2814,9 @@
   async function loadHistory() {
     try {
       const res = await fetch("/api/messages");
+      if (!res.ok) return;
       const messages = await res.json();
-      for (const msg of messages) {
-        addMessage(msg.role, msg.text, msg.ts, msg.id, msg.image_url, msg.audio_url, msg.duration, msg.reply_to, msg);
-      }
+      mergeServerMessages(messages, { preserveScroll: false });
       await loadStoredReactions();
     } catch (err) {
       console.error("Failed to load history:", err);
@@ -3404,6 +3429,7 @@
   let recStream = null;
   let recChunks = [];
   let recLang = "";
+  let typedBefore = "";
 
   function whisperOn() {
     if (!canRecord || !voiceSettings().whisper) return false;
@@ -3430,9 +3456,12 @@
       inputEl.focus();
       return;
     }
-    sendMessage();
-    inputEl.value = ""; try { localStorage.removeItem(DRAFT_KEY); } catch {}
-    inputEl.style.height = "auto";
+    sendMessage(); // clears the field once the message is through
+  }
+
+  // Dictation continues what is already typed.
+  function setDictated(text) {
+    setInputText([typedBefore, text].filter(Boolean).join(" "));
   }
 
   if (SpeechRecognitionAPI) {
@@ -3445,7 +3474,7 @@
       for (let i = 0; i < event.results.length; i++) {
         transcript += event.results[i][0].transcript;
       }
-      setInputText(transcript);
+      setDictated(transcript);
     };
 
     // The browser may end recognition early on a pause, so with a recording the recorder's stop decides.
@@ -3485,6 +3514,8 @@
   async function startVoice() {
     if (isRecording || isStarting || isTranscribing) return;
     recLang = voiceSettings().lang;
+    // While a message is on its way the field still shows it.
+    typedBefore = messageSending ? "" : inputEl.value.trim();
     if (whisperOn()) {
       isStarting = true;
       showMic("starting");
@@ -3562,7 +3593,7 @@
     }
     listening = false;
     if (recognition) { try { recognition.abort(); } catch {} }
-    if (text) setInputText(text);
+    if (text) setDictated(text);
     recorder = null;
     recChunks = [];
     isTranscribing = false;
@@ -3774,28 +3805,154 @@
   window.addEventListener("pageshow", (e) => { if (e.persisted) resumeFromSleep("pageshow"); });
   document.addEventListener("resume", () => resumeFromSleep("resume"));
 
-  async function catchUpMessages() {
-    refreshOpenApprovals();
-    if (!lastSeenTs) return;
-    try {
-      const res = await fetch("/api/messages");
-      const messages = await res.json();
-      for (const msg of messages) {
-        if (msg.ts > lastSeenTs) {
-          addMessage(msg.role, msg.text, msg.ts, msg.id, msg.image_url, msg.audio_url, msg.duration, msg.reply_to, msg);
+  function serverMessageDedupKey(msg) {
+    if (msg?.id) return String(msg.id);
+    const effRole = msg?.source === "email" ? "email" : (msg?.role || "");
+    return `\u0000anon:${effRole}\u0000${msg?.ts || ""}\u0000${msg?.text || ""}\u0000${msg?.image_url || ""}\u0000${msg?.audio_url || ""}`;
+  }
+
+  function mergeServerMessages(messages, { preserveScroll = true } = {}) {
+    if (!Array.isArray(messages) || !messages.length) return 0;
+    const domById = new Map();
+    const domTimeline = [];
+    for (const node of messagesEl.querySelectorAll(".message[data-msg-id]")) {
+      const mid = node.getAttribute("data-msg-id");
+      if (mid) domById.set(mid, node);
+      domTimeline.push(node);
+    }
+    const wasAtBottom = atBottom();
+    let anchorNode = null;
+    let anchorTopBefore = 0;
+    if (preserveScroll && !wasAtBottom && typeof messagesEl.getBoundingClientRect === "function") {
+      const containerTop = messagesEl.getBoundingClientRect().top;
+      for (const node of domTimeline) {
+        if (typeof node.getBoundingClientRect !== "function") continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.bottom > containerTop) {
+          anchorNode = node;
+          anchorTopBefore = rect.top;
+          break;
         }
       }
+    }
+    let added = 0;
+    const serverIds = new Set(messages.filter((m) => m?.id).map((m) => safeMsgId(m.id)));
+
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (!msg) continue;
+      const key = serverMessageDedupKey(msg);
+      if (messageIds.has(key)) continue;
+
+      let beforeNode = null;
+      // Prefer exact server ordering: insert before the first later server message already in the DOM,
+      // which also preserves order when distinct IDs share the exact same timestamp.
+      for (let j = i + 1; j < messages.length; j++) {
+        const next = messages[j];
+        if (!next?.id) continue;
+        const nextNode = domById.get(safeMsgId(next.id));
+        if (nextNode && nextNode.parentNode === messagesEl) {
+          beforeNode = nextNode;
+          break;
+        }
+      }
+      // No later neighbour: keep the place right after the preceding server message. A sent
+      // bubble carries the device's clock, which may run ahead of the server's.
+      const previous = i > 0 && messages[i - 1]?.id ? domById.get(safeMsgId(messages[i - 1].id)) : null;
+      const afterPrevious = !beforeNode && previous && previous.parentNode === messagesEl;
+      if (afterPrevious) {
+        beforeNode = previous.nextSibling;
+        // A bubble only this device knows (a failed upload, for example) keeps its place by time.
+        while (beforeNode && beforeNode.dataset?.messageTs && !serverIds.has(beforeNode.getAttribute("data-msg-id"))
+          && Number(beforeNode.dataset.messageTs) <= new Date(msg.ts).getTime()) beforeNode = beforeNode.nextSibling;
+      }
+      // Fallback if a newer message arrived via WebSocket after /api/messages was built.
+      if (!beforeNode && !afterPrevious && msg.ts) {
+        const msgMs = new Date(msg.ts).getTime();
+        if (Number.isFinite(msgMs)) {
+          for (const node of domTimeline) {
+            if (node.parentNode !== messagesEl) continue;
+            const nodeMs = Number(node.dataset?.messageTs);
+            if (Number.isFinite(nodeMs) && nodeMs > msgMs) {
+              beforeNode = node;
+              break;
+            }
+          }
+        }
+      }
+
+      const node = addMessage(
+        msg.role, msg.text, msg.ts, msg.id, msg.image_url, msg.audio_url, msg.duration, msg.reply_to, msg,
+        { insertBefore: beforeNode, preserveScroll: true, dedupKey: key },
+      );
+      if (node) {
+        added++;
+        if (msg.id) domById.set(safeMsgId(msg.id), node);
+        const idx = beforeNode ? domTimeline.indexOf(beforeNode) : -1;
+        if (idx >= 0) domTimeline.splice(idx, 0, node);
+        else domTimeline.push(node);
+      }
+    }
+
+    if (added > 0) {
+      if (!preserveScroll || wasAtBottom) {
+        scrollToBottom(true);
+      } else {
+        // Measure the first visible anchor node directly: browsers with native scroll
+        // anchoring yield delta ~0 (no double jump), while others shift smoothly back.
+        if (anchorNode && anchorNode.parentNode === messagesEl && typeof anchorNode.getBoundingClientRect === "function") {
+          const delta = anchorNode.getBoundingClientRect().top - anchorTopBefore;
+          if (Math.abs(delta) > 0.5) {
+            if (typeof messagesEl.scrollTo === "function") {
+              messagesEl.scrollTo({ top: messagesEl.scrollTop + delta, behavior: "instant" });
+            } else {
+              messagesEl.scrollTop += delta;
+            }
+          }
+        }
+        markNewMessage();
+      }
+    }
+    return added;
+  }
+
+  let catchUpInFlight = false;
+  let catchUpPending = false;
+  // A request on a half-open mobile connection may never settle; without a limit it would
+  // block every later catch-up.
+  const CATCH_UP_TIMEOUT_MS = 120_000;
+  async function fetchJsonWithin(url, ms) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      return res.ok ? await res.json() : null;
+    } finally { clearTimeout(timer); }
+  }
+  async function catchUpMessages() {
+    refreshOpenApprovals();
+    if (catchUpInFlight) { catchUpPending = true; return; }
+    catchUpInFlight = true;
+    try {
+      const messages = await fetchJsonWithin("/api/messages", CATCH_UP_TIMEOUT_MS);
+      if (!Array.isArray(messages)) return;
+      mergeServerMessages(messages, { preserveScroll: true });
       // A reaction is broadcast once; one given while this device was away
       // (a phone asleep, a dropped socket) only shows if it is read again here.
       await loadStoredReactions();
-      scrollToBottom();
     } catch {}
+    finally {
+      catchUpInFlight = false;
+      if (catchUpPending) {
+        catchUpPending = false;
+        void catchUpMessages();
+      }
+    }
   }
   async function loadStoredReactions() {
     loadKept().catch(() => {});
     try {
-      const res = await fetch("/api/reactions");
-      const reactions = await res.json();
+      const reactions = await fetchJsonWithin("/api/reactions", CATCH_UP_TIMEOUT_MS);
       for (const r of Array.isArray(reactions) ? reactions : []) addReactionToMessage(r.message_id, r.emoji, r.from);
     } catch {}
   }
@@ -4419,10 +4576,30 @@
 
   async function bmRestart() {
     if (brainMenuBusy) return;
-    if (!window.confirm(t("brainMenu.confirmRestart", { depth: bmDepthText() }))) return;
+    // Same-head model switch on cut: if another model of the currently running
+    // head is selected above, adopt it directly via the cut (/move) instead of
+    // forcing a live uncached read first. Cross-head stays on "Switch".
+    const head = bmHead(bmSel.head);
+    const picked = bmSelectedModel();
+    const onto = !brainMenuData?.restartOnly && head && head.current && head.available && picked && picked.kind === "model"
+      ? { head, model: picked } : null;
+    const target = onto ? t("brainMenu.current", { head: onto.head.label, model: onto.model.version }) : "";
+    const question = onto
+      ? t("brainMenu.confirmRestartOnto", { target, depth: bmDepthText() })
+      : t("brainMenu.confirmRestart", { depth: bmDepthText() });
+    if (!window.confirm(question)) return;
+    bmStopDevice();
     brainMenuBusy = true;
+    if (onto) brainMenuMsg = { text: t("brainMenu.sending", { target }) };
     renderBrainMenu();
     try {
+      if (onto) {
+        await bmSend({ action: "restart", head: onto.head.name, model: onto.model.id });
+        bmResetSelection();
+        brainMenuBusy = false;
+        closeBrainMenu();
+        return;
+      }
       await bmSend({ action: "restart" });
       brainMenuBusy = false;
       closeBrainMenu();

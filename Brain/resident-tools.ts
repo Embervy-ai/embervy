@@ -161,8 +161,31 @@ export class TaskRegistry {
 
   private deliver(list: ResidentTaskEntry[], duringRestart: boolean): void {
     for (const task of list) {
-      if (this.announce(task, { duringRestart })) this.tasks = markDelivered(this.tasks, task.id);
+      if (this.announce(task, { duringRestart: duringRestart || Boolean(task.endedDuringRestart) })) {
+        this.tasks = markDelivered(this.tasks, task.id);
+      }
     }
+  }
+
+  isDelivered(id: string): boolean {
+    const current = this.tasks.find((task) => task.id === id);
+    return !current || current.delivered;
+  }
+
+  confirmDelivered(id: string): boolean {
+    const current = this.tasks.find((task) => task.id === id);
+    if (!current || current.delivered) return false;
+    this.tasks = markDelivered(this.tasks, id);
+    this.persist();
+    return true;
+  }
+
+  reopenDelivered(id: string): boolean {
+    const current = this.tasks.find((task) => task.id === id);
+    if (!current || !current.delivered) return false;
+    this.tasks = this.tasks.map((task) => (task.id === id ? { ...task, delivered: false } : task));
+    this.persist();
+    return true;
   }
 
   // An unknown exit code is also null; filtering by it would repeatedly announce finished tasks.

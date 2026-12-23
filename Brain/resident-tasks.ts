@@ -97,7 +97,7 @@ export function saveResidentTasks(path: string, tasks: ResidentTaskEntry[]): voi
 
 export function pruneOldEndedTasks(tasks: ResidentTaskEntry[], now: number): ResidentTaskEntry[] {
   return tasks.filter((t) => {
-    if (t.exit === null) return true;
+    if (!t.delivered || (t.endedAt === null && t.exit === null)) return true;
     const endedAt = t.endedAt ?? t.startedAt;
     return now - endedAt < SEVEN_DAYS_MS;
   });
@@ -140,9 +140,9 @@ export function reconcileOnBoot(
 ): BootReadoptionResult {
   const toAnnounce: ResidentTaskEntry[] = [];
   const reconciled = tasks.map((t) => {
-    // Ended but not yet delivered (an earlier announce failed): announce again,
-    // or the exactly-once delivery would swallow it.
-    if (t.exit !== null) {
+    // Ended but not yet delivered (an earlier announce was deferred or failed):
+    // announce again so exactly-once delivery never drops it.
+    if (t.endedAt !== null || t.exit !== null) {
       if (!t.delivered) toAnnounce.push(t);
       return t; // Status itself unchanged — only queued again for delivery.
     }
@@ -187,10 +187,9 @@ export function watcherTick(
 ): WatcherTickResult {
   const toAnnounce: ResidentTaskEntry[] = [];
   const updated = tasks.map((t) => {
-    // Like reconcileOnBoot: the watcher must retry an entry with exit set
-    // but delivered:false (previous announce append failed) on every tick.
-    // Status stays unchanged, it is only queued again for delivery.
-    if (t.exit !== null) {
+    // Like reconcileOnBoot: retry any ended entry with delivered:false on every
+    // tick, including tasks that ended without writing an rc file (exit:null).
+    if (t.endedAt !== null || t.exit !== null) {
       if (!t.delivered) toAnnounce.push(t);
       return t;
     }

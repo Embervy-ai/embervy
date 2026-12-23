@@ -52,7 +52,7 @@ cp "$MDFILE" "${MDFILE}.bak" || exit 1
 
 if [ "$ENRICH_HEAD" = claude ]; then
   # CLI versions without inline agents must fail before any transcript is sent.
-  CLI_HELP=$(claude --help </dev/null) || {
+  CLI_HELP=$(timeout -k 5 30 claude --help </dev/null) || {
     echo "Header enrichment: cannot read Claude CLI help; keeping original." >&2
     exit 2
   }
@@ -84,8 +84,9 @@ if [ "$ENRICH_HEAD" != claude ]; then
   BUN_BIN="$(command -v bun 2>/dev/null || echo "${HOME:-/root}/.bun/bin/bun")"
   NEW_HEADER=$(printf '%s' "$PROMPT" | "$BUN_BIN" run "$EMBERVY_HOME/shared/scripts/enrich-header-head.ts") || exit 2
 else
+  # A silent provider must not hold up the cut; without an answer the plain header stays.
   # CLI output may arrive as result, assistant or delta events.
-  NEW_HEADER=$(printf '%s' "$PROMPT" | claude -p \
+  NEW_HEADER=$(printf '%s' "$PROMPT" | timeout -k 5 180 claude -p \
     --setting-sources project,local \
     --no-session-persistence \
     --agents "$AGENTS_JSON" --agent auto-rag-header \

@@ -19,6 +19,8 @@ function menuCommands(confirm = true) {
     const t = key => key;
     const bmDepthText = () => "40 turns";
     const renderBrainMenu = () => {};
+    const bmHead = () => null;
+    const bmSelectedModel = () => null;
     const bmResetSelection = () => {};
     const bmReloadSoon = () => {};
     const bmStopDevice = () => {};

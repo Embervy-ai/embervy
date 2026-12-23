@@ -6,8 +6,8 @@
 
 import { readFileSync, writeFileSync, renameSync, unlinkSync, statSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { expandInletHits, renderInletVetoes } from "./inlet-expand.ts";
-import { mergeAdjacentHits, pickDiverseHits } from "./inlet-diversity.ts";
+import { expandInletHits, fetchInletVetoes, renderInletVetoes } from "./inlet-expand.ts";
+import { MERGED_MAX_CHARS, SINGLE_MAX_CHARS, mergeAdjacentHits, pickDiverseHits, sliceSafe } from "./inlet-diversity.ts";
 import { addDays } from "../../shared/calendar/time.ts";
 import {
   dateInRange, daysBetween, ENGLISH, formatDayCard, inWindow, loadTimeWords, parseTemporal, temporalEnabled, temporalNow, temporalTimeZone,
@@ -438,6 +438,16 @@ async function ragHits(query: string, topK = 5): Promise<any[]> {
 
 type Hit = any;
 const hitKey = (r: Hit) => typeof r === "string" ? r : `${r.filename}#${r.chunkIndex}`;
+function deliveredHitKeys(r: Hit): string[] {
+  if (typeof r === "string") return [r];
+  const raw = DIVERSITY_ENABLED
+    ? (Array.isArray(r.deliveredChunkIndexes) ? r.deliveredChunkIndexes : r.chunkIndexes)
+    : undefined;
+  const indexes = Array.isArray(raw)
+    ? raw.filter((index: unknown): index is number => Number.isInteger(index) && index >= 0)
+    : [];
+  return (indexes.length ? indexes : [r.chunkIndex]).map((chunkIndex: number) => `${r.filename}#${chunkIndex}`);
+}
 
 type ChunkCache = { file: string; turn: number; window: number; shown: Map<string, number> };
 function loadChunkCache(): ChunkCache | null {
@@ -482,8 +492,9 @@ function rememberChunks(hits: Hit[]): void {
   const temporary = `${chunkCache.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
     for (const hit of hits) {
-      const key = hitKey(hit);
-      if (key.length <= 500) chunkCache.shown.set(key, chunkCache.turn);
+      for (const key of deliveredHitKeys(hit)) {
+        if (key.length <= 500) chunkCache.shown.set(key, chunkCache.turn);
+      }
     }
     const shown = [...chunkCache.shown].sort((a, b) => b[1] - a[1]).slice(0, 1000);
     mkdirSync(process.env.INLET_CHUNK_CACHE_DIR!, { recursive: true });
@@ -554,9 +565,16 @@ async function ragSearch(
   const result = FILENAME_PREFIX ? { hits: top, vetoes: new Map() }
     : await expandInletHits(top, sorted, queries[0].q, RAG_URL, RAG_AUTH);
   if (!chunkCache) return result;
-  // Expansion must not reintroduce a suppressed chunk or consume a fresh slot.
   const candidates = [...new Map([...result.hits, ...top].map((hit) => [hitKey(hit), hit])).values()];
   const unseen = candidates.filter((hit) => !recentlyShown(hit));
+  if (!fresh.length) {
+    // All search hits were recently shown: keep top anchors so an unseen neighbour cannot displace them.
+    const anchors = top.slice(0, 3);
+    const anchorKeys = new Set(anchors.map(hitKey));
+    const additions = unseen.filter((hit) => !anchorKeys.has(hitKey(hit)));
+    return { ...result, hits: [...anchors, ...additions].slice(0, 5) };
+  }
+  // Expansion must not reintroduce a suppressed chunk or consume a fresh slot.
   return { ...result, hits: unseen.length ? unseen.slice(0, 5) : top.slice(0, 3) };
 }
 
@@ -583,7 +601,7 @@ function renderHit(r: Hit, vetoes: Parameters<typeof renderInletVetoes>[1], date
       if (memory) injectedIds.add(Number(memory[1]));
     }
   }
-  return `[${contextLine(label, 200)}] (${scoreLabel}${src}${date ? `, ${contextLine(date, 40)}` : ""})\n${r.content.slice(0, indexes ? 900 : 500)}${warnings}`;
+  return `[${contextLine(label, 200)}] (${scoreLabel}${src}${date ? `, ${contextLine(date, 40)}` : ""})\n${sliceSafe(r.content, indexes ? MERGED_MAX_CHARS : SINGLE_MAX_CHARS)}${warnings}`;
 }
 
 // Missing date-range support must not disable meaning search.
@@ -720,17 +738,38 @@ if (THOUGHTS_ENABLED && thoughts) {
 
 let chronicle: Hit[] = rag?.hits ?? [];
 if (time) {
-  if (time.hits.length) {
-    const taken = new Set(time.hits.map(hitKey));
-    chronicle = chronicle.filter((r) => !taken.has(hitKey(r))).slice(0, RAG_SLOTS - time.hits.length);
+  let timeHits = time.hits;
+  const timeVetoes = new Map(rag?.vetoes ?? []);
+  if (timeHits.length) {
+    timeHits = mergeAdjacentHits(timeHits, {
+      enabled: DIVERSITY_ENABLED,
+      relevance: (r: Hit) => boosted(r, TEMPORAL!),
+    });
+    const taken = new Set(timeHits.flatMap(deliveredHitKeys));
+    chronicle = chronicle.filter((r) => !taken.has(hitKey(r))).slice(0, Math.max(0, RAG_SLOTS - timeHits.length));
+    // Fetch vetoes for time-window chunks that were not already checked by the meaning-search expansion.
+    const checked = new Set((rag?.hits ?? []).map(hitKey));
+    const seenMissing = new Set<string>();
+    const missingForVetoes: { filename: string; chunkIndex: number }[] = [];
+    for (const hit of timeHits) {
+      const indexes = DIVERSITY_ENABLED && Array.isArray(hit.chunkIndexes) && hit.chunkIndexes.length
+        ? hit.chunkIndexes : [hit.chunkIndex];
+      for (const chunkIndex of indexes) {
+        const key = `${hit.filename}#${chunkIndex}`;
+        if (!checked.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key);
+          missingForVetoes.push({ filename: hit.filename, chunkIndex });
+        }
+      }
+    }
+    if (!FILENAME_PREFIX && missingForVetoes.length) {
+      const extra = await fetchInletVetoes(missingForVetoes, RAG_URL, RAG_AUTH);
+      for (const [k, list] of extra) timeVetoes.set(k, list);
+    }
   }
-  const chunks = mergeAdjacentHits(time.hits, {
-    enabled: DIVERSITY_ENABLED,
-    relevance: (r: Hit) => boosted(r, TEMPORAL!),
-  }).map((r) => renderHit(r, new Map(), r.date)).join("\n\n---\n\n");
+  const chunks = timeHits.map((r) => renderHit(r, timeVetoes, r.date)).join("\n\n---\n\n");
   parts.push(`## Time window (RAG)\n${time.text}${chunks ? `\n\n${chunks}` : ""}`);
 }
-rememberChunks(chronicle);
 if (chronicle.length) {
   chronicle = mergeAdjacentHits(chronicle, {
     enabled: DIVERSITY_ENABLED,
@@ -738,6 +777,7 @@ if (chronicle.length) {
   });
   parts.push(`## Chronicle (RAG)\n${chronicle.map((r) => renderHit(r, rag!.vetoes)).join("\n\n---\n\n")}`);
 }
+rememberChunks(chronicle);
 
 // What stands last before the message is nearest when the answer is written: one short safe line per
 // person named, the newest canon fact or else the card's description, never an observation, because a

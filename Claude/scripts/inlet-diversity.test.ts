@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { mergeAdjacentHits, pickDiverseHits, type DiversityHit } from "./inlet-diversity.ts";
+import { MERGED_MAX_CHARS, SINGLE_MAX_CHARS, mergeAdjacentHits, pickDiverseHits, sliceSafe, type DiversityHit } from "./inlet-diversity.ts";
 
 const hit = (filename: string, chunkIndex: number, content: string, score = 0.8): DiversityHit =>
   ({ filename, chunkIndex, content, score, sources: ["bm25", "rerank"] });
@@ -63,15 +63,155 @@ describe("adjacent excerpts", () => {
     expect(mergeAdjacentHits(input)).toEqual(input);
   });
 
-  test("the chain is joined before its 900-character budget is applied", () => {
+  test("the chain is joined before its merged character budget is applied", () => {
     const result = mergeAdjacentHits([
-      hit("s.md", 0, "a".repeat(850) + shared),
-      hit("s.md", 1, shared + "b".repeat(100)),
+      hit("s.md", 0, "a".repeat(1200) + shared, 0.9),
+      hit("s.md", 1, shared + "b".repeat(800), 0.8),
     ]);
-    expect(result[0].content).toBe(("a".repeat(850) + shared + "b".repeat(100)).slice(0, 900));
-    expect(result[0].content).toHaveLength(900);
+    expect(result).toHaveLength(1);
+    expect(result[0].content).toBe(("a".repeat(1200) + shared + "b".repeat(800)).slice(0, MERGED_MAX_CHARS));
+    expect(result[0].content).toHaveLength(MERGED_MAX_CHARS);
+    expect(result[0].chunkIndexes).toEqual([0, 1]);
+    expect(result[0].deliveredChunkIndexes).toEqual([0]);
     const single = hit("alone.md", 0, "s".repeat(1000));
     expect(mergeAdjacentHits([single])[0]).toBe(single);
+  });
+
+  test("a 1000-character PREV neighbour merges cleanly with a 1000-character anchor without losing either", () => {
+    const overlap = "O".repeat(150);
+    const prev = {
+      ...hit("Session_1.md", 11, "P".repeat(850) + overlap, 0),
+      score: null,
+      sources: ["edge", "PREV"],
+    };
+    const anchor = hit("Session_1.md", 12, overlap + "A".repeat(830) + "ANCHOR_END_MARKER_20", 0.92);
+    expect(prev.content).toHaveLength(1000);
+    expect(anchor.content).toHaveLength(1000);
+
+    const result = mergeAdjacentHits([anchor, prev]);
+    expect(result).toHaveLength(1);
+    expect(result[0].chunkIndexes).toEqual([11, 12]);
+    expect(result[0].deliveredChunkIndexes).toEqual([11, 12]);
+    expect(result[0].score).toBe(0.92);
+    expect(result[0].sources).toEqual(["bm25", "rerank", "edge", "PREV"]);
+    expect(result[0].content).toHaveLength(MERGED_MAX_CHARS);
+    expect(result[0].content).toBe("P".repeat(850) + anchor.content);
+    expect(result[0].content).toEndWith("ANCHOR_END_MARKER_20");
+  });
+
+  test("a 1000-character NEXT neighbour merges cleanly with a 1000-character anchor without losing either", () => {
+    const overlap = "O".repeat(150);
+    const anchor = hit("Session_1.md", 12, "ANCHOR_START_16_" + "A".repeat(834) + overlap, 0.91);
+    const next = {
+      ...hit("Session_1.md", 13, overlap + "N".repeat(830) + "NEXT_TAIL_MARKER_20!", 0),
+      score: null,
+      sources: ["edge", "NEXT"],
+    };
+    const result = mergeAdjacentHits([anchor, next]);
+    expect(result).toHaveLength(1);
+    expect(result[0].chunkIndexes).toEqual([12, 13]);
+    expect(result[0].deliveredChunkIndexes).toEqual([12, 13]);
+    expect(result[0].content).toHaveLength(MERGED_MAX_CHARS);
+    expect(result[0].content).toStartWith(anchor.content);
+    expect(result[0].content).toEndWith("NEXT_TAIL_MARKER_20!");
+  });
+
+  test("both PREV and NEXT share remaining budget evenly around a 1000-character anchor and clipped neighbours are not marked delivered", () => {
+    const ov1 = "L".repeat(150);
+    const ov2 = "R".repeat(150);
+    const prev = { ...hit("s.md", 11, "P".repeat(850) + ov1), score: null, sources: ["edge", "PREV"] };
+    const anchor = hit("s.md", 12, ov1 + "A".repeat(700) + ov2, 0.95);
+    const next = { ...hit("s.md", 13, ov2 + "N".repeat(850)), score: null, sources: ["edge", "NEXT"] };
+    const result = mergeAdjacentHits([anchor, prev, next]);
+    expect(result).toHaveLength(1);
+    expect(result[0].chunkIndexes).toEqual([11, 12, 13]);
+    expect(result[0].deliveredChunkIndexes).toEqual([12]);
+    expect(result[0].content).toHaveLength(MERGED_MAX_CHARS);
+    expect(result[0].content).toContain(anchor.content);
+    expect(result[0].content.startsWith("P".repeat(425) + ov1)).toBe(true);
+    expect(result[0].content.endsWith(ov2 + "N".repeat(425))).toBe(true);
+  });
+
+  test("chunks outside the merged window are neither dropped nor falsely included in chunkIndexes", () => {
+    const ov1 = "X".repeat(150);
+    const ov2 = "Y".repeat(150);
+    const c10 = hit("s.md", 10, "C".repeat(850) + ov1, 0.7);
+    const c11 = hit("s.md", 11, ov1 + "M".repeat(700) + ov2, 0.8);
+    const c12 = hit("s.md", 12, ov2 + "T".repeat(850), 0.95);
+    const result = mergeAdjacentHits([c12, c11, c10]);
+    expect(result).toHaveLength(2);
+    expect(result[0].chunkIndexes).toEqual([11, 12]);
+    expect(result[0].deliveredChunkIndexes).toEqual([11, 12]);
+    expect(result[0].content).toBe(c11.content.slice(0, -150) + c12.content);
+    expect(result[0].content).not.toContain("C".repeat(10));
+    expect(result[1]).toBe(c10);
+    expect(result[1].chunkIndexes).toBeUndefined();
+  });
+
+  test("a neighbour with only a tiny sliver of space stays separate instead of merging a fragment", () => {
+    const ov1 = "X".repeat(150);
+    const ov2 = "Y".repeat(150);
+    const c10 = hit("s.md", 10, "C".repeat(850) + ov1, 0.7);
+    const c11 = hit("s.md", 11, ov1 + "M".repeat(690) + ov2, 0.8);
+    const c12 = hit("s.md", 12, ov2 + "T".repeat(850), 0.95);
+    const result = mergeAdjacentHits([c12, c11, c10]);
+    expect(result).toHaveLength(2);
+    expect(result[0].chunkIndexes).toEqual([11, 12]);
+    expect(result[0].deliveredChunkIndexes).toEqual([11, 12]);
+    expect(result[0].content).toBe(c11.content.slice(0, -150) + c12.content);
+    expect(result[0].content).not.toContain("C");
+    expect(result[1]).toBe(c10);
+  });
+
+  test("a contained middle chunk cannot make a left neighbour claim the anchor's overlap as its own text", () => {
+    const mid = "M".repeat(40);
+    const anchor = hit("s.md", 3, "B".repeat(50) + mid + "A".repeat(800), 0.95);
+    const contained = hit("s.md", 2, mid, 0.5);
+    const left = hit("s.md", 1, "X".repeat(300) + "B".repeat(50) + mid, 0.7);
+    const result = mergeAdjacentHits([anchor, contained, left], { maxChars: 900 });
+    expect(result[0].chunkIndexes).toEqual([2, 3]);
+    expect(result[0].content).not.toContain("X");
+    expect(result[1]).toBe(left);
+  });
+
+  test("an oversized anchor is never displaced and keeps the unmerged neighbour separate", () => {
+    const prev = { ...hit("s.md", 11, "P".repeat(1000)), score: null, sources: ["edge", "PREV"] };
+    const huge = hit("s.md", 12, "H".repeat(2000), 0.9);
+    const result = mergeAdjacentHits([huge, prev]);
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(huge);
+    expect(result[1]).toBe(prev);
+  });
+
+  test("a supplied relevance function selects the anchor even when raw score disagrees", () => {
+    const c11 = hit("s.md", 11, "P".repeat(1000), 0.9);
+    const c12 = hit("s.md", 12, "T".repeat(1000), 0.7);
+    const ranks = new Map([[c12, 0], [c11, -1]]);
+    const result = mergeAdjacentHits([c12, c11], { relevance: (r) => ranks.get(r) ?? -9 });
+    expect(result).toHaveLength(1);
+    expect(result[0].content).toContain(c12.content);
+    expect(result[0].content).toEndWith("T".repeat(1000));
+  });
+
+  test("trimming and sliceSafe keep UTF-16 surrogate pairs intact at all boundaries", () => {
+    const prev = { ...hit("s.md", 11, "💬".repeat(500)), score: null, sources: ["edge", "PREV"] };
+    const anchor = hit("s.md", 12, "A".repeat(1000), 0.9);
+    const next = { ...hit("s.md", 13, "🔥".repeat(500)), score: null, sources: ["edge", "NEXT"] };
+    const result = mergeAdjacentHits([anchor, prev, next], { maxChars: 1499 });
+    expect(result).toHaveLength(1);
+    for (const text of [result[0].content, sliceSafe("a".repeat(999) + "💬tail", SINGLE_MAX_CHARS)]) {
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const low = text.charCodeAt(i + 1);
+          expect(low >= 0xdc00 && low <= 0xdfff).toBe(true);
+          i++;
+        } else {
+          expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+        }
+      }
+    }
+    expect(sliceSafe("a".repeat(999) + "💬tail", SINGLE_MAX_CHARS)).toBe("a".repeat(999));
   });
 
   test("unscored neighbours retain references and the scored anchor wins", () => {
@@ -162,9 +302,9 @@ async function runStub(options: { enabled?: string; expandNeighbor?: boolean; lo
       const body = await req.json();
       calls.push({ path, body });
       if (path === "/search") return Response.json({ results: options.long ? [
-        hit("Long.md", 0, "a".repeat(600) + shared, 0.9),
-        hit("Long.md", 1, shared + "b".repeat(600), 0.8),
-        hit("Single.md", 0, "s".repeat(600), 0.7),
+        hit("Long.md", 0, "a".repeat(1100) + shared, 0.9),
+        hit("Long.md", 1, shared + "b".repeat(1100), 0.8),
+        hit("Single.md", 0, "s".repeat(1200), 0.7),
       ] : hits });
       if (path === "/expand") return Response.json({
         results: options.expandNeighbor && body.neighbors !== 0 ? [{ ...pair[1], edge: "NEXT", score: null }] : [],
@@ -240,7 +380,7 @@ describe("worker with a loopback RAG stub", () => {
   test("the off switch restores the exact original five-hit block and expansion inputs", async () => {
     const off = await runStub({ enabled: "0" });
     expect(off.stdout).toBe("## Chronicle (RAG)\n" + [...stubHits].sort((a, b) => b.score! - a.score!)
-      .map((r) => `[${r.filename}] (${Math.round(r.score! * 100)}% [bm25+rerank])\n${r.content.slice(0, 500)}`)
+      .map((r) => `[${r.filename}] (${Math.round(r.score! * 100)}% [bm25+rerank])\n${sliceSafe(r.content, SINGLE_MAX_CHARS)}`)
       .join("\n\n---\n\n") + "\n");
     expect(off.stdout.split(shared)).toHaveLength(3);
     expect(off.calls[1].body.anchors).toEqual([pair[0], pair[1], stubHits[2]].map(({ filename, chunkIndex }) => ({ filename, chunkIndex })));
@@ -263,12 +403,12 @@ describe("worker with a loopback RAG stub", () => {
     expect(merged).toContain("Warning for 13");
   });
 
-  test("merged excerpts render up to 900 characters while singles stay at 500", async () => {
+  test("merged excerpts render up to MERGED_MAX_CHARS while singles stay at SINGLE_MAX_CHARS", async () => {
     const { stdout } = await runStub({ long: true });
     expect(stdout).toContain("[Long.md#0–1]");
     const mergedText = stdout.split("\n\n---\n\n")[0].split("\n").slice(2).join("\n");
-    expect(mergedText).toHaveLength(900);
-    expect(stdout).toContain("s".repeat(500));
-    expect(stdout).not.toContain("s".repeat(501));
+    expect(mergedText).toHaveLength(MERGED_MAX_CHARS);
+    expect(stdout).toContain("s".repeat(SINGLE_MAX_CHARS));
+    expect(stdout).not.toContain("s".repeat(SINGLE_MAX_CHARS + 1));
   });
 });

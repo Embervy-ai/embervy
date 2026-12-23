@@ -89,6 +89,23 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
   });
 }
 
+for (const mode of ["vector", "hybrid"]) {
+  test(`${mode} find keeps a clearly better old match ahead of a fresh weak one`, async () => {
+    const f = fixture();
+    try {
+      f.seed(1); f.seed(2);
+      f.db.exec("UPDATE events_hot SET ts = datetime('now', '-240 days') WHERE id = 1; UPDATE events_hot SET ts = datetime('now') WHERE id = 2");
+      const scores = (old: number, fresh: number) => { f.env.VECTORS.query = async () => ({ matches: [{ id: "event-1", score: old }, { id: "event-2", score: fresh }] }); };
+      const order = async () => data(await f.tool("find", { query: "private needle", mode, touch: false })).events.map((r: any) => r.id);
+      scores(0.75, 0.55);
+      expect(await order()).toEqual([1, 2]);
+      // Between near-equal matches the newer one still comes first.
+      scores(0.6, 0.58);
+      expect(await order()).toEqual([2, 1]);
+    } finally { f.db.close(); }
+  });
+}
+
 for (const mode of ["keyword", "vector", "hybrid"]) {
   for (const tag of ["canon", "canon:fact"]) {
     test(`${mode} find preserves ${tag} relevance regardless of age`, async () => {
@@ -96,7 +113,7 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
       try {
         f.seed(1); f.seed(2);
         f.db.exec(`UPDATE events_hot SET entity_name = 'subject', ts = datetime('now', '-1 day');
-          UPDATE events_hot SET ts = datetime('now', '-44 days') WHERE id = 1;`);
+          UPDATE events_hot SET ts = datetime('now', '-400 days') WHERE id = 1;`);
         f.env.VECTORS.query = async () => ({ matches: [
           { id: 'event-1', score: 0.9 }, { id: 'event-2', score: 0.85 },
         ] });
@@ -130,7 +147,7 @@ test("keyword tags and filters preserve the better matching resting result", asy
     for (const id of [1, 2, 3]) f.seed(id);
     f.db.exec(`UPDATE events_hot SET tags = '["unique-tag"]', content = 'unrelated content';
       UPDATE events_hot SET entity_name = 'target', resting_since = datetime('now') WHERE id = 1;
-      UPDATE events_hot SET entity_name = 'target', ts = datetime('now', '-60 days') WHERE id = 3;`);
+      UPDATE events_hot SET entity_name = 'target', ts = datetime('now', '-2000 days') WHERE id = 3;`);
     const hits = data(await f.tool("find", { query: "unique-tag", mode: "keyword", entity: "target", limit: 1, touch: false })).events;
     expect(hits.map((r: any) => r.id)).toEqual([1]);
   } finally { f.db.close(); }

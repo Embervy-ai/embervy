@@ -75,3 +75,18 @@ test("enrichArchiveHeader falls back to original markdown when tmpdir is unavail
     else process.env.TMPDIR = prevTmp;
   }
 });
+
+test("a provider that never answers does not hold the cut", () => {
+  const bin = mkdtempSync(join(dir, "bin-")), file = join(bin, "session.md");
+  const original = "# [Input] [DATE: 2026-12-22]\n\nSESSION=1\nTHEMES=—\nSUMMARY=—\nEMOTIONAL_ARC=—\nKEY_MOMENTS=—\nDYNAMIC=—\n---\nTranscript\n";
+  writeFileSync(file, original);
+  writeFileSync(join(bin, "claude"), '#!/bin/bash\n[ "$1" = --help ] && { echo --agents; exit 0; }\nexec sleep 30\n', { mode: 0o755 });
+  // Same tool, shorter patience.
+  writeFileSync(join(bin, "timeout"), '#!/bin/bash\nshift\nexec /usr/bin/timeout 1 "$@"\n', { mode: 0o755 });
+  const started = Date.now();
+  const run = Bun.spawnSync(["bash", join(import.meta.dir, "../Claude/scripts/enrich-header.sh"), file], {
+    env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin, EMBERVY_HOME: join(import.meta.dir, "..") }, stdout: "ignore", stderr: "ignore", timeout: 15_000 });
+  expect(run.exitCode).not.toBe(0);
+  expect(Date.now() - started).toBeLessThan(12_000);
+  expect(readFileSync(file, "utf8")).toBe(original);
+}, 20_000);

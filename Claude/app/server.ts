@@ -1016,6 +1016,13 @@ app.use("*", async (c, publicNext) => {
     }
   };
 
+  // SameSite=Strict still sends the cookie from sibling subdomains.
+  if (!["GET", "HEAD"].includes(c.req.method) && readSessionCookie(c.req.header("cookie") || "")
+      && !websocketOriginAllowed(c.req.raw, calendarConfig.publicUrl)) {
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ error: "Forbidden origin" }, 403);
+  }
+
   // House appearance requires the same human cookie as private settings, including locally.
   if (path === "/api/house-look" || path.startsWith("/api/house-look/")) {
     c.header("Cache-Control", "private, no-store");
@@ -3331,7 +3338,7 @@ app.post("/api/brain/command", async (c) => {
   let picked = brainMenuCommand(body);
   if (!picked) return c.json({ error: S("brainMenu.error.invalid") }, 400);
   if (canCut) {
-    if (picked.action !== "restart") return c.json({ error: S("brainMenu.error.invalid") }, 400);
+    if (picked.action !== "restart" || picked.move) return c.json({ error: S("brainMenu.error.invalid") }, 400);
     try {
       await requestClaudeCodeCut();
       announceCut();
@@ -3341,7 +3348,7 @@ app.post("/api/brain/command", async (c) => {
       return c.json({ error: "The cut could not be requested." }, 500);
     }
   }
-  if (picked.action === "switch" && !picked.move) {
+  if ((picked.action === "switch" && !picked.move) || (picked.action === "restart" && picked.move)) {
     // The request body is not a source of truth for the running head or its catalog.
     let menu: ReturnType<typeof shapeBrainHeads> = null;
     let reason = "";
@@ -3362,6 +3369,10 @@ app.post("/api/brain/command", async (c) => {
     } catch (err) {
       const timeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
       reason = timeout ? "timeout" : err instanceof SyntaxError ? "unreadable response" : "unreachable";
+    }
+    if (picked.action === "restart" && picked.move && !menu) {
+      process.stderr.write(`embervy-app: brain menu: /heads ${reason}; refusing unverified restart-onto\n`);
+      return c.json({ error: S("brainMenu.error.unreachable") }, 502);
     }
     if (reason) process.stderr.write(`embervy-app: brain menu: /heads ${reason}; sending unchanged command\n`);
     if (menu) {

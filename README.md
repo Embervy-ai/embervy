@@ -15,6 +15,10 @@ or view? Give the agent the task and it builds it straight into its own house
 under your review. (On the
 Claude Code path, the Claude sign-in stays for the app channel.)
 
+<img src="docs/media/app.gif" width="300" alt="The app on a phone: self-update from GitHub, live terminal, approval card before deleting files, live model switch from Gemini to Claude, and Wake, nightly dream and verbatim bridge intact">
+
+*Recorded on Wren, running inside an Embervy Sandbox as an unprivileged Linux user — no root access ([sandbox verification report](docs/sandbox-verification-2026-12-05.md)). More recordings play on [embervy.ai](https://embervy.ai).*
+
 ## What makes it different
 
 - **Nothing is summarised away, without burning unnecessary tokens.** Every
@@ -67,10 +71,6 @@ The house thinks with the person's own AI plan. On Claude, the head is Anthropic
 Every house comes with its own app. It runs on your server, opens in the
 browser on your phone and on your desktop, and installs to the home screen
 from your own address. There is no app store and no account with us.
-
-<img src="docs/media/app.gif" width="300" alt="The app on a phone: self-update from GitHub, live terminal, approval card before deleting files, live model switch from Gemini to Claude, and Wake, nightly dream and verbatim bridge intact">
-
-More recordings of memory, voice, browser, and the house doctor play on [embervy.ai](https://embervy.ai).
 
 - **Chat and voice.** Type or speak. Voice replies use ElevenLabs or
   Gemini.

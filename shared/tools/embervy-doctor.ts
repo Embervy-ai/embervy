@@ -141,7 +141,7 @@ async function httpJson(url: string, init: RequestInit = {}, timeoutMs = 10_000,
   try {
     const res = await fetch(url, { ...init, signal: ctrl.signal });
     if (!readErrorBody && res.status !== 200) {
-      // Nightly health needs only the status, never a remote error body's text.
+      // Status-only failures need not wait for or parse a remote error page.
       void res.body?.cancel().catch(() => {});
       return { status: res.status, body: null };
     }
@@ -152,6 +152,20 @@ async function httpJson(url: string, init: RequestInit = {}, timeoutMs = 10_000,
   } finally {
     clearTimeout(t);
   }
+}
+
+// Only the four read-only core probes (including tools/list) can replay their requests.
+async function coreWorkerJson(url: string, init: RequestInit = {}) {
+  const request: RequestInit = { ...init, redirect: "manual" };
+  const first = await httpJson(url, request, 10_000, false).catch(() => null);
+  if (first && (first.status < 500 || first.status > 599)) return first;
+
+  const delay = Number(process.env.EMBERVY_DOCTOR_RETRY_DELAY_MS?.trim() || 800);
+  await Bun.sleep(Number.isInteger(delay) && delay >= 0 ? Math.min(delay, 2_000) : 800);
+
+  // Leave room under the 19 s startup deadline even if both attempts time out.
+  // Read the final error body for the archive's missing-secret diagnostic.
+  return httpJson(url, request, startup ? 5_000 : 10_000);
 }
 
 // Validate endpoint contracts so a proxy page or an error cannot prove service health.
@@ -308,7 +322,7 @@ async function checkMemoryUrl() {
       status: "SKIP", detail: "not checked — offline" });
   }
   try {
-    const r = await httpJson(`${EMBERVY_URL}/health`);
+    const r = await coreWorkerJson(`${EMBERVY_URL}/health`);
     if (r.status === 200 && memoryHealth(r.body)) {
       add({ id: "memory.url", group: "Core", label: "EMBERVY_URL reachable",
         status: "OK", detail: EMBERVY_URL });
@@ -340,7 +354,7 @@ async function checkMemoryKey() {
   if (!EMBERVY_URL) return add({ id: "memory.key", group: "Core", label: "EMBERVY_API_KEY valid",
     status: "SKIP", detail: "set, not checked — no URL" });
   try {
-    const r = await httpJson(`${EMBERVY_URL}/mcp`, {
+    const r = await coreWorkerJson(`${EMBERVY_URL}/mcp`, {
       method: "POST",
       headers: { "Authorization": `Bearer ${EMBERVY_API_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
@@ -371,7 +385,7 @@ async function checkRagUrl() {
       status: "SKIP", detail: "not checked — offline" });
   }
   try {
-    const r = await httpJson(`${RAG_URL}/`, {
+    const r = await coreWorkerJson(`${RAG_URL}/`, {
       headers: { "Authorization": `Bearer ${RAG_AUTH_TOKEN}` },
     });
     if (r.status === 200 && typeof r.body === "string" && r.body.startsWith(RAG_INDEX_HEAD)) {
@@ -407,7 +421,7 @@ async function checkRagToken() {
   if (!RAG_URL) return add({ id: "rag.token", group: "Core", label: "RAG_AUTH_TOKEN valid",
     status: "SKIP", detail: "set, not checked — no URL" });
   try {
-    const r = await httpJson(`${RAG_URL}/list`, {
+    const r = await coreWorkerJson(`${RAG_URL}/list`, {
       headers: { "Authorization": `Bearer ${RAG_AUTH_TOKEN}` },
     });
     if (r.status === 200 && ragFiles(r.body)) {

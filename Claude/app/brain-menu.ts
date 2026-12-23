@@ -215,12 +215,7 @@ export function brainSwitchCommand(head: unknown, model: unknown, move: unknown 
   const fullMove = move === true;
   const e = typeof effort === "string" ? effort.trim() : effort == null ? "" : null;
   if (e === null || (e && (!fullMove || !EFFORT_NAME.test(e)))) return null;
-  const catalog = heads?.heads.find((entry) => entry.name === h);
-  // Only server-fetched state may preserve the running window; explicit catalog windows stay authoritative.
-  if (!fullMove && heads?.current.head === h && heads.current.model.endsWith("[1m]") && catalog &&
-      !catalog.families.some((family) => family.models.some((entry) => entry.id.endsWith("[1m]"))) && !m.endsWith("[1m]")) {
-    m += "[1m]";
-  }
+  if (!fullMove) m = preserveRunningWindow(h, m, heads);
   if (!SAFE_MODEL_ID.test(m)) return null;
   return { head: h, model: m, move: fullMove, cmd: fullMove ? `/move ${h} ${m}${e ? ` effort=${e}` : ""}` : `/head ${h} ${m}` };
 }
@@ -235,6 +230,16 @@ export const BRAIN_RESTART_COMMAND = "/respawn";
 
 export type BrainMenuCommand = { action: "switch" | "effort" | "restart"; cmd: string; move?: boolean };
 
+function preserveRunningWindow(h: string, m: string, heads: BrainMenu | null): string {
+  const catalog = heads?.heads.find((entry) => entry.name === h);
+  // Only server-fetched state may preserve the running window; explicit catalog windows stay authoritative.
+  if (heads?.current.head === h && heads.current.model.endsWith("[1m]") && catalog &&
+      !catalog.families.some((family) => family.models.some((entry) => entry.id.endsWith("[1m]"))) && !m.endsWith("[1m]")) {
+    return `${m}[1m]`;
+  }
+  return m;
+}
+
 export function brainMenuCommand(body: unknown, heads: BrainMenu | null = null): BrainMenuCommand | null {
   if (!body || typeof body !== "object") return null;
   const b = body as Record<string, unknown>;
@@ -246,7 +251,18 @@ export function brainMenuCommand(body: unknown, heads: BrainMenu | null = null):
     const cmd = brainEffortCommand(b.level);
     return cmd ? { action: "effort", cmd } : null;
   }
-  if (b.action === "restart") return { action: "restart", cmd: BRAIN_RESTART_COMMAND };
+  if (b.action === "restart") {
+    if (b.head === undefined && b.model === undefined) return { action: "restart", cmd: BRAIN_RESTART_COMMAND };
+    if (typeof b.head !== "string" || typeof b.model !== "string" || b.effort !== undefined) return null;
+    const h = b.head.trim().toLowerCase();
+    let m = b.model.trim();
+    if (!SAFE_HEAD_NAME.test(h) || !SAFE_MODEL_ID.test(m)) return null;
+    // A restart with model choice is strictly same-head; cross-head changes belong to "switch".
+    if (heads && heads.current.head !== h) return null;
+    m = preserveRunningWindow(h, m, heads);
+    if (!SAFE_MODEL_ID.test(m)) return null;
+    return { action: "restart", cmd: `/move ${h} ${m}`, move: true };
+  }
   return null;
 }
 

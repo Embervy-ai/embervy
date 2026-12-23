@@ -17,6 +17,7 @@ type Options = {
   transcribe?: () => Response; // the server's answer
   look?: Record<string, unknown>;
   whisperOff?: boolean;
+  sending?: boolean;           // another message is still on its way
 };
 
 function harness(o: Options = {}) {
@@ -73,9 +74,9 @@ function harness(o: Options = {}) {
   const sendMessage = () => { sent.push(inputEl.value); };
   const body = `${SECTION}; return {};`;
   new Function(
-    "window", "navigator", "localStorage", "sessionStorage", "fetch", "micBtn", "inputEl", "sendMessage", "DRAFT_KEY", "I18N", "MediaRecorder", "console",
+    "window", "navigator", "localStorage", "sessionStorage", "fetch", "micBtn", "inputEl", "sendMessage", "DRAFT_KEY", "I18N", "MediaRecorder", "console", "messageSending",
     body,
-  )(window, navigator, localStorage, sessionStorage, fetch, micBtn, inputEl, sendMessage, "draft", { language: "en" }, FakeRecorder, { warn() {}, error() {}, log() {} });
+  )(window, navigator, localStorage, sessionStorage, fetch, micBtn, inputEl, sendMessage, "draft", { language: "en" }, FakeRecorder, { warn() {}, error() {}, log() {} }, !!o.sending);
   const click = async () => { clickHandler!({ preventDefault() {} }); await flush(); };
   return {
     sent, fetches, session, classes, micBtn, inputEl, click,
@@ -100,6 +101,26 @@ describe("voice input", () => {
     expect(h.fetches[0]!.init.headers["Content-Type"]).toBe("audio/webm");
     expect(h.sent).toEqual(["Whisper heard this."]);
     expect(h.classes.has("transcribing")).toBe(false);
+  });
+
+  test("dictation continues typed text, with Whisper and with the browser alone", async () => {
+    for (const options of [{}, { recorder: false }]) {
+      const h = harness(options);
+      h.inputEl.value = "Dear Mina, ";
+      await h.click();
+      h.recognition().say("see you");
+      expect(h.inputEl.value).toBe("Dear Mina, see you");
+      await h.click();
+      expect(h.sent).toEqual([options.recorder === false ? "Dear Mina, see you" : "Dear Mina, Whisper heard this."]);
+    }
+  });
+
+  test("a dictation beside a message on its way stays in the field and leaves that message out", async () => {
+    const h = harness({ sending: true });
+    h.inputEl.value = "first message";
+    await h.click();
+    await h.click();
+    expect(h.inputEl.value).toBe("Whisper heard this.");
   });
 
   test("a late browser result does not overwrite Whisper's text", async () => {

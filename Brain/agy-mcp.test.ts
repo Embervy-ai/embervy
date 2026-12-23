@@ -11,8 +11,8 @@ test("agy proxy reuses Brain web tools without Claude effort enums or approval c
   expect(tools.some(tool => tool.name === "approve")).toBe(false);
   expect((tools.find(tool => tool.name === "effort")!.inputSchema as any).properties.level).toEqual({ type: "string" });
 });
-import { AgyPipe } from "./agy-pipe";
-import { createHeadPipe } from "./brain";
+import { AgyPipe, parseAgyLazyMcp } from "./agy-pipe";
+import { createHeadPipe, readPipeProfile } from "./brain";
 import { resolveHead } from "./heads";
 
 for (const [command, env, reason] of [
@@ -33,7 +33,7 @@ test("MCP translates object environment and logs non-stdio omissions", () => {
   expect(translateAgyMcpConfig({ mcpServers: {
     app: { command: "bun", args: ["server.ts"], env: { TOKEN: "secret", EMPTY: "" } },
     remote: { type: "http", url: "https://unused.invalid" },
-  } }, e => logs.push(e))).toEqual([{ name: "app", command: "bun", args: ["server.ts"], env: [{ name: "TOKEN", value: "secret" }, { name: "EMPTY", value: "" }] }]);
+  } }, e => logs.push(e), {})).toEqual([{ name: "app", command: "bun", args: ["server.ts"], env: [{ name: "TOKEN", value: "secret" }, { name: "EMPTY", value: "" }] }]);
   expect(logs).toEqual([{ type: "agy_mcp_skipped", server: "remote", reason: "http_needs_relay" }]);
 });
 
@@ -132,6 +132,78 @@ test("createHeadPipe forwards AGY_CLI_AUTO_COMPACT_OVERRIDE into the agy child p
     await pipe.start().catch(() => {});
     await pipe.stop(0).catch(() => {});
     expect(readFileSync(out, "utf8")).toBe("950K");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("parseAgyLazyMcp trims comma lists and readPipeProfile tracks BRAIN_AGY_LAZY_MCP", () => {
+  expect([...parseAgyLazyMcp(undefined)]).toEqual([]);
+  expect([...parseAgyLazyMcp(" browser , , playwright,browser ")]).toEqual(["browser", "playwright"]);
+  const agyHead = resolveHead("agy", { BRAIN_AGY_BIN: "/bin/true" });
+  const a = readPipeProfile({ BRAIN_AGY_LAZY_MCP: "" }, agyHead);
+  const b = readPipeProfile({ BRAIN_AGY_LAZY_MCP: "browser" }, agyHead);
+  expect(a.stamps.BRAIN_AGY_LAZY_MCP).not.toBe(b.stamps.BRAIN_AGY_LAZY_MCP);
+});
+
+test("AgyPipe filters lazyMcpServers out of session/new eagerMcpServers while keeping mcpServers intact", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-lazy-mcp-"));
+  const capture = join(dir, "session-new.json");
+  const fake = join(dir, "fake-acp.ts");
+  writeFileSync(fake, [
+    'import { writeFileSync } from "node:fs";',
+    'let buf = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", chunk => {',
+    '  buf += chunk;',
+    '  for (let i = buf.indexOf("\\n"); i >= 0; i = buf.indexOf("\\n")) {',
+    '    const line = buf.slice(0, i).trim();',
+    '    buf = buf.slice(i + 1);',
+    '    if (!line) continue;',
+    '    const msg = JSON.parse(line);',
+    '    if (msg.method === "initialize") {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.5.17" } } }) + "\\n");',
+    '    } else if (msg.method === "session/new") {',
+    `      writeFileSync(${JSON.stringify(capture)}, JSON.stringify(msg.params));`,
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1", configOptions: [] } }) + "\\n");',
+    '    } else if (msg.method === "session/set_config_option") {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } }) + "\\n");',
+    '    }',
+    '  }',
+    '});',
+  ].join("\n"), { mode: 0o700 });
+  const servers = [
+    { name: "memory", command: "/bin/true", args: [] },
+    { name: "browser", command: "/bin/true", args: [] },
+    { name: "app", command: "/bin/true", args: [] },
+  ];
+  try {
+    // 1. Default: all servers eager
+    const p1 = new AgyPipe({ cwd: dir, binary: [process.execPath, fake], systemPrompt: "sys", mcpServers: servers });
+    await p1.start();
+    await p1.stop(0);
+    const req1 = JSON.parse(readFileSync(capture, "utf8"));
+    expect(req1.mcpServers.map((s: any) => s.name)).toEqual(["memory", "browser", "app"]);
+    expect(req1._meta.antigravity.eagerMcpServers).toEqual(["memory", "browser", "app"]);
+
+    // 2. One server lazy: stays in mcpServers, omitted from eagerMcpServers
+    const logs: any[] = [];
+    const p2 = new AgyPipe({ cwd: dir, binary: [process.execPath, fake], systemPrompt: "sys", mcpServers: servers, lazyMcpServers: parseAgyLazyMcp("browser,typo"), logEvent: e => logs.push(e) });
+    await p2.start();
+    await p2.stop(0);
+    const req2 = JSON.parse(readFileSync(capture, "utf8"));
+    expect(req2.mcpServers.map((s: any) => s.name)).toEqual(["memory", "browser", "app"]);
+    expect(req2._meta.antigravity.eagerMcpServers).toEqual(["memory", "app"]);
+    expect(logs.find(e => e.type === "agy_mcp_servers")).toEqual({ type: "agy_mcp_servers", eager: ["memory", "app"], lazy: ["browser"], unmatched: ["typo"] });
+
+    // 3. All servers lazy: eagerMcpServers omitted completely
+    const p3 = new AgyPipe({ cwd: dir, binary: [process.execPath, fake], systemPrompt: "sys", mcpServers: servers, lazyMcpServers: parseAgyLazyMcp("memory,browser,app") });
+    await p3.start();
+    await p3.stop(0);
+    const req3 = JSON.parse(readFileSync(capture, "utf8"));
+    expect(req3.mcpServers.map((s: any) => s.name)).toEqual(["memory", "browser", "app"]);
+    expect(req3._meta.antigravity.eagerMcpServers).toBeUndefined();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
