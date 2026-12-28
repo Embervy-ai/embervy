@@ -1,5 +1,9 @@
 # Embervy
 
+[<img src="docs/media/benchmarks.png" width="100%" alt="Agent memory benchmarks, December 2026. #1: 89.6% on BEAM-10M. #1 blind: 74.2% on BEAM-10M. #1 untuned: 96.8% on LongMemEval-S.">](https://github.com/Embervy-ai/embervy-benchmarks)
+
+*Measured on 1.0.18, the version you can install. [All results, answers and code](https://github.com/Embervy-ai/embervy-benchmarks)*
+
 > Your own 24/7 agent runtime on your own Linux server: five live-tested frontier providers (plus an OpenAI-compatible API head), zero-compaction verbatim memory built for years, and an open phone app the agent can rebuild itself.
 
 Most agents today are either locked inside a company's hosted app with one
@@ -221,7 +225,7 @@ memory core; only the binding layer differs.
 | Embervy Quickstart | **€109 once, tax included**: the guided installer, the add-on packages and build guides, one year of feature updates. Built your house yourself? The Quickstart works for it too: the add-ons, build guides and update years, without reinstalling |
 | Security updates | included, for at least five years from purchase |
 | Further update years | €29 per year, tax included, optional. Without it, the house keeps running |
-| Commercial use, one house inside a company | **€149 per house per month or €1,490 per year**, taxes as shown at checkout. One license covers one installation with one agent (single-user architecture). Included: the commercial license, all updates and add-ons while it runs, and help by mail with setting up and with faults in Embervy, answered within three working days. Monthly plans end at the end of any month. Evaluating this repository's code inside a company (one house, up to 30 days, excluding Quickstart/add-ons) needs no commercial license (`LICENSE`). If development ever ends (announced publicly or 12 months without a release), commercial licenses active and paid at that moment stay valid for good for those licensed houses and versions released up to that point (`LICENSE`, section 2). Running a house sends no house data to Embervy — everything stays on your server and your own accounts; only billing and whatever you choose to send to support by email reaches us (see our legal notice on embervy.ai). We take on ten business houses this year; parts of Embervy in your own product, a hosted service or more than ten houses by separate agreement |
+| Commercial use, one house inside a company | **€149 per house per month or €1,490 per year**, taxes as shown at checkout. One license covers one installation with one agent (single-user architecture). Included: the commercial license, all updates and add-ons while it runs, and help by mail with setting up and with faults in Embervy, answered within three working days. Monthly plans end at the end of any month. Evaluating this repository's code inside a company (one house, up to 30 days, excluding Quickstart/add-ons) needs no commercial license (`LICENSE`). If development ever ends (announced publicly or 12 months without a release), commercial licenses active and paid at that moment stay valid for good for those licensed houses and versions released up to that point (`LICENSE`, section 2). Running a house sends no house data to Embervy — everything stays on your server and your own accounts; only billing and whatever you choose to send to support by email reaches us (see our legal notice on embervy.ai). We take on ten business houses at a time; parts of Embervy in your own product, a hosted service or more than ten houses by separate agreement |
 | Your server (Hetzner) | about €7 per month |
 | A domain | about €10 per year |
 | Cloudflare | the free plan suits a fresh start; with a large chat history to import, plan on Workers Paid ($5 per month) |
@@ -234,8 +238,8 @@ memory core; only the binding layer differs.
 Windows and Linux (macOS later) does everything below for you, without a
 terminal. It walks you through it in a browser: pick a subscription, rent
 the server, sign in with Cloudflare, import your chat history, choose your
-app password, wake your agent. Allow about an hour, most of it spent
-creating your accounts, with short videos for the tricky screens.
+app password, wake your agent. Allow about an hour, for creating your
+accounts and letting the installer build, with short videos for the tricky screens.
 
 Only this setup app is waiting for macOS. Your agent's house runs on the
 server, and you open it in a browser on any device, Mac and iPhone included;
@@ -251,15 +255,16 @@ It comes from [embervy.ai](https://embervy.ai) with:
   times that give the agent room for a thought of its own and the chance
   to write first; **Ears**, hearing voice messages (tone, laughter,
   breathing, not just the words); **Shared Room**, a group table for
-  several people and agents; and **the builder**, a second Brain on
+  several people and agents; **the builder**, a second Brain on
   another model that writes the code and tests the agent hands it
-  *(Resident mode only)*;
+  *(Resident mode only)*; and **Encrypted backups**, nightly encrypted
+  snapshots of house, memory and chronicle to storage you choose, with
+  restore checks;
 - four build guides the agent follows to build a feature into its own
   house: sharing a location, watching videos, subscription balances, and
   the quick cut that brings a Brain back within seconds.
 
-Next comes a weekly backup. The installer, the add-ons and the build
-guides are for customers and not part of this repository.
+The installer, the add-ons and the build guides are for customers and not part of this repository.
 
 **The manual way:**
 
