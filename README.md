@@ -1,6 +1,6 @@
 # Embervy
 
-[<img src="docs/media/benchmarks.png" width="100%" alt="Agent memory benchmarks, December 2026. #1: 89.6% on BEAM-10M. #1 blind: 74.2% on BEAM-10M. #1 untuned: 96.8% on LongMemEval-S.">](https://github.com/Embervy-ai/embervy-benchmarks)
+[<img src="docs/media/benchmarks.png" width="100%" alt="Agent memory benchmarks, December 2026. #1: 89.6% on BEAM-10M. #1 blind: 74.2% on BEAM-10M. #1 untuned: 96.8% on LongMemEval-S. #1: with published benchmark prompts. Blind and untuned: among systems that publish every answer.">](https://github.com/Embervy-ai/embervy-benchmarks)
 
 *Measured on 1.0.18, the version you can install. [All results, answers and code](https://github.com/Embervy-ai/embervy-benchmarks)*
 
