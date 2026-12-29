@@ -140,20 +140,28 @@ test("a successful response without words keeps the empty-audio fallback", async
   expect(h.calls).toHaveLength(1);
 });
 test("unheard voice storage says so, and still passes on the device transcript when there is one", async () => {
-  const body = source.slice(source.indexOf("async function storeAndHearVoice("), source.indexOf('// Public: no login', source.indexOf("async function storeAndHearVoice(")));
+  const shared = source.slice(source.indexOf("/** One place in the order of voice messages"), source.indexOf("// Confirmed recordings left behind"));
+  const body = shared + source.slice(source.indexOf("async function storeAndHearVoice("), source.indexOf('// Public: no login', source.indexOf("async function storeAndHearVoice(")));
   const code = new Bun.Transpiler({ loader: "ts" }).transformSync(body);
   const rows: any[] = [];
   const h = harness([503]);
   const strings = JSON.parse(readFileSync(`${import.meta.dir}/strings/en.json`, "utf8"));
-  const store = new Function("hearVoice", "appendFileSync", "Bun", "S", `
-    const generateId = () => 'voice-id', IMAGES_DIR = 'images', INBOX = 'inbox';
-    const join = (...parts) => parts.join('/'), writeFileSync = () => {}, existsSync = () => false;
-    ${code}; return storeAndHearVoice;
-  `)(h.hear, (_path: string, row: string) => rows.push(JSON.parse(row)), { spawn: () => ({ exited: Promise.resolve(0) }) }, (key: string) => strings[key]);
+  const { store, flush } = new Function("hearVoice", "appendInbox", "Bun", "S", `
+    const generateId = () => 'voice-id', IMAGES_DIR = 'images';
+    const join = (...parts) => parts.join('/'), writeFileSync = () => {}, existsSync = () => false, unlinkSync = () => {}, statSync = () => ({ size: 0 });
+    const writeVoicePending = () => {}, clearVoicePending = () => {};
+    const voiceHearingActive = new Set(), process = { env: {} };
+    let voiceSlotsOpen = 0;
+    let seq = 0; const nextVoiceSequence = () => ++seq;
+    const appendInboxUntilStored = async (entry) => appendInbox(entry);
+    let voiceDeliverChain = Promise.resolve();
+    ${code}; return { store: storeAndHearVoice, flush: () => voiceDeliverChain };
+  `)(h.hear, (entry: any) => rows.push(entry), { spawn: () => ({ kill() {}, exited: Promise.resolve(0) }) }, (key: string) => strings[key]);
   const form = new FormData();
   form.set("duration", "4");
   await store(new File(["audio"], "voice.ogg", { type: "audio/ogg" }), "browser guess", form, "recording-id");
   await store(new File(["audio"], "voice.ogg", { type: "audio/ogg" }), "", form, "recording-id");
+  await flush();
   expect(rows).toHaveLength(2);
   expect(rows[0].text).toBe("[Voice message, not heard; the device transcribed it as follows]\nbrowser guess");
   expect(rows[1].text).toBe(unavailable);

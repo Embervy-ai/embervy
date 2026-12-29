@@ -161,10 +161,12 @@
   "activity.agentWorking": "Your agent is working …",
 
   "chat.sendFailed": "Message not confirmed. Sending it again won't make it arrive twice.",
+  "chat.wrongAddress": "Not sent: this page is open under an address the house does not know as its own. Open the app at its usual address, or ask your agent to compare that address with EMBERVY_APP_URL.",
 
   "files.saveFailed": "The file could not be fetched or saved. Please try again.",
   "voice.hearingUnavailable": "[Voice message, not heard: ask the person to repeat it or to write it.]",
   "voice.unheardTranscript": "[Voice message, not heard; the device transcribed it as follows]",
+  "voice.deliveredAfterRestart": "[Voice message, delivered without hearing after a restart]",
 
   "notes.title": "Notes",
   "notes.save": "Save / Share",
@@ -519,6 +521,7 @@
   "approval.error": "Decision could not be saved. Please retry.",
   "claudeAuth.kept": "Your agent is here; only its Claude sign-in has expired. Your message is kept and goes through once you sign in again.",
   "claudeAuth.resend": "Your agent is here; only its Claude sign-in has expired. Sign in again, then send your message once more.",
+  "claudeAuth.ending": "Your agent's Claude sign-in ends on {date}. Sign in again before then, and nothing is interrupted.",
   "claudeAuth.again": "Sign in again",
   "claudeAuth.open": "Open Claude sign-in",
   "claudeAuth.done": "Claude sign-in completed.",

@@ -413,7 +413,7 @@ test("legacy D1 bodies survive search and restore on an old schema", async () =>
   try {
     for (const col of ["resting_since", "superseded_by", "similar_to", "similarity_checked_at"]) f.db.exec(`ALTER TABLE events_hot DROP COLUMN ${col}`);
     f.db.exec(`INSERT INTO events_archive (id, ts, kind, content, archived_at) VALUES (1, datetime('now'), 'observation', 'legacy full body', NULL)`);
-    const hits = data(await f.tool("find", { query: "legacy", mode: "keyword", include_archive: true, touch: false }));
+    const hits = data(await f.tool("find", { query: "legacy", mode: "keyword", include_archive: true, touch: false, include_json: true }));
     expect(hits.archive_hits[0].content).toBe("legacy full body");
     expect(hits.archive_hits[0].content_truncated).toBeUndefined();
     expect(await restoreArchive(f.env)).toMatchObject({ restored: 1, incomplete: 0 });
@@ -544,7 +544,7 @@ test("archive search bounds object reads and marks summaries as truncated", asyn
   const f = fixture();
   try {
     for (let id = 1; id <= 8; id++) archived(f, id);
-    const result = data(await f.tool("find", { query: "summary", mode: "keyword", include_archive: true, touch: false }));
+    const result = data(await f.tool("find", { query: "summary", mode: "keyword", include_archive: true, touch: false, include_json: true }));
     expect(f.calls.r2).toBe(5);
     expect(result.archive_hits.filter((r: any) => r.content_truncated)).toHaveLength(3);
     expect(result.archive_hits.every((r: any) => r.restore_incomplete === undefined)).toBe(true);

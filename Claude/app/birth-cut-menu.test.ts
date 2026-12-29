@@ -17,13 +17,14 @@ class Element {
   classList = { toggle() {}, add() {}, remove() {} };
   constructor(public id = "") {}
   append(...nodes: Element[]) { this.children.push(...nodes); }
-  replaceChildren() { this.children = []; }
+  replaceChildren(...nodes: any[]) { this.children = []; this.options = nodes; }
+  add(node: any, before: number) { this.options.splice(before, 0, node); }
   addEventListener(event: string, fn: Function) { this.listeners[event] = fn; }
   setAttribute() {}
   focus() {}
 }
 
-async function menu(brain = false) {
+async function menu(brain = false, model: Record<string, unknown> = { model: null }) {
   const ids = ["brain-menu-btn", "brain-menu-overlay", "brain-menu-body", "brain-menu-meta", "brain-menu-title", "brain-menu-close-btn", "model-toggle"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]));
   elements["model-toggle"].hidden = false;
@@ -35,7 +36,7 @@ async function menu(brain = false) {
     : { restartOnly: true, current: { headLabel: "Claude Code", modelLabel: "" }, heads: [], bridge: { mode: "turns", count: 40 } };
   const fetch = async (path: string, init: any = {}) => {
     calls.push({ path, ...(init.body ? { body: JSON.parse(init.body) } : {}) });
-    if (path === "/api/internal/model") return Response.json(brain ? { ok: true, substrate: "brain", switchable: false } : { ok: true, model: null });
+    if (path === "/api/internal/model") return Response.json(brain ? { ok: true, substrate: "brain", switchable: false } : { ok: true, ...model });
     if (path === "/api/brain/heads") {
       hiddenBeforeAnswer.push(elements["brain-menu-btn"].hidden);
       return Response.json(data);
@@ -47,7 +48,7 @@ async function menu(brain = false) {
   const end = source.indexOf("  const claudeAuthEl", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  const run = new Function("document", "window", "fetch", "t", "addMessage", `
+  const run = new Function("document", "window", "fetch", "t", "addMessage", "Option", `
     let claudeAuthEnabled = false;
     ${source.slice(start, end)}
     return { syncModel, bmRestart, loadBrainMenu, authEnabled: () => claudeAuthEnabled };
@@ -56,7 +57,7 @@ async function menu(brain = false) {
     getElementById: (id: string) => elements[id] ?? null,
     createElement: () => new Element(),
     addEventListener() {},
-  }, { confirm: () => true }, fetch, (key: string) => key, (...args: unknown[]) => bubbles.push(args));
+  }, { confirm: () => true }, fetch, (key: string) => key, (...args: unknown[]) => bubbles.push(args), class { constructor(public label: string, public value: string) {} });
   // syncModel starts during setup; await its model and capability requests.
   for (let i = 0; i < 20 && elements["brain-menu-btn"].hidden; i++) await Bun.sleep(1);
   return { controls, elements, calls, bubbles, hiddenBeforeAnswer };
@@ -80,6 +81,19 @@ describe("app restart menu", () => {
     await m.controls.bmRestart();
     expect(m.calls.filter(c => c.path === "/api/brain/command")).toEqual([{ path: "/api/brain/command", body: { action: "restart" } }]);
     expect(m.bubbles).toEqual([]);
+  });
+
+  test("the dropdown takes the program's list and never shows another model than the current one", async () => {
+    const models = [{ id: "claude-opus-9-1", label: "Opus 9.1" }, { id: "claude-sonnet-9-1", label: "Sonnet 9.1" }];
+    for (const [model, options] of [
+      ["claude-sonnet-9-1", ["claude-opus-9-1", "claude-sonnet-9-1"]],
+      ["opus-4.6-200k", ["opus-4.6-200k", "claude-opus-9-1", "claude-sonnet-9-1"]],
+      [null, ["", "claude-opus-9-1", "claude-sonnet-9-1"]],
+    ] as const) {
+      const toggle = (await menu(false, { model, models })).elements["model-toggle"] as any;
+      expect(toggle.options.map((o: any) => o.value)).toEqual([...options]);
+      expect(toggle.value).toBe(model ?? "");
+    }
   });
 
   test("Brain still hides the model dropdown and sends one restart command", async () => {

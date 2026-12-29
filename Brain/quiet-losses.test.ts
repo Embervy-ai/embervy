@@ -58,10 +58,11 @@ function house(name: string, extra: Record<string, string> = {}) {
   writeFileSync(join(dir, "system.md"), "Fixture.");
   writeFileSync(join(dir, "inbox.jsonl"), "");
   writeFileSync(join(dir, ".claude/.credentials.json"), JSON.stringify({ claudeAiOauth: { expiresAt: Date.now() + 9e8 } }));
-  const notices: string[] = [], archive = new Map<string, string>(), service = { up: true };
+  const notices: string[] = [], archive = new Map<string, string>(), service = { up: true, slow: 0 };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/api/internal/broadcast") { notices.push(((await request.json()) as { text: string }).text); return Response.json({ ok: true, delivered: 1 }); }
+    if (service.slow) await Bun.sleep(service.slow);
     if (path === "/list") return Response.json({ files: [...archive.keys()].map((file) => ({ name: file })) });
     if (path === "/upload") {
       if (!service.up) return new Response("down", { status: 503 });
@@ -112,6 +113,24 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   return {
     dir, notices, archive, service, events,
     say: (text: string, type = "text", source?: string) => appendFileSync(join(dir, "inbox.jsonl"), `${JSON.stringify({ id: `m${++sent}`, text, ts: new Date().toISOString(), type, source })}\n`),
+    /** Brain in a real terminal, the way a house runs it: a tmux server that ends with the machine. */
+    async startInTmux() {
+      const socket = join(dir, "tmux.sock"), pidFile = join(dir, "brain.pid"), launcher = join(dir, "launch.sh");
+      const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+      writeFileSync(launcher, `cd ${quote(dir)}\nenv -i ${Object.entries(env).map(([key, value]) => `${key}=${quote(value)}`).join(" ")} ${quote(process.execPath)} ${quote(join(import.meta.dir, "brain.ts"))}\n`);
+      const made = Bun.spawnSync(["tmux", "-S", socket, "new-session", "-d", "-x", "120", "-y", "40", `echo $$ > ${quote(pidFile)}; . ${quote(launcher)}`], { env: { PATH: env.PATH, HOME: dir, TERM: "xterm", LANG: "C.UTF-8" } });
+      if (made.exitCode !== 0) throw new Error(made.stderr.toString());
+      const server = Number(Bun.spawnSync(["tmux", "-S", socket, "display-message", "-p", "#{pid}"]).stdout.toString());
+      const pane = () => Number(readFileSync(pidFile, "utf8"));
+      const child = () => Number(readFileSync(`/proc/${pane()}/task/${pane()}/children`, "utf8").trim().split(/\s+/)[0]) || pane();
+      let pid = 0;
+      // Registered before anything can fail: a start that hangs must not leave a server behind.
+      stops.push(() => { for (const find of [() => pid || child(), pane, () => server]) try { process.kill(find(), "SIGKILL"); } catch { /* gone */ } });
+      lives++;
+      await until(`life ${lives}`, () => events("app_inbox_listening") >= lives);
+      pid = child();
+      return { pid, server, alive: () => existsSync(`/proc/${pid}`) };
+    },
     async start() {
       const brain = Bun.spawn([process.execPath, join(import.meta.dir, "brain.ts")], { cwd: dir, env, stdin: "pipe", stdout: "ignore", stderr: "ignore" });
       stops.push(() => brain.kill("SIGKILL"));
@@ -143,6 +162,40 @@ test("every message without an answer is named, not only the first", async () =>
   expect(h.notices).toHaveLength(3);
   brain.kill("SIGKILL"); await brain.exited;
 }, 40_000);
+
+for (const [how, signals] of [["the machine shuts down", true], ["only the terminal goes away", false]] as const) {
+  test(`the session reaches the archive under its own number when ${how}`, async () => {
+    const h = house(signals ? "shutdown" : "terminal-gone");
+    const brain = await h.startInTmux();
+    h.say("SHUTDOWN-WORD");
+    await until("turn", () => h.events("claude_pipe_turn_end") >= 1);
+    h.service.slow = 1500;
+    process.kill(brain.server, "SIGTERM");
+    if (signals) process.kill(brain.pid, "SIGTERM");
+    await until("end of the process", () => !brain.alive());
+    expect(h.events("shutdown")).toBe(1);
+    expect(h.events("terminal_failed")).toBe(1);
+    expect(h.events("session_archived")).toBe(1);
+    expect([...h.archive.keys()]).toHaveLength(1);
+    expect([...h.archive.keys()][0]).not.toMatch(/\.\d+(_part\d+)?\.md$/);
+    expect([...h.archive.values()][0]).toContain("SHUTDOWN-WORD");
+  }, 40_000);
+}
+
+test("no error of a lost terminal ends the process, whichever comes first", async () => {
+  const script = `import { openTerminal } from ${JSON.stringify(join(import.meta.dir, "terminal-loss.ts"))};
+    const heard = [];
+    openTerminal(process.stdin, process.stdout, process.stderr, (error) => heard.push(error));
+    const eio = () => Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    for (const stream of [process.stdin, process.stdout, process.stderr]) { stream.emit("error", eio()); await Bun.sleep(20); }
+    process.stderr.emit("error", Object.assign(new Error("ENOSPC: disk full"), { code: "ENOSPC" }));
+    await Bun.write(process.env.RESULT, JSON.stringify(heard));
+    process.exit(0);`;
+  const result = join(root, "terminal-errors.json");
+  const child = Bun.spawn([process.execPath, "-e", script], { env: { PATH: process.env.PATH!, HOME: root, RESULT: result }, stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+  expect(await child.exited).toBe(0);
+  expect(JSON.parse(readFileSync(result, "utf8"))).toEqual(["EIO: i/o error", "ENOSPC: disk full"]);
+}, 20_000);
 
 test("a refused /move leaves the session whole in the archive", async () => {
   const h = house("refused-move");

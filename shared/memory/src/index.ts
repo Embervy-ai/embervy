@@ -5,12 +5,30 @@
 
 import { contentRange, parseByteRange } from "./byte-range";
 import { boundedBody, invalidIntegerQuery } from "./request-input";
-import { isInvocationBudgetError, budgetedEnv, runDaemon, runMechanicalDecay, restoreArchive, archivePayload, CANON_SQL, ensureUsedColumns, daemonSettings, daemonFailureText } from "./daemon";
+import {
+  DEFAULT_BUDGET_NORMAL,
+  DEFAULT_BUDGET_TODO,
+  INNER_SPACE_KINDS,
+  type KeysetCursor,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+  escapeLike,
+  extractQueryTermsRaw,
+  fingerprintParts,
+  formatFindHit,
+  formatFullEvent,
+  isIsoDay,
+  likeTermVariants,
+  parseChunkRef,
+  safeEnd,
+} from "./find-format";
+import { listingNote, listingWords } from "./search-words";
+import { isInvocationBudgetError, budgetedEnv, runDaemon, runNight, runMechanicalDecay, restoreArchive, archivePayload, CANON_SQL, ensureUsedColumns, daemonSettings, daemonFailureText } from "./daemon";
 import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/legacy-names";
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.0.18";
+export const PRODUCT_VERSION = "1.1.0";
 
 
 export interface Env {
@@ -236,11 +254,13 @@ const TOOLS = [
   {
     name: "find",
     description:
-      "Search hot memory (events_hot) and optional archive. Hybrid (vector+keyword), score threshold 0.5, age lowers a score by at most 15% (time scale 21d, 365d with entity filter); canon tags are exempt from age weighting. [resting] marks a resting result, still available in full. Superseded hits follow their chain (found_via); very similar results collapse to the newest (similar_entries).",
+      "Search hot memory (events_hot) and optional archive, load full entries by ID, or enumerate chronologically. Hybrid (vector+keyword) uses a fair per-hit text budget (short hits in full; long todos/entries as query-focused excerpts + ID, no duplicate JSON by default). Use event_id/event_ids to load full untruncated entries on demand, or mode='enumerate' with from/to/entity/kind/query + cursor for complete chronological listing.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
+        query: { type: "string", description: "Search query (required for hybrid/vector/keyword; optional for enumerate; omitted for event_id/event_ids)." },
+        event_id: { type: "number", description: "Load full, untruncated content of a single event ID (checks hot memory and archive)." },
+        event_ids: { type: "array", items: { type: "number" }, description: "Load full, untruncated content of up to 10 event IDs." },
         kind: {
           oneOf: [
             { type: "string" },
@@ -250,32 +270,47 @@ const TOOLS = [
         entity: { type: "string" },
         resolved: { type: "boolean" },
         limit: { type: "number" },
-        mode: { type: "string", enum: ["vector", "keyword", "hybrid"] },
+        mode: { type: "string", enum: ["vector", "keyword", "hybrid", "enumerate"] },
+        from: { type: "string", description: "Optional start date YYYY-MM-DD (inclusive)." },
+        to: { type: "string", description: "Optional end date YYYY-MM-DD (inclusive)." },
+        order: { type: "string", enum: ["asc", "desc"], description: "Chronological order for mode='enumerate' (default asc)." },
+        cursor: { type: "string", description: "Pagination cursor returned by a previous mode='enumerate' call." },
         include_archive: { type: "boolean" },
         include_superseded: { type: "boolean", description: "Show replaced observations themselves, with superseded_by, instead of their chain ends." },
         collapse_similar: { type: "boolean", description: "Default true; false keeps very similar observations as separate results." },
+        include_json: { type: "boolean", description: "false (default): compact readable output without duplicate JSON payload. true: append raw JSON block for machine callers." },
         recency_boost: {
-          description: "auto (default, entity-aware), true (21d time scale), false (off), or number (custom time scale in days)",
+          description: "auto (default, entity-aware), true (21d half-life), false (off), or number (custom half-life in days)",
         },
         touch: {
           type: "boolean",
           description: "false = no access touch on the hits (machine searches, e.g. context-injection lookups); default true",
         },
       },
-      required: ["query"],
+      required: [],
     },
   },
   {
     name: "recall",
     description:
-      "Search the long-term chronicle (RAG). Full session histories, not just events.",
+      "Long-term chronicle (RAG): relevance search (mode='search', default, optional from/to date filter), complete chronological enumeration with pagination and deduplication (mode='enumerate'), or load a specific full chunk on demand (chunk_id='Session_12.md#4', optional neighbors=true).",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
-        limit: { type: "number" },
+        query: { type: "string", description: "Search/filter query (required for search; optional for enumerate when from/to/filename_prefix is set; omitted for chunk_id)." },
+        mode: { type: "string", enum: ["search", "enumerate"], description: "search = top-K relevance (default); enumerate = complete chronological listing with cursor and total." },
+        chunk_id: { type: "string", description: "Load full original chunk, e.g. 'Session_12.md#4' or 'Session_12.md_chunk_4'." },
+        neighbors: { type: "boolean", description: "With chunk_id: also fetch previous and next chunk." },
+        from: { type: "string", description: "Optional start date YYYY-MM-DD (inclusive)." },
+        to: { type: "string", description: "Optional end date YYYY-MM-DD (inclusive)." },
+        filename_prefix: { type: "string", description: "Optional filename prefix scope." },
+        dedupe: { type: "string", enum: ["none", "file", "session"], description: "Deduplication level for mode='enumerate' (default none)." },
+        order: { type: "string", enum: ["asc", "desc"], description: "Chronological sort order for mode='enumerate' (default asc)." },
+        cursor: { type: "string", description: "Pagination cursor from previous mode='enumerate' response." },
+        limit: { type: "number", description: "Max hits (search default 10, max 20; enumerate default 25, max 50)." },
+        include_json: { type: "boolean", description: "false (default): readable output without duplicate JSON. true: append raw JSON block." },
       },
-      required: ["query"],
+      required: [],
     },
   },
   {
@@ -815,6 +850,7 @@ export async function deliveryRows(env: Env, rows: any[], includeSuperseded = fa
   const byId = new Map<number, any>();
   for (const original of rows) {
     let end = all.get(original.id);
+    if (!end || INNER_SPACE_KINDS.has(end.kind)) continue;
     const seen = new Set<number>();
     let retained: any = null;
     while (end) {
@@ -828,7 +864,7 @@ export async function deliveryRows(env: Env, rows: any[], includeSuperseded = fa
       // The explicitly retained row wins that historical mixed-link cycle.
       if (consolidation) retained = end;
     }
-    if (!end) continue;
+    if (!end || INNER_SPACE_KINDS.has(end.kind)) continue;
     const existing = byId.get(end.id);
     const row = existing ?? { ...end, _final_score: original._final_score };
     row.found_via = [...new Set([...(row.found_via ?? []), ...(original.id !== end.id ? [original.id] : [])])];
@@ -838,7 +874,7 @@ export async function deliveryRows(env: Env, rows: any[], includeSuperseded = fa
   // Fetch bodies only for resolved delivery candidates, never for similarity intermediates.
   const bodies = byId.size ? (await env.DB.prepare('SELECT * FROM events_hot WHERE id IN (SELECT value FROM json_each(?))')
     .bind(JSON.stringify([...byId.keys()])).all<any>()).results : [];
-  const delivered = bodies.filter(accepts).map(row => ({ ...row, _final_score: byId.get(row.id)._final_score, found_via: byId.get(row.id).found_via }));
+  const delivered = bodies.filter(row => !INNER_SPACE_KINDS.has(row.kind) && accepts(row)).map(row => ({ ...row, _final_score: byId.get(row.id)._final_score, found_via: byId.get(row.id).found_via }));
   if (!collapse) return delivered;
   // Only a direct pair collapses: an entry and the one older entry it was recorded as
   // very similar to, when both are among the results. The older one is then shown as
@@ -901,7 +937,7 @@ async function toolWrite(env: Env, args: any) {
   await ensureUsedColumns(env);
   const supersedes = await supersessionTargets(env, args.supersedes, { kind });
   // Journals and goals are private records, not search material.
-  const embedded = kind === "journal" || kind === "goal" ? 0 : 1;
+  const embedded = INNER_SPACE_KINDS.has(kind) ? 0 : 1;
 
   const { label, ageHours } = await getMoodLabel(env);
   const moodAtWrite = fmtMoodAtWrite(label, ageHours);
@@ -1351,7 +1387,7 @@ async function toolEdit(env: Env, args: any) {
   // A text change is one database write that also marks the entry for fresh
   // vectors. Embedding happens afterwards; if it fails, the mark stays and the
   // nightly run tries again. The stored text never waits for another store.
-  const embeddable = !["journal", "goal"].includes(row.kind);
+  const embeddable = !INNER_SPACE_KINDS.has(row.kind);
   const refresh = patch.content !== undefined && (contentChanged || args.re_embed !== false);
   if (refresh) {
     if (contentChanged) {
@@ -1398,7 +1434,7 @@ async function refreshVectors(env: Env, id: number): Promise<number[] | null> {
   if (!row) return null;
   const parsed = safeJsonParse<any>(row.meta, {});
   const meta: Record<string, any> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  const embed = meta.embedding_failed === true && !["journal", "goal"].includes(row.kind);
+  const embed = meta.embedding_failed === true && !INNER_SPACE_KINDS.has(row.kind);
   let vector: number[] | null = null;
   const current = new Set<string>();
   if (embed) {
@@ -1698,13 +1734,25 @@ function clampLimit(value: unknown, fallback: number, max: number): number {
   return Math.min(Math.max(Math.trunc(n), 1), max);
 }
 
-function recencyFactor(ts: string | null | undefined, halflifeDays: number): number {
-  if (!ts) return 0.5;  
-  const tsMs = Date.parse(ts.replace(" ", "T") + "Z");
-  if (!Number.isFinite(tsMs)) return 0.5;
+export function parseTimestampMs(ts: string | null | undefined): number {
+  if (!ts || typeof ts !== "string") return NaN;
+  const trimmed = ts.trim();
+  if (!trimmed) return NaN;
+  const dm = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/);
+  if (!dm || !isIsoDay(dm[1])) return NaN;
+  if (trimmed.length === 10) return Date.parse(`${trimmed}T00:00:00Z`);
+  if (/[Zz]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) return Date.parse(trimmed.replace(" ", "T"));
+  return Date.parse(`${trimmed.replace(" ", "T")}Z`);
+}
+
+export function recencyFactor(ts: string | null | undefined, halflifeDays: number): number {
+  if (!Number.isFinite(halflifeDays)) return 1.0;
+  if (halflifeDays <= 0) return RECENCY_FLOOR;
+  const tsMs = parseTimestampMs(ts);
+  if (!Number.isFinite(tsMs)) return RECENCY_FLOOR;
   const ageDays = (Date.now() - tsMs) / 86_400_000;
   if (ageDays <= 0) return 1.0;
-  return RECENCY_FLOOR + (1 - RECENCY_FLOOR) * Math.exp(-ageDays / halflifeDays);
+  return RECENCY_FLOOR + (1 - RECENCY_FLOOR) * Math.exp(-Math.LN2 * ageDays / halflifeDays);
 }
 
 /** Vectorize returns at most 50 matches when metadata comes along; a larger topK fails the whole query. */
@@ -1765,24 +1813,56 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     }
   }
 
-  const accepts = (h: any) => (!kindFilter || kindFilter.includes(h.kind)) && (!args.entity || h.entity_name === args.entity) && (args.resolved === undefined || !!h.resolved_at === args.resolved);
-  let deliveredVectors = await deliveryRows(env, hits.map(h => ({ ...h, _final_score: (vectorScores.get(h.id) ?? 0) * (isCanon(h) ? 1 : recencyFactor(h.ts, halflifeDays)) })), args.include_superseded === true, args.collapse_similar !== false, accepts);
+  const fromDay = args.from !== undefined && args.from !== null && args.from !== "" ? String(args.from) : null;
+  const toDay = args.to !== undefined && args.to !== null && args.to !== "" ? String(args.to) : null;
+  if (fromDay && !isIsoDay(fromDay)) throw new Error("find: from must be a valid YYYY-MM-DD date");
+  if (toDay && !isIsoDay(toDay)) throw new Error("find: to must be a valid YYYY-MM-DD date");
+  if (fromDay && toDay && fromDay > toDay) throw new Error("find: from must be <= to");
+  const dayMatches = (ts: string | null | undefined) => {
+    if (!fromDay && !toDay) return true;
+    const d = entryDay(ts);
+    if (!d) return false;
+    if (fromDay && d < fromDay) return false;
+    if (toDay && d > toDay) return false;
+    return true;
+  };
+  const accepts = (h: any) =>
+    !INNER_SPACE_KINDS.has(h.kind) &&
+    (!kindFilter || kindFilter.includes(h.kind)) &&
+    (!args.entity || h.entity_name === args.entity) &&
+    (args.resolved === undefined || !!h.resolved_at === args.resolved) &&
+    dayMatches(h.ts);
+  const applyDeliveredRecency = (rows: any[]) =>
+    rows.map((h) => ({
+      ...h,
+      _final_score: (h._final_score ?? 0) * (isCanon(h) ? 1 : recencyFactor(h.ts, halflifeDays)),
+    }));
+  let deliveredVectors = applyDeliveredRecency(
+    await deliveryRows(
+      env,
+      hits.map((h) => ({ ...h, _final_score: vectorScores.get(h.id) ?? 0 })),
+      args.include_superseded === true,
+      args.collapse_similar !== false,
+      accepts,
+    ),
+  );
   const needsKeywords = deliveredVectors.length < limit;
   let addedKeywords = false;
   if (mode === "keyword" || mode === "hybrid" && needsKeywords) {
     // Bounded terms avoid D1's LIKE complexity limit on long queries.
+    // Date and resolution filters apply after chain resolution inside deliveryRows so a dated
+    // successor of an older predecessor is still found.
     const terms = kwTerms(args.query);
     try {
       const filters = terms.map(() => "(content LIKE ? OR tags LIKE ?)");
       const binds: any[] = terms.flatMap(t => [`%${t}%`, `%${t}%`]);
       if (kindFilter) { filters.push(`kind IN (${kindFilter.map(() => "?").join(",")})`); binds.push(...kindFilter); }
       if (args.entity) { filters.push("entity_name = ?"); binds.push(args.entity); }
-      if (args.resolved === true) filters.push("resolved_at IS NOT NULL");
-      if (args.resolved === false) filters.push("resolved_at IS NULL");
+      filters.push("kind NOT IN ('journal', 'goal', 'wunsch', 'faden')");
       const kw = await env.DB.prepare(
         `SELECT * FROM events_hot WHERE ${filters.join(" AND ")} ORDER BY ts DESC LIMIT ?`,
       )
-        .bind(...binds, mode === 'keyword' ? Math.min(limit * 4, 400) : limit)
+        .bind(...binds, (mode === 'keyword' || fromDay || toDay || args.resolved !== undefined) ? Math.min(Math.max(limit * 4, 100), 400) : limit)
         .all<EventHotRow>();
       const seen = new Set(hits.map((h) => h.id));
       for (const r of kw.results) if (!seen.has(r.id)) { hits.push(r); addedKeywords = true; }
@@ -1791,18 +1871,19 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
     }
   }
 
-  // Filters apply to the delivered entries (accepts, inside deliveryRows), not to the hits:
-  // a resolved or merged hit may lead to an open entry that the filter wants.
-
-  hits = hits
-    .map((h) => {
-      const vs = vectorScores.get(h.id) ?? 0.5;
-      const rf = isCanon(h) ? 1 : recencyFactor(h.ts, halflifeDays);
-      return { ...h, _final_score: vs * rf };
-    })
-    .sort((a, b) => (b as any)._final_score - (a as any)._final_score);
-
-  hits = addedKeywords ? await deliveryRows(env, hits, args.include_superseded === true, args.collapse_similar !== false, accepts) : deliveredVectors;
+  // Carry raw relevance scores through chain resolution, then apply recency and canon
+  // immunity to the delivered successor so a fresh canon replacement never inherits an old penalty.
+  hits = addedKeywords
+    ? applyDeliveredRecency(
+        await deliveryRows(
+          env,
+          hits.map((h) => ({ ...h, _final_score: vectorScores.get(h.id) ?? 0.5 })),
+          args.include_superseded === true,
+          args.collapse_similar !== false,
+          accepts,
+        ),
+      )
+    : deliveredVectors;
   for (const hit of hits) if (hit.resting_since) (hit as any)._final_score *= RESTING_SCORE_FACTOR;
   const hasVector = (h: any) => vectorScores.has(h.id) || (h.found_via ?? []).some((id: number) => vectorScores.has(id));
   hits.sort((a, b) => Number(hasVector(b)) - Number(hasVector(a)) || (b as any)._final_score - (a as any)._final_score);
@@ -1867,11 +1948,13 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
   }
 
   archiveHits = archiveHits.filter(h =>
+    !INNER_SPACE_KINDS.has(h.kind) &&
     !safeJsonParse<any>(h.meta, {}).consolidated_into &&
     (!kindFilter || kindFilter.includes(h.kind)) &&
     (!args.entity || h.entity_name === args.entity) &&
     (args.resolved !== true || !!h.resolved_at) &&
-    (args.resolved !== false || !h.resolved_at));
+    (args.resolved !== false || !h.resolved_at) &&
+    dayMatches(h.ts));
   let archiveReads = 0;
   for (const hit of archiveHits) {
     if (hit.r2_path && archiveReads++ >= 5) { hit.content = hit.summary ?? ""; hit.content_truncated = true; continue; }
@@ -1884,66 +1967,536 @@ async function findStructured(env: Env, args: any): Promise<{ events: EventHotRo
   return { events: hits, archive_hits: archiveHits };
 }
 
-async function toolFind(env: Env, args: any) {
-  const { events, archive_hits } = await findStructured(env, args);
+async function findByIds(env: Env, rawIds: unknown[], args: any) {
+  const ids = [...new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 10);
+  if (!ids.length) throw new Error("find: event_id/event_ids must contain positive integers");
+  await ensureUsedColumns(env);
 
-  const lines = events
-    .map(
-      (h) =>
-        `[${h.id}]${h.resting_since ? " [resting]" : ""} ${h.ts} (${h.kind}/${h.weight}) ${h.entity_name ?? "—"}: ${h.content.slice(0, 200)}${
-          h.content.length > 200 ? "..." : ""
-        }${h.superseded_by ? ` [superseded by ${h.superseded_by}]` : ""}${h.found_via?.length ? ` [found via ${h.found_via.join(', ')}]` : ""}${h.similar_entries?.length ? `\n  Similar: ${h.similar_entries.map(r => `[${r.id}] ${r.ts}`).join('; ')} (${h.similar_count} older)` : ""}`,
+  const ph = ids.map(() => "?").join(",");
+  const hotRows = (
+    await env.DB.prepare(
+      `SELECT * FROM events_hot WHERE id IN (${ph}) AND kind NOT IN ('journal', 'goal', 'wunsch', 'faden')`,
     )
-    .join("\n");
+      .bind(...ids)
+      .all<EventHotRow>()
+  ).results;
 
-  return jsonText(
-    `Found ${events.length} events${args.include_archive ? `, ${archive_hits.length} in archive` : ""}:\n${lines}`,
-    { events, archive_hits, total: events.length + archive_hits.length },
-  );
+  const byId = new Map<number, { row: any; source: "events_hot" | "events_archive" }>();
+  for (const r of hotRows) {
+    if (safeJsonParse<any>(r.meta, {}).restore_incomplete === true) {
+      (r as any).content_truncated = true;
+      (r as any).incomplete = true;
+    }
+    byId.set(r.id, { row: r, source: "events_hot" });
+  }
+
+  const missing = ids.filter((id) => !byId.has(id));
+  if (missing.length) {
+    const mph = missing.map(() => "?").join(",");
+    let archRows: any[] = [];
+    try {
+      archRows = (
+        await env.DB.prepare(
+          `SELECT * FROM events_archive WHERE id IN (${mph}) AND kind NOT IN ('journal', 'goal', 'wunsch', 'faden')`,
+        )
+          .bind(...missing)
+          .all<any>()
+      ).results;
+    } catch (e) {
+      if (!String(e).toLowerCase().includes("no such table")) throw e;
+    }
+    for (const hit of archRows) {
+      try {
+        const payload = await archivePayload(env, hit);
+        hit.content = payload.value.content;
+        if (payload.incomplete) {
+          hit.content_truncated = true;
+          hit.incomplete = true;
+        }
+      } catch {
+        hit.content = hit.summary ?? "";
+        hit.content_truncated = true;
+        hit.incomplete = true;
+      }
+      byId.set(hit.id, { row: hit, source: "events_archive" });
+    }
+  }
+
+  const foundHotIds = ids.filter((id) => byId.get(id)?.source === "events_hot");
+  if (foundHotIds.length && args.touch !== false) {
+    const tph = foundHotIds.map(() => "?").join(",");
+    await env.DB.prepare(
+      `UPDATE events_hot SET last_accessed_at = datetime('now'), access_count = COALESCE(access_count,0) + 1 WHERE superseded_by IS NULL AND id IN (${tph})`,
+    )
+      .bind(...foundHotIds)
+      .run();
+  }
+
+  const blocks: string[] = [];
+  const events: any[] = [];
+  const notFound: number[] = [];
+  for (const id of ids) {
+    const hit = byId.get(id);
+    if (!hit) {
+      notFound.push(id);
+      blocks.push(`[#${id}] not found`);
+    } else {
+      events.push(hit.row);
+      blocks.push(formatFullEvent(hit.row, hit.source));
+    }
+  }
+  const text = blocks.join("\n\n---\n\n");
+  if (args.include_json === true) return jsonText(text, { events, not_found: notFound });
+  return { content: [{ type: "text", text }] };
+}
+
+function normalizedTimestampKey(ts: string | null | undefined): string {
+  const ms = parseTimestampMs(ts);
+  if (Number.isFinite(ms)) return `0|${new Date(ms).toISOString()}`;
+  const raw = typeof ts === "string" ? ts.trim().slice(0, 48) : "";
+  return `1|${raw}`;
+}
+
+/** The UTC day of an entry, the same for searching and for listing; "" when its time names none. */
+function entryDay(ts: string | null | undefined): string {
+  const ms = parseTimestampMs(ts);
+  if (Number.isFinite(ms)) return new Date(ms).toISOString().slice(0, 10);
+  return typeof ts === "string" && isIsoDay(ts.slice(0, 10)) ? ts.slice(0, 10) : "";
+}
+
+async function findEnumerate(env: Env, args: any) {
+  await ensureUsedColumns(env);
+  const fromDay = args.from !== undefined && args.from !== null && args.from !== "" ? String(args.from) : null;
+  const toDay = args.to !== undefined && args.to !== null && args.to !== "" ? String(args.to) : null;
+  if (fromDay && !isIsoDay(fromDay)) throw new Error("find(enumerate): from must be a valid YYYY-MM-DD date");
+  if (toDay && !isIsoDay(toDay)) throw new Error("find(enumerate): to must be a valid YYYY-MM-DD date");
+  if (fromDay && toDay && fromDay > toDay) throw new Error("find(enumerate): from must be <= to");
+
+  const kindFilter = args.kind ? (Array.isArray(args.kind) ? args.kind : [args.kind]) : null;
+  if (kindFilter && kindFilter.length > 50) throw new Error("find(enumerate): at most 50 kinds allowed");
+  const safeKinds = kindFilter ? kindFilter.filter((k: any) => typeof k === "string" && !INNER_SPACE_KINDS.has(k)) : null;
+
+  const includeArchive = args.include_archive === true;
+  const order: "asc" | "desc" = args.order === "desc" ? "desc" : "asc";
+  const dirSign = order === "desc" ? -1 : 1;
+  const limit = clampLimit(args.limit, 25, 50);
+  const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+
+  if (safeKinds && !safeKinds.length) {
+    const empty = "Memory enumeration (0 matches).";
+    return args.include_json === true
+      ? jsonText(empty, { mode: "enumerate", total: 0, returned: 0, has_more: false, next_cursor: null, events: [] })
+      : { content: [{ type: "text", text: empty }] };
+  }
+
+  const fp = fingerprintParts([
+    rawQuery, fromDay, toDay, safeKinds, args.entity ?? null, args.resolved ?? null, args.include_superseded === true, includeArchive, order,
+  ]);
+  let cursorState: KeysetCursor | null = null;
+  if (args.cursor !== undefined && args.cursor !== null && args.cursor !== "") {
+    if (typeof args.cursor !== "string") throw new Error("find(enumerate): invalid cursor");
+    cursorState = decodeKeysetCursor(args.cursor, fp);
+    if (!cursorState) throw new Error("find(enumerate): cursor does not match query/filter parameters");
+  }
+
+  // Keep SQL bind count strictly bounded (<= 16 binds total, well under D1's 100-bind ceiling).
+  const baseWhere: string[] = ["kind NOT IN ('journal', 'goal', 'wunsch', 'faden')"];
+  const baseBinds: any[] = [];
+  if (args.include_superseded !== true) baseWhere.push("superseded_by IS NULL");
+  if (safeKinds) {
+    baseWhere.push("kind IN (SELECT value FROM json_each(?))");
+    baseBinds.push(JSON.stringify(safeKinds));
+  }
+  if (args.entity) { baseWhere.push("entity_name = ?"); baseBinds.push(String(args.entity)); }
+  if (args.resolved === true) baseWhere.push("resolved_at IS NOT NULL");
+  if (args.resolved === false) baseWhere.push("resolved_at IS NULL");
+  const shiftIsoDay = (day: string, deltaDays: number) => new Date(Date.parse(`${day}T00:00:00Z`) + deltaDays * 86_400_000).toISOString().slice(0, 10);
+  if (fromDay || toDay) {
+    baseWhere.push("length(ts) >= 10");
+    // Widen SQL prefilter by one day on each side so timezone offsets crossing midnight reach exact UTC verification.
+    if (fromDay) { baseWhere.push("substr(ts, 1, 10) >= ?"); baseBinds.push(shiftIsoDay(fromDay, -1)); }
+    if (toDay) { baseWhere.push("substr(ts, 1, 10) <= ?"); baseBinds.push(shiftIsoDay(toDay, 1)); }
+  }
+
+  // Coarse ASCII SQL prefilter on at most 3 ASCII terms; exact Unicode and full-length matching runs in JS below.
+  const listed = listingWords(rawQuery);
+  const queryTerms = rawQuery ? (listed.length ? listed : [rawQuery]) : [];
+  const hotWhere = [...baseWhere];
+  const hotBinds = [...baseBinds];
+  // A double s also stands for the sharp s ("STRASSE"), which LIKE does not know.
+  for (const term of queryTerms.filter((t) => !/[^\x00-\x7f]|ss/i.test(t)).slice(0, 3)) {
+    const esc = escapeLike(term);
+    if (!esc) continue;
+    // Entries of which only a summary came back stay in, so that they can be named as not covered.
+    hotWhere.push("(content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR meta LIKE '%restore_incomplete%')");
+    hotBinds.push(`%${esc}%`, `%${esc}%`);
+  }
+
+  const MAX_SCAN = 5000;
+  const sqlDir = order === "desc" ? "DESC" : "ASC";
+  const hotRows = (
+    await env.DB.prepare(`SELECT * FROM events_hot WHERE ${hotWhere.join(" AND ")} ORDER BY ts ${sqlDir}, id ${sqlDir} LIMIT ?`)
+      .bind(...hotBinds, MAX_SCAN + 1)
+      .all<EventHotRow>()
+  ).results;
+  let truncatedScan = hotRows.length > MAX_SCAN;
+  const combined: Array<any & { _isArchive?: boolean; _sortTs: string }> = [];
+  const seenIds = new Set<number>();
+  for (const r of hotRows.slice(0, MAX_SCAN)) {
+    if (INNER_SPACE_KINDS.has(r.kind)) continue;
+    if (safeJsonParse<any>(r.meta, {})?.restore_incomplete === true) (r as any).content_truncated = true;
+    seenIds.add(r.id);
+    combined.push({ ...r, _isArchive: false, _sortTs: normalizedTimestampKey(r.ts) });
+  }
+
+  if (includeArchive) {
+    const archWhere: string[] = ["kind NOT IN ('journal', 'goal', 'wunsch', 'faden')"];
+    const archBinds: any[] = [];
+    if (safeKinds) {
+      archWhere.push("kind IN (SELECT value FROM json_each(?))");
+      archBinds.push(JSON.stringify(safeKinds));
+    }
+    if (args.entity) { archWhere.push("entity_name = ?"); archBinds.push(String(args.entity)); }
+    if (args.resolved === true) archWhere.push("resolved_at IS NOT NULL");
+    if (args.resolved === false) archWhere.push("resolved_at IS NULL");
+    if (fromDay || toDay) {
+      archWhere.push("length(ts) >= 10");
+      if (fromDay) { archWhere.push("substr(ts, 1, 10) >= ?"); archBinds.push(shiftIsoDay(fromDay, -1)); }
+      if (toDay) { archWhere.push("substr(ts, 1, 10) <= ?"); archBinds.push(shiftIsoDay(toDay, 1)); }
+    }
+    try {
+      const archRows = (
+        await env.DB.prepare(`SELECT * FROM events_archive WHERE ${archWhere.join(" AND ")} ORDER BY ts ${sqlDir}, id ${sqlDir} LIMIT ?`)
+          .bind(...archBinds, MAX_SCAN + 1)
+          .all<any>()
+      ).results;
+      if (archRows.length > MAX_SCAN) truncatedScan = true;
+      for (const r of archRows.slice(0, MAX_SCAN)) {
+        if (seenIds.has(r.id) || INNER_SPACE_KINDS.has(r.kind)) continue;
+        if (safeJsonParse<any>(r.meta, {})?.consolidated_into) continue;
+        seenIds.add(r.id);
+        // The rest of such an entry lies in the bucket; only loading it by its id reads it.
+        if (r.r2_path || r.content === null || r.content === undefined) r.content_truncated = true;
+        combined.push({ ...r, _isArchive: true, _sortTs: normalizedTimestampKey(r.ts) });
+      }
+    } catch (e) {
+      if (!String(e).toLowerCase().includes("no such table")) throw e;
+    }
+  }
+
+  // Words can only be looked up in the part that is here. Entries that fail on it alone are named, not passed over.
+  let unread = 0;
+  // Exact full-term Unicode case-folded filtering and strict calendar date-bound verification.
+  const termPairs = queryTerms.map((t) => ({ lo: t.toLowerCase(), hi: t.toUpperCase() }));
+  const matched = combined.filter((r) => {
+    if (fromDay || toDay) {
+      const day = entryDay(r.ts);
+      if (!day) return false;
+      if (fromDay && day < fromDay) return false;
+      if (toDay && day > toDay) return false;
+    }
+    if (termPairs.length) {
+      const hayRaw = `${r.content ?? ""}\n${r.summary ?? ""}\n${r.tags ?? ""}`.normalize("NFC");
+      const hayLo = hayRaw.toLowerCase();
+      const hayHi = hayRaw.toUpperCase();
+      for (const { lo, hi } of termPairs) {
+        if (!hayLo.includes(lo) && !hayHi.includes(hi)) {
+          if (r.content_truncated) unread++;
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+
+  matched.sort((a, b) => {
+    const cmp = a._sortTs.localeCompare(b._sortTs) * dirSign;
+    return cmp !== 0 ? cmp : (a.id - b.id) * dirSign;
+  });
+
+  const total = matched.length;
+  const afterCursor = cursorState
+    ? matched.filter((r) => {
+        const cmp = r._sortTs.localeCompare(cursorState!.ts) * dirSign;
+        if (cmp !== 0) return cmp > 0;
+        return (r.id - cursorState!.id) * dirSign > 0;
+      })
+    : matched;
+
+  const page = afterCursor.slice(0, limit);
+  const hasMore = afterCursor.length > limit;
+  // Entries written, changed or deleted before the cursor move everything behind it: the pages no longer add up.
+  const before = total - afterCursor.length;
+  const listedUpTo = (count: number) => fingerprintParts(matched.slice(0, count).map((r) => [r.id, r._sortTs, String(r.content ?? "").length]));
+  const changed = cursorState !== null && (cursorState.changed || cursorState.shown !== before || cursorState.seen !== listedUpTo(before));
+  const shownAfter = before + page.length;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeKeysetCursor({ ts: last._sortTs, id: last.id, shown: shownAfter, seen: listedUpTo(shownAfter), changed }, fp) : null;
+
+  const lines = page.map((h) => formatFindHit(h, rawQuery, { budget: 240, isArchive: h._isArchive === true })).join("\n\n");
+  const truncNote = truncatedScan ? " · truncated at scan cap (narrow query or date range)" : "";
+  const changedNote = changed ? " · entries changed since the previous page: start again without a cursor for a complete list" : "";
+  const statusTag = hasMore
+    ? ` · more available (cursor=${nextCursor})${truncNote}${changedNote}`
+    : `${truncNote}${changedNote}` || (unread ? " · end of the list, not everything covered" : " · complete");
+  const unreadNote = unread ? `\nNot covered: ${unread} ${unread === 1 ? "entry whose" : "entries whose"} full text is not here; the words were looked up in the summary only.` : "";
+  const header = `Memory enumeration (${order}): ${shownAfter} of ${total} matches${listingNote(rawQuery, queryTerms, "that hold")}${statusTag}${unreadNote}`;
+  const text = page.length ? `${header}\n\n${lines}` : header;
+  if (args.include_json === true) {
+    const cleanEvents = page.map(({ _isArchive, _sortTs, ...rest }) => rest);
+    return jsonText(text, { mode: "enumerate", total, truncated_scan: truncatedScan, changed, unread, returned: page.length, has_more: hasMore, next_cursor: nextCursor, events: cleanEvents });
+  }
+  return { content: [{ type: "text", text }] };
+}
+
+async function toolFind(env: Env, args: any) {
+  if (args.event_id !== undefined && args.event_id !== null) {
+    return findByIds(env, [args.event_id], args);
+  }
+  if (Array.isArray(args.event_ids) && args.event_ids.length > 0) {
+    return findByIds(env, args.event_ids, args);
+  }
+  if (args.mode === "enumerate") {
+    return findEnumerate(env, args);
+  }
+
+  const { events, archive_hits } = await findStructured(env, args);
+  const query = typeof args.query === "string" ? args.query : "";
+  const hotBlocks = events.map((h) => formatFindHit(h, query));
+  const archBlocks = args.include_archive
+    ? archive_hits.map((h) => formatFindHit(h, query, { isArchive: true }))
+    : [];
+  const allBlocks = [...hotBlocks, ...archBlocks];
+  const summary = `Found ${events.length} events${args.include_archive ? `, ${archive_hits.length} in archive` : ""}:`;
+  const text = allBlocks.length ? `${summary}\n\n${allBlocks.join("\n\n")}` : `${summary} (no matches)`;
+
+  if (args.include_json === true) {
+    return jsonText(text, { events, archive_hits, total: events.length + archive_hits.length });
+  }
+  return { content: [{ type: "text", text }] };
+}
+
+async function callRag(env: Env, path: string, init: RequestInit): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (env.RAG_AUTH_TOKEN) headers.set("Authorization", `Bearer ${env.RAG_AUTH_TOKEN}`);
+  if (env.RAG) {
+    return env.RAG.fetch(new Request(`https://rag.internal${path}`, { ...init, headers }));
+  }
+  if (env.RAG_URL) {
+    return fetch(`${env.RAG_URL.replace(/\/$/, "")}${path}`, { ...init, headers });
+  }
+  throw new Error("recall: RAG not reachable — neither service binding RAG nor RAG_URL is set");
 }
 
 async function recallStructured(env: Env, args: any): Promise<{ hits: any[] }> {
   if (!args.query) throw new Error("recall: query required");
-  const limit = args.limit ?? 10;
-  const ragHeaders: Record<string, string> = { "Content-Type": "application/json" };
-  if (env.RAG_AUTH_TOKEN) ragHeaders["Authorization"] = `Bearer ${env.RAG_AUTH_TOKEN}`;
-  const body = JSON.stringify({ query: args.query, limit, topK: limit });
-  let ragResp: Response;
-  if (env.RAG) {
-    // Service bindings route by binding name, not by this URL's hostname.
-    ragResp = await env.RAG.fetch(
-      new Request("https://rag.internal/search", { method: "POST", headers: ragHeaders, body }),
-    );
-  } else if (env.RAG_URL) {
-    ragResp = await fetch(`${env.RAG_URL.replace(/\/$/, "")}/search`, {
-      method: "POST",
-      headers: ragHeaders,
-      body,
-    });
-  } else {
-    throw new Error("recall: RAG not reachable — neither service binding RAG nor RAG_URL is set");
+  const limit = clampLimit(args.limit, 10, 20);
+  const payload: Record<string, unknown> = { query: args.query, limit, topK: limit };
+  const from = args.from !== undefined && args.from !== null && args.from !== "" ? String(args.from) : null;
+  const to = args.to !== undefined && args.to !== null && args.to !== "" ? String(args.to) : null;
+  if (from && !isIsoDay(from)) throw new Error("recall: from must be YYYY-MM-DD");
+  if (to && !isIsoDay(to)) throw new Error("recall: to must be YYYY-MM-DD");
+  if (from && to && from > to) throw new Error("recall: from must be <= to");
+  // Chronicle /search requires paired bounds, so expand single-ended bounds safely.
+  if (from || to) {
+    payload.dateFrom = from ?? "0001-01-01";
+    payload.dateTo = to ?? "2999-12-31";
   }
+  if (typeof args.filename_prefix === "string" && args.filename_prefix.trim()) {
+    payload.filenamePrefix = args.filename_prefix.trim();
+  }
+  const ragResp = await callRag(env, "/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   if (!ragResp.ok) {
     const detail = await ragResp.text().catch(() => "");
     throw new Error(`recall: RAG answered HTTP ${ragResp.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}`);
   }
-  const data = (await ragResp.json().catch(() => ({}))) as {
-    results?: Array<{ score?: number; filename?: string; chunkIndex?: number; totalChunks?: number; content?: string }>;
-  };
-  const hits = (data.results ?? []).map((r) => ({
-    source: r.filename ? `${r.filename}${typeof r.chunkIndex === "number" ? `#${r.chunkIndex}` : ""}` : "",
-    score: r.score ?? 0,
-    text: r.content ?? "",
+  let data: any;
+  try {
+    data = await ragResp.json();
+  } catch {
+    throw new Error("recall: RAG returned malformed JSON");
+  }
+  if (!data || !Array.isArray(data.results)) {
+    throw new Error("recall: RAG returned unexpected search response shape");
+  }
+  for (const r of data.results) {
+    if (!r || typeof r !== "object" || typeof r.filename !== "string" || typeof r.content !== "string") {
+      throw new Error("recall: RAG returned malformed search hit");
+    }
+  }
+  const hits = data.results.map((r: any) => ({
+    source: `${r.filename}${typeof r.chunkIndex === "number" ? `#${r.chunkIndex}` : ""}`,
+    date: r.date ?? null,
+    score: typeof r.score === "number" ? r.score : 0,
+    text: r.content,
   }));
-  return { hits };
+  return { hits, session: typeof data.session_filter === "string" ? data.session_filter : null };
+}
+
+async function recallChunkById(env: Env, args: any) {
+  const ref = parseChunkRef(args.chunk_id);
+  if (!ref) throw new Error("recall: chunk_id must look like 'Session_12.md#4' or 'Session_12.md_chunk_4'");
+  const prefix = typeof args.filename_prefix === "string" && args.filename_prefix.trim() ? args.filename_prefix.trim() : null;
+  const from = args.from !== undefined && args.from !== null && args.from !== "" ? String(args.from) : null;
+  const to = args.to !== undefined && args.to !== null && args.to !== "" ? String(args.to) : null;
+  if (from && !isIsoDay(from)) throw new Error("recall: from must be YYYY-MM-DD");
+  if (to && !isIsoDay(to)) throw new Error("recall: to must be YYYY-MM-DD");
+  if (from && to && from > to) throw new Error("recall: from must be <= to");
+
+  const allowFile = (filename: string) => {
+    if (filename.startsWith("Builder_") && !(prefix && prefix.startsWith("Builder_"))) return false;
+    if (prefix && !filename.startsWith(prefix)) return false;
+    return true;
+  };
+  if (!allowFile(ref.filename)) {
+    throw new Error("recall: chunk not accessible under current filename_prefix scope (Builder_ requires matching prefix)");
+  }
+
+  const fetchOne = async (filename: string, index: number) => {
+    const params = new URLSearchParams({ filename, index: String(index) });
+    if (prefix) params.set("filenamePrefix", prefix);
+    if (from) params.set("dateFrom", from);
+    if (to) params.set("dateTo", to);
+    const res = await callRag(env, `/chunk?${params.toString()}`, { method: "GET" });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`recall(chunk): RAG answered HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}`);
+    }
+    let parsed: any;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new Error("recall(chunk): RAG returned malformed JSON");
+    }
+    if (!parsed || typeof parsed.content !== "string") {
+      throw new Error("recall(chunk): RAG returned unexpected chunk shape");
+    }
+    // An older archive worker does not know the period and would answer regardless of it.
+    const day = isIsoDay(parsed.file?.date) ? parsed.file.date : "";
+    if ((from || to) && (!day || (from && day < from) || (to && day > to))) return null;
+    return parsed as { id: string; filename: string; chunkIndex: number; content: string; next?: string | null; prev?: string | null };
+  };
+
+  const main = await fetchOne(ref.filename, ref.index);
+  if (!main) throw new Error(`recall: chunk ${ref.filename}#${ref.index} not found`);
+
+  const parts: Array<{ label: string; chunk: any }> = [];
+  if (args.neighbors === true && main.prev) {
+    const pRef = parseChunkRef(main.prev);
+    if (pRef && allowFile(pRef.filename)) {
+      const prev = await fetchOne(pRef.filename, pRef.index);
+      if (prev) parts.push({ label: "prev", chunk: prev });
+    }
+  }
+  parts.push({ label: "", chunk: main });
+  if (args.neighbors === true && main.next) {
+    const nRef = parseChunkRef(main.next);
+    if (nRef && allowFile(nRef.filename)) {
+      const next = await fetchOne(nRef.filename, nRef.index);
+      if (next) parts.push({ label: "next", chunk: next });
+    }
+  }
+
+  const text = parts
+    .map(({ label, chunk }) => {
+      const nav: string[] = [];
+      if (chunk.prev) nav.push(`prev=${chunk.prev}`);
+      if (chunk.next) nav.push(`next=${chunk.next}`);
+      const tag = label ? ` (${label})` : "";
+      const navStr = nav.length ? ` · ${nav.join(", ")}` : "";
+      return `[${chunk.filename}#${chunk.chunkIndex}${tag}${navStr}]\n${chunk.content}`;
+    })
+    .join("\n\n---\n\n");
+
+  if (args.include_json === true) {
+    return jsonText(text, { chunks: parts.map((p) => p.chunk) });
+  }
+  return { content: [{ type: "text", text }] };
+}
+
+async function recallEnumerate(env: Env, args: any) {
+  const payload: Record<string, unknown> = {
+    dedupe: args.dedupe ?? "none",
+    order: args.order ?? "asc",
+    limit: clampLimit(args.limit, 25, 50),
+  };
+  if (typeof args.query === "string" && args.query.trim()) payload.query = args.query.trim();
+  if (args.from) payload.dateFrom = args.from;
+  if (args.to) payload.dateTo = args.to;
+  if (typeof args.filename_prefix === "string" && args.filename_prefix.trim()) {
+    payload.filenamePrefix = args.filename_prefix.trim();
+  }
+  if (typeof args.cursor === "string" && args.cursor.trim()) payload.cursor = args.cursor.trim();
+
+  const ragResp = await callRag(env, "/enumerate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!ragResp.ok) {
+    const detail = await ragResp.text().catch(() => "");
+    throw new Error(`recall(enumerate): RAG answered HTTP ${ragResp.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}`);
+  }
+  let data: any;
+  try {
+    data = await ragResp.json();
+  } catch {
+    throw new Error("recall(enumerate): the archive worker does not know this yet; deploy shared/rag again (shared/rag/README.md, \"Deploy\"). Search works meanwhile.");
+  }
+  if (!data || !Array.isArray(data.items)) {
+    throw new Error("recall(enumerate): RAG returned unexpected response shape");
+  }
+  const items: any[] = data.items;
+  const truncNote = data.truncated_scan ? " · truncated at scan cap (narrow query or date range)" : "";
+  const changedNote = data.changed ? " · files changed since the previous page: start again without a cursor for a complete list" : "";
+  const statusTag = data.has_more
+    ? ` · more available (cursor=${data.next_cursor})${truncNote}${changedNote}`
+    : `${truncNote}${changedNote}` || (data.undated_files || data.unlisted_files || data.no_words ? " · end of the list, not everything covered" : " · complete");
+  const head = `Chronicle enumeration (${data.order ?? "asc"}, dedupe=${data.dedupe ?? "none"}): ${data.shown ?? items.length} of ${data.total ?? items.length} matches${Array.isArray(data.words) ? listingNote(String(data.query ?? ""), data.words, "in passages that hold") : ""}${data.total_raw && data.total_raw !== data.total ? ` (${data.total_raw} raw)` : ""}${statusTag}${data.undated_files ? `\nNot covered: ${data.undated_files} file${data.undated_files === 1 ? "" : "s"} without a full date; list them without from/to.` : ""}${data.unlisted_files ? `\nNot covered: ${data.unlisted_files} file${data.unlisted_files === 1 ? "" : "s"} missing from the file list; the chronicle's /graph-backfill adds those that were stored whole (shared/rag/README.md).` : ""}${data.no_words ? "\nThe query holds no word to look up." : ""}`;
+  const hasLoadable = items.some((it) => it.chunk_id !== null && it.chunk_id !== undefined);
+  const hint = hasLoadable ? '\n(Load full chunk: recall(chunk_id="<source>"))' : "";
+  const lines = items
+    .map((it) => {
+      const cnt = it.match_count && it.match_count > 1 ? ` [${it.match_count}×]` : "";
+      const empty = it.chunk_id === null ? " [0 chunks]" : "";
+      const dt = it.date ? ` ${it.date}` : "";
+      const snip = it.snippet ? ` — ${it.snippet}` : "";
+      return `- [${it.source}]${dt}${cnt}${empty}${snip}`;
+    })
+    .join("\n");
+  const text = items.length ? `${head}${hint}\n\n${lines}` : head;
+  if (args.include_json === true) return jsonText(text, data);
+  return { content: [{ type: "text", text }] };
 }
 
 async function toolRecall(env: Env, args: any) {
-  const { hits } = await recallStructured(env, args);
+  if (typeof args.chunk_id === "string" && args.chunk_id.trim()) {
+    return recallChunkById(env, args);
+  }
+  if (args.mode === "enumerate") {
+    return recallEnumerate(env, args);
+  }
+  const { hits, session } = await recallStructured(env, args);
   const lines = hits
-    .map((h: any, i: number) => `[${i + 1}] ${h.source ?? ""} (${(h.score ?? 0).toFixed(2)})\n${h.text?.slice(0, 400) ?? ""}`)
+    .map((h: any, i: number) => {
+      const dt = h.date ? ` · ${h.date}` : "";
+      const raw = h.text ?? "";
+      const body = raw.length > 900
+        ? `${raw.slice(0, safeEnd(raw, 900))}…\n  [truncated — full chunk: recall(chunk_id="${h.source}")]`
+        : raw;
+      return `[${i + 1}] ${h.source ?? ""}${dt} (${(h.score ?? 0).toFixed(2)})\n${body}`;
+    })
     .join("\n\n");
-  return jsonText(`RAG recall: ${hits.length} hits\n\n${lines}`, { hits });
+  // The archive reads "Session 97" as one session; without this line an empty answer looks like "never discussed".
+  const only = session ? ` in ${session} only${hits.length ? "" : " (the query names that session; leave the number out to search everything)"}` : "";
+  const text = `RAG recall: ${hits.length} hits${only}\n\n${lines}`;
+  if (args.include_json === true) return jsonText(text, { hits });
+  return { content: [{ type: "text", text }] };
 }
 
 async function toolScan(env: Env, args: any) {
@@ -2277,8 +2830,8 @@ async function toolHealth(env: Env) {
       `SELECT COUNT(*) AS n FROM events_hot WHERE kind = 'observation' AND resolved_at IS NULL AND superseded_by IS NULL AND weight IN ('medium','heavy')`,
     ).first<{ n: number }>(),
     env.DB.prepare(
-      `SELECT started_at, ok, error_message FROM daemon_runs ORDER BY started_at DESC LIMIT 1`,
-    ).first<{ started_at: string; ok: number; error_message: string | null }>(),
+      `SELECT started_at, ok, mode, error_message FROM daemon_runs ORDER BY started_at DESC LIMIT 1`,
+    ).first<{ started_at: string; ok: number; mode: string | null; error_message: string | null }>(),
     env.DB.prepare(
       `SELECT created_at FROM dream_notes ORDER BY created_at DESC LIMIT 1`,
     ).first<{ created_at: string }>(),
@@ -2322,6 +2875,7 @@ async function toolHealth(env: Env) {
     unresolved_awake: resting ? resting.unresolved_awake ?? 0 : null,
     daemon_last_run: daemonRow?.started_at ?? null,
     daemon_last_ok: daemonRow?.ok === 1,
+    daemon_last_quiet: daemonRow?.ok === 1 && daemonRow.mode === "quiet",
     dream_last_run: dreamRow?.created_at ?? null,
     dream_last_attempt: dreamAttemptRow?.started_at ?? null,
     dream_last_result: dreamAttemptRow?.result ?? null,
@@ -2339,7 +2893,7 @@ async function toolHealth(env: Env) {
     `Archived events: ${out.archive_count}`,
     `Memory state: ${out.awake_count} awake, ${out.resting_count} resting, ${out.superseded_count} superseded, ${out.restore_pending_count} awaiting restoration; canon: ${out.canon_resting_count} resting, ${out.canon_archive_count} archived, ${out.canon_duplicate_keys ?? "unknown"} keys held twice`,
     `Unresolved observations: ${out.unresolved_observations} (${out.unresolved_awake ?? "unknown"} awake)`,
-    `Daemon last run: ${out.daemon_last_run ?? "never"} (${out.daemon_last_ok ? "ok" : "failed"})`,
+    `Daemon last run: ${out.daemon_last_run ?? "never"} (${out.daemon_last_quiet ? "ok, nothing new, no model call" : out.daemon_last_ok ? "ok" : "failed"})`,
     `Daemon mode: ${out.daemon_mode} (backlog cursor=${out.backlog_cursor})`,
     `Dream last run: ${out.dream_last_run ?? "never"}`,
     `Dream last attempt: ${out.dream_last_attempt ?? "never"} (${out.dream_last_result ?? "unknown"})${out.dream_last_error ? ` — ${out.dream_last_error.class}${out.dream_last_error.status === null ? "" : ` (HTTP ${out.dream_last_error.status})`}` : ""}`,
@@ -2449,7 +3003,7 @@ async function toolCollide(env: Env, args: any) {
       }
       const ids = [...idSet];
       if (!ids.length) {
-        const cold = await recallStructured(env, { query: seed, limit: limitPerSeed });
+        const cold = await recallStructured(env, { query: seed, limit: limitPerSeed }).catch(() => ({ hits: [] }));
         allHits.push({ seed, events: [], cold: cold.hits });
         continue;
       }
@@ -2459,7 +3013,7 @@ async function toolCollide(env: Env, args: any) {
       )
         .bind(...ids)
         .all<EventHotRow>();
-      const cold = await recallStructured(env, { query: seed, limit: limitPerSeed });
+      const cold = await recallStructured(env, { query: seed, limit: limitPerSeed }).catch(() => ({ hits: [] }));
       const delivered = await deliveryRows(env, rows.results);
       delivered.forEach(row => allTouchedIds.add(row.id));
       allHits.push({ seed, events: delivered, cold: cold.hits });
@@ -3488,7 +4042,7 @@ export default {
               ev.source ?? "conversation",
               ev.certainty ?? "believed",
               storedTags(ev.tags),
-              ev.kind === "journal" || ev.kind === "goal" ? 0 : 1,
+              INNER_SPACE_KINDS.has(ev.kind) ? 0 : 1,
               ev.decay_weight ?? 1.0,
               ev.access_boost_until ?? null,
               ev.last_accessed_at ?? null,
@@ -3501,7 +4055,7 @@ export default {
             .run();
           const eventId = Number(result.meta.last_row_id);
 
-          if (ev.kind !== "journal" && ev.kind !== "goal") {
+          if (!INNER_SPACE_KINDS.has(ev.kind)) {
             try {
               await upsertEventVectors(env, eventId, ev.content, ev.entity_name, ev.kind, ev.weight ?? "medium");
             } catch (e) {
@@ -3691,7 +4245,7 @@ export default {
     env = budgetedEnv(env);
     // Cloudflare stops invocations at the CPU limit; run the semantic pass before housekeeping.
     try {
-      const result = await runDaemon(env);
+      const result = await runNight(env);
       console.log("Daemon run:", JSON.stringify(result));
     } catch (e) {
       console.error("Daemon failed:", e instanceof Error ? e.message : e);

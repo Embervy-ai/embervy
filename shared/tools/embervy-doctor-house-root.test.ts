@@ -17,6 +17,7 @@ const fixtureSources = [
   "shared/tools/house-owner-fs.ts",
   "shared/tools/house-owner-command.ts",
   "shared/tools/house-owner-service.ts",
+  "shared/scripts/claude-signin.ts",
   "shared/scripts/env-file.ts",
   "shared/scripts/house-runtime.ts",
   "shared/scripts/legacy-names.ts",

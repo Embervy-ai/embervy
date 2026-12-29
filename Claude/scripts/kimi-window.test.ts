@@ -75,6 +75,8 @@ function checkKimi(extra: Record<string, string>, model: string, window: number,
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window),
     CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE: String(Math.floor(window * 95 / 100)),
     WATCHDOG_WARN_TOKENS: warn, WATCHDOG_CUT_TOKENS: cut,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: model, ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: extra.ANTHROPIC_DEFAULT_HAIKU_MODEL || model, ANTHROPIC_DEFAULT_FABLE_MODEL: model,
   });
   expect(result.exports.CLAUDE_CODE_SILENT_TURN_REMINDER).toBe("0");
   expect(result.exports).not.toHaveProperty("ANTHROPIC_API_KEY");
@@ -88,9 +90,28 @@ function checkKimi(extra: Record<string, string>, model: string, window: number,
   return result;
 }
 
-test("Kimi defaults to kimi-for-coding and a 1Mi-token window through watchdog state", () => {
-  checkKimi({}, "kimi-for-coding", 1048576);
-  checkKimi({ EMBERVY_KIMI_MODEL: "" }, "kimi-for-coding", 1048576);
+test("the retired Kimi names lead to their successors", () => {
+  checkKimi({ EMBERVY_KIMI_MODEL: "kimi-for-coding" }, "k3.2-flash", 1048576);
+  checkKimi({ EMBERVY_KIMI_MODEL: "kimi-for-coding-highspeed" }, "k3.1-pro-highspeed", 1048576);
+  checkKimi({ EMBERVY_KIMI_MODEL: "kimi-for-coding[1m]" }, "k3.2-flash", 1048576);
+  checkKimi({ EMBERVY_KIMI_MODEL: "k3-256k" }, "k3-256k", 262144);
+  checkKimi({ EMBERVY_KIMI_MODEL: "k3.1-pro", ANTHROPIC_DEFAULT_HAIKU_MODEL: "k3.2-flash" }, "k3.1-pro", 1048576);
+  for (const stale of ["claude-haiku-5-5", "kimi-for-coding"]) {
+    expect(setup({ ANTHROPIC_DEFAULT_HAIKU_MODEL: stale }).exports.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("k3.2-flash");
+  }
+});
+
+test("a reload drops the names set for Kimi, and only those", () => {
+  const guard = section(loop, "# A reload keeps the environment", "embervy_env_load");
+  const names = (env: Record<string, string>) => Bun.spawnSync(["bash", "-c", `set -u\n${guard}\nprintf '%s' "\${ANTHROPIC_DEFAULT_HAIKU_MODEL:-none}"`],
+    { env: { PATH: process.env.PATH!, ANTHROPIC_DEFAULT_HAIKU_MODEL: "k3.1-pro", ...env } }).stdout.toString();
+  expect(names({ EMBERVY_KIMI_TIERS: "1" })).toBe("none");
+  expect(names({})).toBe("k3.1-pro");
+});
+
+test("Kimi defaults to k3.2-flash and a 1Mi-token window through watchdog state", () => {
+  checkKimi({}, "k3.2-flash", 1048576);
+  checkKimi({ EMBERVY_KIMI_MODEL: "" }, "k3.2-flash", 1048576);
 });
 
 test("another Kimi model keeps a 262144 window and the old 180k/210k thresholds", () => {
@@ -99,7 +120,7 @@ test("another Kimi model keeps a 262144 window and the old 180k/210k thresholds"
 
 for (const window of [1024, 262144, 524288, 1048576, 2097152, 10000000]) {
   test(`Kimi accepts bounded context ${window} for either model`, () => {
-    for (const model of ["kimi-for-coding", "another-model"]) {
+    for (const model of ["k3.2-flash", "another-model"]) {
       checkKimi({ EMBERVY_KIMI_MODEL: model, EMBERVY_KIMI_CONTEXT: String(window) }, model, window);
     }
   });
@@ -109,7 +130,7 @@ for (const context of ["", "0", "-1", "1023", "10000001", "999999999999999999999
   "18446744073710600192", "1.5", "1e6", "NaN", "Infinity", "1048576x", " 1048576", "1048576 ",
   "1048576\n", "01048576", "+1048576", "0x100000", "2**20", "$(touch $HOME/executed)", "a[$(touch $HOME/executed)]"]) {
   test(`Kimi rejects context ${JSON.stringify(context)} without arithmetic evaluation`, () => {
-    checkKimi({ EMBERVY_KIMI_CONTEXT: context }, "kimi-for-coding", 1048576, true);
+    checkKimi({ EMBERVY_KIMI_CONTEXT: context }, "k3.2-flash", 1048576, true);
     checkKimi({ EMBERVY_KIMI_MODEL: "other", EMBERVY_KIMI_CONTEXT: context }, "other", 262144, true);
   });
 }
@@ -117,9 +138,9 @@ for (const context of ["", "0", "-1", "1023", "10000001", "999999999999999999999
 test("Kimi preserves per-engine thresholds; generic thresholds and stale CLI windows do not win", () => {
   checkKimi({ WATCHDOG_WARN_TOKENS_KIMI: "123456", WATCHDOG_CUT_TOKENS_KIMI: "234567",
     WATCHDOG_WARN_TOKENS: "800000", WATCHDOG_CUT_TOKENS: "900000",
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "256000", EMBERVY_KIMI_BASE: "https://example.invalid/coding" }, "kimi-for-coding", 1048576);
-  checkKimi({ WATCHDOG_WARN_TOKENS_KIMI: "123456" }, "kimi-for-coding", 1048576);
-  checkKimi({ WATCHDOG_CUT_TOKENS_KIMI: "900000" }, "kimi-for-coding", 1048576);
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "256000", EMBERVY_KIMI_BASE: "https://example.invalid/coding" }, "k3.2-flash", 1048576);
+  checkKimi({ WATCHDOG_WARN_TOKENS_KIMI: "123456" }, "k3.2-flash", 1048576);
+  checkKimi({ WATCHDOG_CUT_TOKENS_KIMI: "900000" }, "k3.2-flash", 1048576);
 });
 
 test("Kimi window settings do not enable auto-compaction without the user's opt-in", () => {
@@ -128,7 +149,7 @@ test("Kimi window settings do not enable auto-compaction without the user's opt-
   expect(enabled.exports).not.toHaveProperty("DISABLE_AUTO_COMPACT");
   expect(enabled.exports.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1048576");
   expect(enabled.log).toStartWith("timestamp loop: EMBERVY_AUTO_COMPACT=on — the harness may summarize the window; the watchdog still cuts as a backstop\n");
-  checkKimi({ WATCHDOG_WARN_TOKENS: "800000", WATCHDOG_CUT_TOKENS: "900000" }, "kimi-for-coding", 1048576);
+  checkKimi({ WATCHDOG_WARN_TOKENS: "800000", WATCHDOG_CUT_TOKENS: "900000" }, "k3.2-flash", 1048576);
 });
 
 test("Kimi missing credentials aborts instead of falling back to Claude", () => {

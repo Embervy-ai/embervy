@@ -100,6 +100,14 @@ test("finish: changed credentials after the code is pasted prove completion", as
   expect(baselineAt).toBeLessThan(enterAt);
   expect(r.calls.filter(c => c.some(arg => arg.includes("sha256sum"))).every(c => c.at(-1)!.startsWith("export CLAUDE_CONFIG_DIR='/head/profile';"))).toBe(true);
 });
+test("finish: an agent that renews its access while the code is checked is not taken for the new sign-in", async () => {
+  let renewed = false;
+  const { target } = runner({ changed: true });
+  expect(await finishClaudeSignIn(target, pasted, { ...wait, renewed: () => renewed })).toEqual({ ok: false, error: "unconfirmed" });
+  renewed = true;
+  expect(await finishClaudeSignIn(runner({ changed: true }).target, pasted, { ...wait, renewed: () => renewed })).toMatchObject({ ok: true });
+});
+
 test("finish: a configured success marker is proof without auth status", async () => {
   // This synthetic marker tests the seam, not an unverified CLI spelling.
   const marker = "__TEST_ONLY_SUCCESS_MARKER__";
@@ -135,7 +143,7 @@ test("screen expiry: only the CLI's own result line counts, the agent quoting it
   expect(claudeScreenExpired("Ready")).toBe(false);
 });
 
-function routeHarness(expired = true, signedIn = true) {
+function routeHarness(expired = true, signedIn = true, endsAt: number | null = null) {
   const routes: Record<string, Function> = {};
   const app = { get: (path: string, fn: Function) => routes[`GET ${path}`] = fn, post: (path: string, fn: Function) => routes[`POST ${path}`] = fn };
   const start = serverSource.indexOf('app.get("/api/claude-auth"');
@@ -146,6 +154,7 @@ function routeHarness(expired = true, signedIn = true) {
     app, S: (key: string) => strings[key], BRAIN_HARNESS: true,
     claudeAuthExpired: async () => expired,
     claudeAuthContext: () => ({ configDir: "/head/profile" }),
+    claudeSignInEnding: () => endsAt, claudeSignInEndsAt: () => endsAt,
     claudeSignedIn: async () => ({ signedIn }), needsClaudeLogin,
     startClaudeSignIn: async (_r: unknown, options: unknown) => { starts.push(options); return { ok: true, url: link }; },
     finishClaudeSignIn: async (_r: unknown, code: string, options: unknown) => { finishes.push(options); throw new Error(`spawn ${code}`); },
@@ -164,6 +173,8 @@ test("start route: signed-in status cannot skip expired recovery", async () => {
   expect(h.starts).toEqual([{ configDir: "/head/profile" }]);
   const menu = routeHarness(false, true);
   expect(JSON.parse((await menu.call("POST /api/brain/claude-signin/start")).body).already).toBe(true);
+  const ending = routeHarness(false, true, Date.now() + 86_400_000);
+  expect(JSON.parse((await ending.call("POST /api/brain/claude-signin/start")).body).url).toBeTruthy();
   expect(menu.starts).toEqual([]);
   const unsigned = routeHarness(false, false); await unsigned.call("POST /api/brain/claude-signin/start"); expect(unsigned.starts).toEqual([{ configDir: "/head/profile" }]);
 });
@@ -185,7 +196,7 @@ test("pasted code never reaches captured logs, errors or response bodies", async
     const response = await h.call("POST /api/brain/claude-signin/code", { code: pasted });
     expect(response.status).toBe(424);
     expect(response.body).not.toContain(pasted);
-    expect(h.finishes).toEqual([{ configDir: "/head/profile" }]);
+    expect(h.finishes).toEqual([{ configDir: "/head/profile", renewed: expect.any(Function) }]);
     expect(lines.join("\n")).not.toContain(pasted);
     const routePart = serverSource.slice(serverSource.indexOf('app.post("/api/brain/claude-signin/start"'), serverSource.indexOf("let chatgptAttempt"));
     expect(routePart).not.toMatch(/console\.|stderr|appendFileSync|logTerminalInput/);

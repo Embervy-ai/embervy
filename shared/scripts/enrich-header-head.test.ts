@@ -47,7 +47,7 @@ for (const head of ["api", "gpt", "grok", "kimi", "glm", "minimax"]) test(`${hea
     expect(req.headers.get("anthropic-version")).toBe(messages ? "2023-06-01" : null);
     expect(req.headers.get("x-api-key")).toBe(messages ? "test-key" : null);
     const user = { role: "user", content: prompt };
-    expect(req.body).toEqual(messages ? { model: "model", max_tokens: 1024, system, messages: [user] }
+    expect(req.body).toEqual(messages ? { model: "model", max_tokens: 8192, system, messages: [user], ...(head === "kimi" ? { output_config: { effort: "low" } } : {}) }
       : { model: "model", messages: [{ role: "system", content: system }, user], stream: false });
   } finally { server.stop(true); }
 });

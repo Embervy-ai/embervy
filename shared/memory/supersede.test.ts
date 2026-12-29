@@ -13,7 +13,7 @@ test('delivery follows consolidation after supersession and unsafe consolidation
     await expect(consolidateEvent(f.env, 3, 1, 'duplicate')).rejects.toThrow();
     await consolidateEvent(f.env, 2, 3, 'duplicate');
     f.env.VECTORS.query = async () => ({ matches: [{ id: 'event-1', score: 0.99 }] });
-    const hits = data(await f.tool('find', { query: 'private needle', mode: 'vector', touch: false })).events;
+    const hits = data(await f.tool('find', { query: 'private needle', mode: 'vector', touch: false, include_json: true })).events;
     expect(hits.map((h: any) => h.id)).toEqual([3]);
     expect(hits[0].found_via).toContain(1);
   } finally { f.db.close(); }
@@ -27,7 +27,7 @@ test('legacy consolidation into a predecessor still delivers the retained row', 
     f.db.exec(`UPDATE events_hot SET meta = '{"consolidated_into":1}' WHERE id = 2`);
     for (const id of [1, 2]) {
       f.env.VECTORS.query = async () => ({ matches: [{ id: `event-${id}`, score: 0.99 }] });
-      expect(data(await f.tool('find', { query: 'private needle', mode: 'vector', touch: false })).events.map((h: any) => h.id)).toEqual([1]);
+      expect(data(await f.tool('find', { query: 'private needle', mode: 'vector', touch: false, include_json: true })).events.map((h: any) => h.id)).toEqual([1]);
     }
   } finally { f.db.close(); }
 });
@@ -42,7 +42,7 @@ for (const filter of ['entity', 'resolved', 'kind']) test(`delivery applies ${fi
     if (filter === 'resolved') f.db.exec("UPDATE events_hot SET resolved_at = datetime('now') WHERE id = 2");
     if (filter === 'kind') f.db.exec("UPDATE events_hot SET kind = 'surface' WHERE id = 2");
     const args = filter === 'entity' ? { entity: 'original' } : filter === 'resolved' ? { resolved: false } : { kind: 'observation' };
-    expect(data(await f.tool('find', { query: 'private needle', mode: 'keyword', ...args })).events).toEqual([]);
+    expect(data(await f.tool('find', { query: 'private needle', mode: 'keyword', include_json: true, ...args })).events).toEqual([]);
     if (filter === 'entity') expect((await (await f.request('/lookup?name=original')).json() as any).recent).toEqual([]);
   } finally { f.db.close(); }
 });
@@ -108,7 +108,7 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
       expect(row(f, a).resting_since).not.toBeNull();
       expect(row(f, b).resting_since).toBeNull();
       const args = { query: "needle", mode, recency_boost: false, touch: false };
-      const hits = data(await f.tool("find", args)).events;
+      const hits = data(await f.tool("find", { ...args, include_json: true })).events;
       expect(hits.map((h: any) => h.id)).toEqual([b]);
       expect(hits[0].found_via).toContain(a);
       const lookup: any = await (await f.request("/lookup?name=subject")).json();
@@ -118,9 +118,9 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
       const c = data(await f.tool("write", { kind: "observation", content: "final correction", entity: "subject" })).event_id;
       await f.tool("edit", { event_id: c, patch: { supersedes: [b] } });
       for (const query of ["needle", "first correction"]) {
-        expect(data(await f.tool("find", { ...args, query })).events.map((h: any) => h.id)).toEqual([c]);
+        expect(data(await f.tool("find", { ...args, query, include_json: true })).events.map((h: any) => h.id)).toEqual([c]);
       }
-      const explicit = data(await f.tool("find", { ...args, include_superseded: true, collapse_similar: false })).events;
+      const explicit = data(await f.tool("find", { ...args, include_superseded: true, collapse_similar: false, include_json: true })).events;
       expect(explicit.find((h: any) => h.id === a).superseded_by).toBe(b);
       expect(data(await f.tool("health", {})).superseded_count).toBe(2);
     } finally { f.db.close(); }

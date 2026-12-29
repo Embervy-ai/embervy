@@ -633,6 +633,18 @@ exit 1
     expect(readFileSync(join(f.root, "route"), "utf8").split("\n")).toEqual([head, endpoint, key, head === "claude" ? "" : "selected", ""]);
   });
 
+  test.each([["kimi-for-coding", "k3.2-flash"], ["kimi-for-coding[1m]", "k3.2-flash"], ["kimi-for-coding-highspeed", "k3.1-pro-highspeed"]])("a withdrawn Kimi name (%s) writes headers with its successor", (old, successor) => {
+    const f = familyFixture();
+    const scripts = join(f.root, "Claude/scripts");
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, "enrich-header.sh"), '#!/bin/bash\nprintf %s "$EMBERVY_ENRICH_MODEL" > "$HOME/route"\nexit 1\n', { mode: 0o755 });
+    const session = join(f.root, "session.jsonl");
+    writeFileSync(session, JSON.stringify(user(new Date().toISOString(), "sample text")) + "\n");
+    writeFileSync(join(f.root, ".env"), `EMBERVY_BACKEND=kimi\nKIMI_CODE_KEY=key\nEMBERVY_KIMI_MODEL=${old}\n`);
+    Bun.spawnSync(["bash", script, "Session_7", "7"], { env: { ...f.env, SESSION_FILE: session, TMPDIR: f.root }, stdout: "pipe", stderr: "pipe" });
+    expect(readFileSync(join(f.root, "route"), "utf8")).toBe(successor);
+  });
+
   test("reads backend and provider key from Claude/app/.env when not inherited", () => {
     const f = familyFixture();
     const scripts = join(f.root, "Claude/scripts");

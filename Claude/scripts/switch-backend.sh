@@ -6,7 +6,7 @@
 # loop's TERM trap finalizes the session first, so nothing is lost.
 #
 # Keys per engine (in Claude/app/.env): glm GLM_CODE_KEY, kimi KIMI_CODE_KEY
-# (256K window; the loop lowers the watchdog's thresholds), minimax
+# (the loop sets the model's window and thresholds), minimax
 # MINIMAX_CODE_KEY, claude none, gpt the ChatGPT login file (CHATGPT_AUTH_FILE,
 # default ~/.codex/auth.json).
 set -u

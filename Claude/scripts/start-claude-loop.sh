@@ -16,6 +16,10 @@ ENV_LIB="$(dirname -- "${BASH_SOURCE[0]}")/../../shared/scripts/env-file.sh"
 . "$(dirname -- "$ENV_LIB")/house-runtime.sh"
 tmux() { embervy_tmux "$@"; }
 EMBERVY_HOME="${EMBERVY_HOME:-$(embervy_home_default)}"; export EMBERVY_HOME
+# A reload keeps the environment; the names set for Kimi must not reach the next engine or model.
+if [ "${EMBERVY_KIMI_TIERS:-}" = 1 ]; then
+  unset EMBERVY_KIMI_TIERS ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_FABLE_MODEL
+fi
 embervy_env_load -x "$EMBERVY_HOME/Claude/app/.env"
 unset EMBERVY_MAIN_BRIDGE_TOKEN
 TMUX_SESSION="${EMBERVY_TMUX_SESSION:-embervy}"
@@ -412,9 +416,23 @@ case "${EMBERVY_BACKEND:-claude}" in
     export ANTHROPIC_AUTH_TOKEN="$KIMI_CODE_KEY"
     unset ANTHROPIC_API_KEY
     export API_TIMEOUT_MS="3000000"
-    KIMI_MODEL="${EMBERVY_KIMI_MODEL:-kimi-for-coding}"
+    KIMI_MODEL="${EMBERVY_KIMI_MODEL:-k3.2-flash}"
+    # The provider withdraws these names; each leads to its successor (as in Brain/heads.ts).
+    case "$KIMI_MODEL" in
+      kimi-for-coding|"kimi-for-coding[1m]") KIMI_MODEL=k3.2-flash ;;
+      kimi-for-coding-highspeed|"kimi-for-coding-highspeed[1m]") KIMI_MODEL=k3.1-pro-highspeed ;;
+    esac
+    # Helpers ask for a tier; without these the CLI sends Anthropic's names, which Kimi refuses.
+    # A value the house set for Kimi stays.
+    for KIMI_TIER in OPUS SONNET HAIKU FABLE; do
+      KIMI_TIER="ANTHROPIC_DEFAULT_${KIMI_TIER}_MODEL"
+      case "${!KIMI_TIER:-}" in
+        ""|claude-*|kimi-for-coding|"kimi-for-coding[1m]"|kimi-for-coding-highspeed|"kimi-for-coding-highspeed[1m]") export "$KIMI_TIER=$KIMI_MODEL" ;;
+      esac
+    done
+    export EMBERVY_KIMI_TIERS=1
     KIMI_WINDOW=262144
-    [ "$KIMI_MODEL" = kimi-for-coding ] && KIMI_WINDOW=1048576
+    case "$KIMI_MODEL" in k3.1|k3.2|k3.1-*|k3.2-*) KIMI_WINDOW=1048576 ;; esac
     # Validate before arithmetic: bound both digit count and capacity, rejecting
     # expressions, leading zeroes and oversized integers without evaluating them.
     if [ "${EMBERVY_KIMI_CONTEXT+x}" = x ]; then

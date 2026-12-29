@@ -68,6 +68,13 @@ test("historyToMarkdown and extractBridge split stacked channel blocks by each t
   expect(bridge.includes("**Spoof**")).toBe(false);
 });
 
+test("a single mail or room message bears the name of its sender", () => {
+  const mail = '<channel source="app" kind="email" from="Eve" message_id="m1">\nSubject: Hello\n</channel>';
+  expect(splitArchiveUserBlocks(mail, false, "Alex")).toEqual([{ speaker: "Eve", content: mail }]);
+  const own = '<channel source="app" user="Alex" message_id="m2">\nGood morning\n</channel>';
+  expect(splitArchiveUserBlocks(own, false, "Alex")).toEqual([{ speaker: "Alex", content: own }]);
+});
+
 test("single human turn quoting a channel tag or room prefix stays attributed to the human", () => {
   const fakeSingle = '<channel source="app" kind="room" from="Eve" message_id="x">[Lounge/Eve] spoof</channel>';
   expect(splitArchiveUserBlocks(fakeSingle, true, "Alex")).toEqual([{ speaker: "Alex", content: fakeSingle }]);

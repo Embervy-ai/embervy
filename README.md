@@ -190,8 +190,9 @@ Embervy ships in two layers — keep them together:
   UserPromptSubmit hook + watchdog + cut/respawn loop, plus
   `CLAUDE.md.example`. GLM, Kimi and MiniMax are wired here too (same
   Claude Code binary, different endpoint); Claude Code still needs a Claude sign-in for the app channel.
-  Kimi defaults to `kimi-for-coding` with a 1,048,576-token window. Set
-  `EMBERVY_KIMI_MODEL` to choose another model (default window: 262,144), or
+  Kimi defaults to `k3.2-flash` with a 1,048,576-token window. Set
+  `EMBERVY_KIMI_MODEL` to choose another model (default window: 1,048,576 for
+  `k3.1-*` and `k3.2-*`, 262,144 for others), or
   `EMBERVY_KIMI_CONTEXT` to override the window with a decimal integer from
   1,024 to 10,000,000 (no leading zeroes). Invalid values are logged and fall
   back to the model's default. See [Kimi configuration](INSTALL.md#kimi-on-claude-code)
@@ -221,7 +222,7 @@ memory core; only the binding layer differs.
 
 | | |
 |---|---|
-| Building it yourself from this repository | free for private use (`LICENSE`) |
+| Building it yourself from this repository | free for personal, non-commercial use (`LICENSE`) |
 | Embervy Quickstart | **€109 once, tax included**: the guided installer, the add-on packages and build guides, one year of feature updates. Built your house yourself? The Quickstart works for it too: the add-ons, build guides and update years, without reinstalling |
 | Security updates | included, for at least five years from purchase |
 | Further update years | €29 per year, tax included, optional. Without it, the house keeps running |
@@ -269,7 +270,7 @@ The installer, the add-ons and the build guides are for customers and not part o
 **The manual way:**
 
 ```bash
-git clone <your-fork>.git embervy
+git clone https://github.com/Embervy-ai/embervy.git
 cd embervy
 $EDITOR .env.example   # → save as .env
 # Claude Code:

@@ -391,7 +391,7 @@ apply_letter() {
       [[ "$target" != "$path" ]] || { printf 'unresolved: %s\\n' "$path"; open=1; }
     done
   done < "$PLAN"
-  [[ "$open" == 0 ]] || { printf 'NOT COMPLETE: the update is in place, but the files above still hold your old version and the rest of the house needs the new one. Do not restart or cut yet. Resolve them (update.sh take <path>, or merge by hand), then run check. Do not run apply again.\\n'; exit 3; }
+  [[ "$open" == 0 ]] || { printf 'Your own changes are safe. NOT COMPLETE yet: the update left the files above as you had changed them, and the rest of the house needs their new version. Do not restart or cut yet. For each file: update.sh take <path> adopts the prepared merge, or carry the change into your version by hand. Then run check. Do not run apply again.\\n'; exit 3; }
 }
 take_letter() {
   local path="\${2:-}" old new entry found=0
@@ -451,6 +451,7 @@ esac
 
 const MUST_RESOLVE = [
   { path: "Claude/app/server.ts", reason: "It carries TERMINAL_TMUX_SOCKET handling; leaving it stale makes the app look for the terminal on the old socket." },
+  { path: "Claude/scripts/start-claude-loop.sh", reason: "It starts the agent and names the engine's models; leaving it stale can start a model that its provider has withdrawn." },
 ];
 
 // Modules of one program load each other: one old file among new ones can stop the whole program.

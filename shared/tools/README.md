@@ -211,6 +211,13 @@ the existing `CLAUDE.md` / `AGENTS.md` / `brain-config.md` resolution.
 address with HEAD (2xx or 405 proves it answers), without sending audio;
 transcription itself is not tested. Unreachable or failing services get a fix.
 
+## Claude sign-in and program age
+
+`claude.signin-ends` reads one date from Claude Code's stored sign-in: the day after which only a new
+sign-in helps. It warns ten days ahead. `claude.program-age` stays silent while the installed Claude Code
+is younger than three weeks; after that it asks the npm registry for the stable version number and warns
+when a newer one is out. Nothing is updated by itself.
+
 ## Weather freshness
 
 Claude Code's inlet uses `weather.ts` on demand, with a 15-minute result cache;

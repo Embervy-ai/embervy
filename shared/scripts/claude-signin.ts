@@ -2,7 +2,7 @@
 // The CLI handles credentials so the browser never receives tokens.
 
 import { tmuxCommand } from "./house-runtime";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { parseEnv } from "./env-file";
 
@@ -22,6 +22,18 @@ export function parseClaudeAuth(text: string): ClaudeAuthState | null {
 export function claudeProfile(brain: boolean, state: ClaudeAuthState | null, env: string | Record<string, string | undefined>): string | null {
   if (brain && state) return state.config_dir;
   return (typeof env === "string" ? parseEnv(env) : env).CLAUDE_CONFIG_DIR || null;
+}
+
+/** When the stored Claude sign-in ends for good (ms since 1970), or null when nothing says so.
+ * Claude Code renews its access by itself, but that never moves this date. Only the date leaves the file. */
+export function claudeSignInEndsAt(configDir: string | null, env: NodeJS.ProcessEnv = process.env): number | null {
+  // A long-lived token in the environment is used instead of the stored sign-in.
+  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
+  try {
+    const stored = JSON.parse(readFileSync(`${configDir || `${env.HOME?.trim() || homedir()}/.claude`}/.credentials.json`, "utf8"));
+    const at = stored?.claudeAiOauth?.refreshTokenExpiresAt;
+    return typeof at === "number" && at > 1e12 && at < 1e13 ? at : null;
+  } catch { return null; }
 }
 
 export interface Runner {
@@ -70,7 +82,9 @@ const HOUSE_SOCKET = process.env.EMBERVY_TMUX_SOCKET || process.env.BRAIN_TMUX_S
 const TMUX = tmuxCommand([], HOUSE_SOCKET ? `embervy-login-${HOUSE_SOCKET}` : "embervy-login");
 const CLAUDE_PATH = "export PATH=$PATH:/root/.local/bin";
 
-export type Wait = { pollMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void>; configDir?: string | null };
+export type Wait = { pollMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void>; configDir?: string | null;
+  /** Whether the stored sign-in is a new one; without it any change of the file counts. */
+  renewed?: () => boolean };
 
 export const CLAUDE_AUTH_WORDINGS = {
   expired: ["Failed to authenticate", "OAuth session expired", "Please run /login"],
@@ -190,7 +204,7 @@ export async function finishClaudeSignIn(t: Target, code: string, wait: Wait = {
       if (CLAUDE_AUTH_WORDINGS.failed.some(word => current.toLowerCase().includes(word.toLowerCase()))) return { ok: false, error: "loginFailed" };
       if (CLAUDE_AUTH_WORDINGS.invalid.some(word => current.toLowerCase().includes(word.toLowerCase()))) return { ok: false, error: "invalidCode" };
       const after = await credentialsStamp(t, wait.configDir);
-      if (CLAUDE_AUTH_WORDINGS.success.some(word => current.includes(word) && !before.includes(word)) || (after !== "missing" && after !== stamp)) {
+      if (CLAUDE_AUTH_WORDINGS.success.some(word => current.includes(word) && !before.includes(word)) || (after !== "missing" && after !== stamp && (wait.renewed?.() ?? true))) {
         await t.run([...TMUX, "kill-session", "-t", CLAUDE_LOGIN_SESSION], { timeoutMs: 15_000 });
         return { ok: true, detail: "done" };
       }

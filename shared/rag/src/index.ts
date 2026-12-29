@@ -5,6 +5,8 @@
 
 import { LEGACY_MEMORY_REF_PREFIX, MEMORY_REF_PREFIX, MEMORY_REF_RE } from "../../scripts/legacy-names";
 import { boundedBody, invalidIntegerQuery } from "../../memory/src/request-input";
+import { chunkSmart, handleEnumerate, parseDateFilter } from "./rag-features";
+import { STORED_NAME, isStoredName } from "../../memory/src/search-words";
 
 interface Env {
   R2: R2Bucket;
@@ -287,6 +289,16 @@ export default {
         return await handleSearch(request, env, corsHeaders);
       }
 
+      if (url.pathname === "/enumerate" && request.method === "POST") {
+        return await handleEnumerate(request, env, corsHeaders, {
+          ensureGraphSchema,
+          ensureDeletionSchema,
+          escapeFtsQuery,
+          filenameScope,
+          chunkIndexOf,
+        });
+      }
+
       if (url.pathname === "/list" && request.method === "GET") {
         return await handleList(env, corsHeaders);
       }
@@ -297,7 +309,7 @@ export default {
 
       if (url.pathname === "/head" && request.method === "GET") {
         const filename = (url.searchParams.get("filename") || "").trim();
-        if (!/^[A-Za-z0-9._-]+\.md$/.test(filename)) {
+        if (!isStoredName(filename)) {
           return new Response(JSON.stringify({ error: "Invalid filename" }), {
             status: 400,
             headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -321,7 +333,7 @@ export default {
 
       if (url.pathname === "/original" && request.method === "GET") {
         const filename = (url.searchParams.get("filename") || "").trim();
-        if (!/^[A-Za-z0-9._-]+\.md$/.test(filename)) {
+        if (!isStoredName(filename)) {
           return new Response(JSON.stringify({ error: "Invalid filename" }), {
             status: 400,
             headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -377,7 +389,7 @@ export default {
       }
 
       return new Response(
-        "RAG API\n\nEndpoints:\nPOST /upload\nPOST /search\nPOST /delete\nPOST /delete-memory-edges\nGET /list\nGET /files\nGET /head\nGET /original\nPOST /fts-backfill\nPOST /expand\nGET /chunk\nPOST /graph-backfill\nPOST /edge\nGET /edges",
+        "RAG API\n\nEndpoints:\nPOST /upload\nPOST /search\nPOST /enumerate\nPOST /delete\nPOST /delete-memory-edges\nGET /list\nGET /files\nGET /head\nGET /original\nPOST /fts-backfill\nPOST /expand\nGET /chunk\nPOST /graph-backfill\nPOST /edge\nGET /edges",
         { headers: { ...corsHeaders, "Content-Type": "text/plain" } }
       );
     } catch (error) {
@@ -469,7 +481,7 @@ async function handleUpload(request: Request, env: Env, corsHeaders: Record<stri
   const filename = file.name;
 
   // Filenames become storage keys, so slashes and path traversal are forbidden.
-  if (!/^[A-Za-z0-9._-]+\.md$/.test(filename)) {
+  if (!/^[A-Za-z0-9._-]+\.md$/.test(filename) || !STORED_NAME.test(filename)) {
     return new Response(JSON.stringify({ error: "Invalid filename" }), {
       status: 400,
       headers: { ...corsHeaders, "Content-Type": "application/json" }
@@ -484,34 +496,8 @@ async function handleUpload(request: Request, env: Env, corsHeaders: Record<stri
     });
   }
 
-  const chunkSize = 1000;
-  const overlap = 150;
-  const chunks: string[] = [];
-
-  // Keep UTF-16 surrogate pairs intact at chunk boundaries because invalid
-  // Unicode makes the embedder reject the entire batch.
-  const isHighSurrogate = (i: number) => {
-    const c = content.charCodeAt(i); return c >= 0xd800 && c <= 0xdbff;
-  };
-  const isLowSurrogate = (i: number) => {
-    const c = content.charCodeAt(i); return c >= 0xdc00 && c <= 0xdfff;
-  };
-
-  // Require Unicode letters or digits so whitespace and terminal frame residue
-  // cannot crowd meaningful passages out of reranked results.
-  const hasSubstance = (chunk: string) =>
-    (chunk.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 3;
-
-  let start = 0;
-  while (start < content.length) {
-    if (start > 0 && isLowSurrogate(start)) start -= 1;
-    let end = Math.min(start + chunkSize, content.length);
-    if (end < content.length && isHighSurrogate(end - 1)) end -= 1;
-    const piece = content.slice(start, end);
-    if (hasSubstance(piece)) chunks.push(piece);
-    if (end >= content.length) break;
-    start = end - overlap;
-  }
+  // Prefer turn (---), paragraph, sentence, and word boundaries with surrogate protection.
+  const chunks = chunkSmart(content, { targetSize: 1000, overlap: 150 });
 
   await ensureDeletionSchema(env);
   const startGen = await claimUploadGeneration(env, filename);
@@ -673,7 +659,8 @@ function r2Cursor(page: { truncated: boolean } & Record<string, unknown>): strin
 }
 
 function detectSessionFilter(query: string, prefix: string): string | null {
-  const re = new RegExp(`\\b(?:${escapeRegex(prefix)}|Session)[\\s_]+(\\d{1,3})\\b`, "i");
+  // "Name 97.4" or "Name 97 %" is a figure next to a name, not a session number.
+  const re = new RegExp(`\\b(?:${escapeRegex(prefix)}|Session)[\\s_]+(\\d{1,3})\\b(?![.,:]\\d|\\s*%)`, "i");
   const match = query.match(re);
   if (!match) return null;
   return `${prefix}_${match[1]}`;
@@ -1113,7 +1100,7 @@ async function handleDelete(request: Request, env: Env, corsHeaders: Record<stri
     });
   }
 
-  if (!/^[A-Za-z0-9._-]+\.md$/.test(filename)) {
+  if (!isStoredName(filename)) {
     return new Response(JSON.stringify({ error: "Invalid filename" }), {
       status: 400,
       headers: { ...corsHeaders, "Content-Type": "application/json" }
@@ -1346,7 +1333,7 @@ async function handleExpand(request: Request, env: Env, corsHeaders: Record<stri
     veto_for?: { filename?: string; chunkIndex?: number }[];
   };
   const valid = (a: any): a is { filename: string; chunkIndex: number } =>
-    a && typeof a.filename === "string" && /^[A-Za-z0-9._-]+\.md$/.test(a.filename) && Number.isInteger(a.chunkIndex) && a.chunkIndex >= 0;
+    a && typeof a.filename === "string" && isStoredName(a.filename) && Number.isInteger(a.chunkIndex) && a.chunkIndex >= 0;
   const scope = filenameScope(body.filenamePrefix);
   if (!scope) return new Response(JSON.stringify({ error: "Invalid filenamePrefix" }), { status: 400, headers: json });
   const anchors = (Array.isArray(body.anchors) ? body.anchors : []).filter(valid)
@@ -1519,21 +1506,56 @@ async function handleChunk(url: URL, env: Env, corsHeaders: Record<string, strin
   const json = { ...corsHeaders, "Content-Type": "application/json" };
   const filename = (url.searchParams.get("filename") || "").trim();
   const index = Number(url.searchParams.get("index"));
-  if (!/^[A-Za-z0-9._-]+\.md$/.test(filename) || !Number.isSafeInteger(index) || index < 0) {
+  if (!isStoredName(filename) || !Number.isSafeInteger(index) || index < 0) {
     return new Response(JSON.stringify({ error: "Invalid filename or index" }), { status: 400, headers: json });
   }
+  const scope = filenameScope(url.searchParams.get("filenamePrefix") ?? undefined);
+  if (!scope) return new Response(JSON.stringify({ error: "Invalid filenamePrefix" }), { status: 400, headers: json });
+  if (!scope.visible(filename)) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: json });
+
+  const parsedDate = parseDateFilter(url.searchParams.get("dateFrom"), url.searchParams.get("dateTo"));
+  if (!parsedDate.ok) return new Response(JSON.stringify({ error: parsedDate.error }), { status: 400, headers: json });
+  const dateFilter = parsedDate.filter;
+
+  await ensureGraphSchema(env);
+  await ensureDeletionSchema(env);
+  if (await isFileDeletedOrPending(env, filename)) {
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: json });
+  }
+
+  const file = await env.FTS.prepare(`SELECT filename, prefix, session, part, date, total_chunks FROM files WHERE filename = ?`).bind(filename).first<FileRow>();
+  if (file && typeof file.total_chunks === "number" && index >= file.total_chunks) {
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: json });
+  }
+  if (dateFilter) {
+    const d = file?.date ?? "";
+    if (d.length !== 10 || (dateFilter.from && d < dateFilter.from) || (dateFilter.to && d > dateFilter.to)) {
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: json });
+    }
+  }
+
   const id = chunkId(filename, index);
   const obj = await env.R2.get(`chunks/${id}`);
   if (!obj) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: json });
-  await ensureGraphSchema(env);
-  const [next, prev, file] = await Promise.all([
+  const [next, prev] = await Promise.all([
     env.FTS.prepare(`SELECT dst AS id FROM chunk_edges WHERE src = ? AND type = 'NEXT' AND confirmed = 1 LIMIT 1`).bind(id).first<{ id: string }>(),
     env.FTS.prepare(`SELECT src AS id FROM chunk_edges WHERE dst = ? AND type = 'NEXT' AND confirmed = 1 LIMIT 1`).bind(id).first<{ id: string }>(),
-    env.FTS.prepare(`SELECT filename, prefix, session, part, date, total_chunks FROM files WHERE filename = ?`).bind(filename).first<FileRow>(),
   ]);
+  const safeNav = async (edgeId: string | undefined | null): Promise<string | null> => {
+    if (!edgeId) return null;
+    const targetFile = filenameOf(edgeId);
+    if (!scope.visible(targetFile)) return null;
+    if (await isFileDeletedOrPending(env, targetFile)) return null;
+    if (dateFilter) {
+      const tf = await env.FTS.prepare(`SELECT date FROM files WHERE filename = ?`).bind(targetFile).first<{ date: string | null }>();
+      const td = tf?.date ?? "";
+      if (td.length !== 10 || (dateFilter.from && td < dateFilter.from) || (dateFilter.to && td > dateFilter.to)) return null;
+    }
+    return edgeId;
+  };
   return new Response(JSON.stringify({
     id, filename, chunkIndex: index, content: await obj.text(),
-    next: next?.id ?? null, prev: prev?.id ?? null, file: file ?? null,
+    next: await safeNav(next?.id), prev: await safeNav(prev?.id), file: file ?? null,
   }), { headers: json });
 }
 
@@ -1550,7 +1572,7 @@ async function handleGraphBackfill(request: Request, env: Env, corsHeaders: Reco
   const touched: string[] = [];
   for (const obj of listed.objects) {
     const filename = obj.key.replace("originals/", "");
-    if (!/^[A-Za-z0-9._-]+\.md$/.test(filename)) { skipped++; continue; }
+    if (!isStoredName(filename)) { skipped++; continue; }
     const count = await env.FTS.prepare(`SELECT COUNT(*) AS n FROM chunk_map WHERE filename = ?`).bind(filename).first<{ n: number }>();
     const total = Number(count?.n ?? 0);
     if (total <= 0) { skipped++; continue; }

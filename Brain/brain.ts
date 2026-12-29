@@ -97,6 +97,7 @@ import {
 } from "./wake-bridge";
 import { browserEnv, mergeDisallowedTools, pipeWebWiring, runWebTool, WEB_TOOL_NAMES, webConfigFromEnv, webStatusLine, webToolDefs, webToolPlan, type WebConfig, type WebToolPlan } from "./web-tools";
 import { adapterCacheKey, adapterKnobMismatches, adapterPlanFromUnit, adapterUnitArgs, adapterUnitName, assessAdapter, createAdapterGate, ensureGptAdapterReady, gptAdapterContract, headStateCommit, snapshotFileBytes, headStateFor, isGptConnectionFailure, LEGACY_ADAPTER, loadHeadState, prepareMove, type AdapterContract, type AdapterPaths, type AdapterProbe, type AdapterStartPlan, type AdapterUnitSnapshot, type HeadState, type HeadStateCommit } from "./move";
+import { openTerminal } from "./terminal-loss";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -1685,7 +1686,8 @@ function channelBlockSpeaker(openTag: string, block: string, userName: string): 
 
 export function splitArchiveUserBlocks(content: string, isHuman: boolean, userName = USER_NAME): Array<{ speaker: string; content: string }> {
   const matches = [...content.matchAll(/<channel\b([^>]*)>[\s\S]*?<\/channel>/g)];
-  if (matches.length >= 2) {
+  // A person may quote such a tag; alone it only counts where no person typed it.
+  if (matches.length >= (isHuman ? 2 : 1)) {
     const remainder = content.replace(/<channel\b[^>]*>[\s\S]*?<\/channel>/g, "").trim();
     const allTagged = matches.every((m) => /\bsource="[^"]+"/.test(m[1]) && /\bmessage_id="[^"]*"/.test(m[1]));
     if (!remainder && allTagged) {
@@ -5117,7 +5119,7 @@ export async function applyEffort(state: RuntimeState, raw: string | undefined, 
 
 /** Switches the model on the running pipe; the conversation stays. Returns
  * false (restart instead) when there is no idle pipe or the CLI refuses. */
-async function switchModelLive(state: RuntimeState, head: HeadSpec, model: string): Promise<boolean> {
+async function switchModelLive(state: RuntimeState, head: HeadSpec, model: string, next: HeadSpec = { ...head, model }): Promise<boolean> {
   const pipe = state.pipe;
   if (head.name === "gpt" || !isClaudeCliPipe(head) || !pipe?.isAlive() || pipe.isBusy()) return false;
   const live = await pipe.setModel(model);
@@ -5125,7 +5127,8 @@ async function switchModelLive(state: RuntimeState, head: HeadSpec, model: strin
     logEvent({ type: "model_switch_live_refused", head: head.name, model, error: live.error ?? null });
     return false;
   }
-  state.head = { ...head, model };
+  // Helpers of the running CLI keep the model they started with until its next start.
+  state.head = next;
   state.model = model;
   state.drift = PROJECTION.drift.initial();
   state.servedModel = undefined;
@@ -5321,7 +5324,9 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
         } finally { pendingHeadChoices--; }
       }
       const keepWindow = parsed.name === current.name && !(parsed.name === "claude" && !parsed.model && !parsed.transport);
-      const next = resolveHeadChoice(parsed.name, headEnvironment(), { ...parsed, contextWindow: keepWindow ? current.contextWindow : undefined });
+      let next = resolveHeadChoice(parsed.name, headEnvironment(), { ...parsed, contextWindow: keepWindow ? current.contextWindow : undefined });
+      // Kimi's models differ in their window, so another model brings its own.
+      if (keepWindow && next.name === "kimi" && next.model !== current.model) next = resolveHeadChoice(parsed.name, headEnvironment(), parsed);
       if (next.unavailable) return { text: `head ${parsed.name}: ${next.unavailable} — not switched` };
       const chosenEffort = await targetEffort(state, next, parsed.effort);
       if (!chosenEffort.ok) return { text: chosenEffort.error };
@@ -5348,7 +5353,7 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
         if (next.model === current.model && !state.drift?.substrateDrift) {
           return { text: `head = ${current.name} (${current.transport}, ${current.model}); unchanged, the running pipe stays` };
         }
-        if (next.model !== current.model && await switchModelLive(state, current, next.model)) {
+        if (next.model !== current.model && await switchModelLive(state, current, next.model, next)) {
           return { text: `head = ${current.name} (${current.transport}, ${next.model}); history preserved; switched live, no restart (the new model reads the conversation uncached once); watchdog warn ${thresholds(state).warn} / cut ${thresholds(state).cut}` };
         }
       }
@@ -5395,6 +5400,8 @@ export async function handleCommand(state: RuntimeState, line: string, source: "
       if ((head.name === "gpt" && /^claude-/i.test(argument)) || (head.name === "claude" && /^(gpt-|o\d)/i.test(argument))) {
         return { text: `model ${argument} does not fit head ${head.name} — not switched. Use /head ${/^claude-/i.test(argument) ? "claude" : "gpt"} ${argument}` };
       }
+      // Names and windows are resolved in one place.
+      if (head.name === "kimi") return handleCommand(state, `/head kimi ${argument}`, source, headLockHeld);
       const persistError = await persistHeadChoice(state, { ...head, model: argument });
       if (persistError) return { text: `model ${argument}: ${persistError} — not switched` };
       if (argument === head.model && !state.drift?.substrateDrift) return { text: `model = ${argument} (head ${head.name}); unchanged` };
@@ -6414,7 +6421,7 @@ async function main(): Promise<void> {
     }, GREET_DELAY_MS);
   }
 
-  const rl = readline.createInterface({ input, output, prompt: "> " });
+  const rl = openTerminal(input, output, process.stderr, (error) => logEvent({ type: "terminal_failed", error }));
   liveReadline = rl;
   const brainEcho = createBrainEcho();
   rl.on("line", (raw) => {

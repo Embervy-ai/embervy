@@ -77,16 +77,17 @@ function commandRoutes(dataDir: string, options: {
   const routes = new Map<string, Function>();
   const register = (path: string, handler: Function) => routes.set(path, handler);
   new Function("deps", `
-    const { app, appendFileSync, INBOX, OUTBOX, JsonlHistory, brainMenuCommand, cleanReplyTo,
+    const { app, appendInbox, INBOX, OUTBOX, JsonlHistory, brainMenuCommand, cleanReplyTo,
       readBrainControl, fetch, BRAIN_HEADS_TIMEOUT_MS, shapeBrainHeads, log } = deps;
-    const BRAIN_HARNESS = true;
+    const BRAIN_HARNESS = true, voiceSlotsOpen = 0, voiceDeliverChain = Promise.resolve();
     const claudeCodeCutAvailable = () => false;
     const generateId = () => crypto.randomUUID();
     const S = key => key;
     const process = { stderr: { write: log } };
     ${new Bun.Transpiler({ loader: "ts" }).transformSync(code)}
   `)({
-    app: { get: register, post: register }, appendFileSync,
+    app: { get: register, post: register },
+    appendInbox: (entry: object) => appendFileSync(join(dataDir, "inbox.jsonl"), JSON.stringify(entry) + "\n"),
     INBOX: join(dataDir, "inbox.jsonl"), OUTBOX: join(dataDir, "outbox.jsonl"),
     JsonlHistory, brainMenuCommand, cleanReplyTo, shapeBrainHeads,
     readBrainControl: () => options.control === undefined ? { port: 3910, token: CONTROL_TOKEN } : options.control,
@@ -363,6 +364,9 @@ async function startHouse(env: Record<string, string>, brainEnvText: string, hou
     writeFileSync(file, `#!/bin/sh\necho "${name} $*" >> "$STUB_LOG"\nexit 0\n`);
     chmodSync(file, 0o755);
   }
+  // No installed Claude Code: the model list must not depend on the machine running the tests.
+  writeFileSync(join(binDir, "claude"), "#!/bin/sh\nexit 1\n");
+  chmodSync(join(binDir, "claude"), 0o755);
   writeFileSync(join(binDir, "setsid"), `#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ['STUB_LOG'], 'a') as f: f.write('setsid '+ ' '.join(sys.argv[1:])+'\\n')

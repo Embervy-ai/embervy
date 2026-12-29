@@ -33,6 +33,19 @@ import { checkDocumentClaims, collectFacts, compareFacts, factsRecord, handbookV
 
 import * as houseDocs from "./house-docs";
 
+test("a Kimi house is documented with the model and thresholds it runs on", () => {
+  const home = fixture();
+  const facts = (profile: string) => {
+    writeFileSync(join(home, "Brain/brain.env"), `BRAIN_HEAD=kimi\nKIMI_CODE_KEY=fixture\n${profile}`);
+    const { model, watchdog } = collectFacts(home, { owner: ROOT_OWNER, queryUnits: false }).facts;
+    return { model, ...watchdog };
+  };
+  const flash = { model: "k3.2-flash", warn: 838_860, cut: 943_718 };
+  expect(facts("")).toEqual(flash);
+  expect(facts("BRAIN_KIMI_MODEL=kimi-for-coding\n")).toEqual(flash);
+  expect(facts("BRAIN_KIMI_MODEL=k3\n")).toEqual({ model: "k3", warn: 209_715, cut: 235_929 });
+});
+
 test("a failed network interface query leaves the public address undefined", () => {
   const interfaces = houseDocs.availableInterfaces(() => { throw new Error("Access denied"); });
   expect(interfaces).toEqual({});

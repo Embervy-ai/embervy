@@ -33,7 +33,8 @@ async function httpHeader(system: string, prompt: string, messagesApi: boolean):
     headers["x-api-key"] = key!;
   }
   const body = messagesApi
-    ? { model: model.replace(/\[[^\]]+\]$/, ""), max_tokens: 1024, system, messages: [user] }
+    // These models may think first, and thinking counts against max_tokens.
+    ? { model: model.replace(/\[[^\]]+\]$/, ""), max_tokens: 8192, system, messages: [user], ...(head === "kimi" ? { output_config: { effort: "low" } } : {}) }
     : { model: model.replace(/\[1m\]$/, ""), messages: [{ role: "system", content: system }, user], stream: false };
   // A redirect must not forward the transcript to another endpoint.
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body),

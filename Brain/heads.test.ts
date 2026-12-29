@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agyLoginAvailable, gptLoginAvailable, headChoices, pipeUnsetEnv, resolveHead, visibleHeadNames } from "./heads";
+import { resolveHeadChoice, agyLoginAvailable, gptLoginAvailable, headChoices, pipeUnsetEnv, resolveHead, visibleHeadNames } from "./heads";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,7 +129,7 @@ test("Kimi is the Anthropic-compatible coding pipe, not the OpenAI API transport
   const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key" });
   expect(head.transport).toBe("pipe");
   expect(head.endpoint).toBe("https://api.kimi.com/coding");
-  expect(head.model).toBe("kimi-for-coding");
+  expect(head.model).toBe("k3.2-flash");
   expect(head.contextWindow).toBe(1_048_576);
   expect(head.pipeEnv.ANTHROPIC_BASE_URL).toBe(head.endpoint);
   expect(head.pipeEnv.ANTHROPIC_AUTH_TOKEN === head.apiKey).toBe(true);
@@ -137,14 +137,39 @@ test("Kimi is the Anthropic-compatible coding pipe, not the OpenAI API transport
 });
 
 test("active coding models use the same context window for the head and the pipe", () => {
-  for (const model of ["kimi-for-coding", "k3.1-pro", "k3.1-pro-highspeed"]) {
+  for (const model of ["k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed"]) {
     const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: model });
     expect(head.contextWindow).toBe(1_048_576);
     expect(head.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1048576");
   }
-  const fast = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "kimi-for-coding-highspeed" });
+  const fast = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "k3-256k" });
   expect(fast.contextWindow).toBe(262_144);
   expect(fast.pipeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
+});
+
+test("a house set up with a retired Kimi model runs on its successor, from the settings and from the saved head", () => {
+  for (const [old, successor] of [["kimi-for-coding", "k3.2-flash"], ["kimi-for-coding-highspeed", "k3.1-pro-highspeed"]] as const) {
+    expect(resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: old }).model).toBe(successor);
+    const saved = resolveHeadChoice("kimi", { KIMI_CODE_KEY: "not-a-real-key" }, { model: old, contextWindow: 1_048_576, transport: "pipe" });
+    expect([saved.model, saved.contextWindow]).toEqual([successor, 1_048_576]);
+  }
+  expect(resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "k3.1-pro" }).model).toBe("k3.1-pro");
+  expect(resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "kimi-for-coding[1m]" }).model).toBe("k3.2-flash");
+  // A window the owner set, or the saved one, stays.
+  const small = resolveHeadChoice("kimi", { KIMI_CODE_KEY: "not-a-real-key" }, { model: "kimi-for-coding-highspeed", contextWindow: 262_144, transport: "pipe" });
+  expect([small.model, small.contextWindow]).toEqual(["k3.1-pro-highspeed", 262_144]);
+});
+
+test("helpers of a Kimi head ask Kimi for a model that it knows", () => {
+  const tiers = ["OPUS", "SONNET", "HAIKU", "FABLE"].map(tier => `ANTHROPIC_DEFAULT_${tier}_MODEL`);
+  const head = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "kimi-for-coding" });
+  expect(tiers.map(key => head.pipeEnv[key])).toEqual(tiers.map(() => "k3.2-flash"));
+  const chosen = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", BRAIN_KIMI_MODEL: "k3.1-pro", ANTHROPIC_DEFAULT_HAIKU_MODEL: "k3.2-flash" });
+  expect(tiers.map(key => chosen.pipeEnv[key])).toEqual(["k3.1-pro", "k3.1-pro", "k3.2-flash", "k3.1-pro"]);
+  const stale = resolveHead("kimi", { KIMI_CODE_KEY: "not-a-real-key", ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-for-coding-highspeed", ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-5" });
+  expect(tiers.map(key => stale.pipeEnv[key])).toEqual(["k3.2-flash", "k3.2-flash", "k3.1-pro-highspeed", "k3.2-flash"]);
+  const claude = resolveHead("claude", {});
+  expect(tiers.some(key => key in claude.pipeEnv)).toBe(false);
 });
 
 test("login and catalog require a readable file under the configured home", async () => {

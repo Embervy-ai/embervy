@@ -31,7 +31,7 @@ checking, and running Brain by hand.
 | `sense.ts`, `pins.ts`, `pins-house.ts`, `time-marks.ts` | the sense block before every turn: clock, calendar, weather, window, due reminders, pins, time marks |
 | `drift-guard.ts`, `projection.ts`, `account.ts`, `jump.ts`, `aliases.ts`, `lock.ts` | ordered vs. served model (reported, never acted on), what of the history reaches a head (every message as written), the Claude account the pipe runs on (the login of your Claude Code, one account), moving the agent to another harness (not part of this build), other names for settings and stored values (settings of a house from before the rename, through shared/scripts/legacy-names.ts; stored values none), one resident at a time |
 | `texts.ts`, `texts-de.ts` | built-in messages, keyed by the English text, in English (`texts-de.ts` is an empty table); a house translates only the notices Brain sends to the app, in the app's `Claude/app/strings.local.json`, object `"brain"` (the keys: `bun Brain/texts.ts --app-notices`; `BRAIN_STRINGS_FILE` names another file); what the head reads stays English |
-| `house-map.ts`, `live-view.ts`, `secure-temp.ts` | the generated map of this folder, terminal live view, small helpers |
+| `house-map.ts`, `live-view.ts`, `secure-temp.ts`, `terminal-loss.ts` | the generated map of this folder, terminal live view, small helpers |
 | `scripts/brain-loop.sh` | restart loop (tmux); every restart is a fresh session with the bridge |
 | `scripts/brain-loop-wrapper.sh` | systemd entry for the loop |
 | `scripts/brain-watchdog.sh`, `scripts/brain-cutoff.sh` | window watchdog and the cut (SIGTERM → archive → exit → the loop respawns) |

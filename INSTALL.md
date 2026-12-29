@@ -194,7 +194,7 @@ If several accounts are listed, choose one for all workers and resources.
 ## 1. Clone the repo
 
 ```bash
-git clone <your-fork-of-Embervy>.git embervy
+git clone https://github.com/Embervy-ai/embervy.git
 cd embervy
 ```
 
@@ -605,7 +605,7 @@ bun --version
 # (optional) install cloudflared if you want a public tunnel for the app:
 # curl -fsSL https://pkg.cloudflare.com/install.sh | bash && apt install -y cloudflared
 
-git clone <your-fork-of-Embervy>.git /opt/embervy
+git clone https://github.com/Embervy-ai/embervy.git /opt/embervy
 cd /opt/embervy
 export EMBERVY_HOME=/opt/embervy
 umask 077
@@ -1280,10 +1280,10 @@ wins for duplicate loop settings), then restart the loop while idle:
 ```dotenv
 EMBERVY_BACKEND=kimi
 KIMI_CODE_KEY=your-kimi-coding-key
-# Default model; other model names default to a 262144-token window.
-EMBERVY_KIMI_MODEL=kimi-for-coding
-# Optional window override; without it kimi-for-coding uses 1048576 tokens.
-# EMBERVY_KIMI_CONTEXT=1048576
+# Default model. k3.1-* and k3.2-* use a 1048576-token window, other names 262144.
+EMBERVY_KIMI_MODEL=k3.2-flash
+# Optional window override, for example when your plan has a smaller window.
+# EMBERVY_KIMI_CONTEXT=262144
 # Optional fixed thresholds, retained instead of the scaled defaults:
 # WATCHDOG_WARN_TOKENS_KIMI=180000
 # WATCHDOG_CUT_TOKENS_KIMI=210000
@@ -1301,7 +1301,7 @@ instead; this setting is for the Claude Code loop only.
 The loop sets both `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that window. Default warn/cut thresholds
 are `floor(window * 180000 / 262144)` and `floor(window * 210000 / 262144)`:
-720000/840000 for `kimi-for-coding`, 180000/210000 for other models at their
+720000/840000 for `k3.1-*` and `k3.2-*`, 180000/210000 for other models at their
 default window. Explicit `WATCHDOG_WARN_TOKENS_KIMI` and
 `WATCHDOG_CUT_TOKENS_KIMI` values still win independently; generic watchdog
 settings do not replace these defaults. Keep explicit thresholds below the
@@ -1328,7 +1328,7 @@ Set `EMBERVY_BRIDGE_MODE` (default `turns`) to `sessions` in the house `.env` or
 |---|---:|---:|
 | Claude / GLM | 800000 | 900000 |
 | GPT | 200000 | 220000 |
-| Kimi (`kimi-for-coding`, 1048576-token window) | 720000 | 840000 |
+| Kimi (`k3.1-*` and `k3.2-*`, 1048576-token window) | 720000 | 840000 |
 | Kimi (other models, 262144-token window) | 180000 | 210000 |
 | MiniMax | 150000 | 180000 |
 
@@ -1738,6 +1738,7 @@ BRAIN_CLAUDE_CWD=/opt/embervy
 BRAIN_CLAUDE_SETTINGS=/opt/embervy/Brain/pipe-settings.json
 BRAIN_CLAUDE_SETTING_SOURCES=project,local
 BRAIN_CLAUDE_LOGIN_CHECK=1
+BRAIN_CLAUDE_MODEL=claude-opus-5-6[1m]
 BRAIN_CLAUDE_CONTEXT=1000000
 BRAIN_CLAUDE_WATCHDOG_WARN=800000
 BRAIN_CLAUDE_WATCHDOG_CUT=900000
@@ -1758,8 +1759,9 @@ printf 'BRAIN_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" >> Brain/brain.env
 chmod 600 Brain/brain.env
 ```
 
-This starts with the built-in Claude model; `BRAIN_CLAUDE_MODEL` can
-select another model with the configured window. For a Claude first
+This starts with the model named in `BRAIN_CLAUDE_MODEL`; any other
+Claude model with the configured window works too, and the Brain menu
+switches later. For a Claude first
 head, use an existing Claude login on the service account, or run
 `ENABLE_CLAUDEAI_MCP_SERVERS=false claude --setting-sources project,local` once to sign in. Shared login
 usage and distinct ports/sockets follow "Building a second house on the

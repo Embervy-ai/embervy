@@ -68,10 +68,10 @@ test("server forwards the house input guard setting and preserves the Brain bypa
   const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
   for (const brain of [false, true]) for (const mode of [undefined, "known"]) {
     const delivered: unknown[] = [], notices: any[] = [];
-    const deliver = new Function("BRAIN_HARNESS", "captureFirstStartPane", "deliverUnlessFirstStart", "envValue", "appendFileSync", "INBOX", "generateId", "appendToOutbox", "broadcastToClients", code + "return deliverChatMessage;")(
+    const deliver = new Function("BRAIN_HARNESS", "captureFirstStartPane", "deliverUnlessFirstStart", "envValue", "appendInbox", "generateId", "appendToOutbox", "broadcastToClients", code + "return deliverChatMessage;")(
       brain, async () => unknownQuestion, deliverUnlessFirstStart,
       (name: string) => envValue(name, { EMBERVY_INPUT_GUARD: mode }),
-      (_file: string, text: string) => delivered.push(JSON.parse(text)), "inbox", () => "notice-1", (msg: any) => notices.push(msg), () => {},
+      (entry: unknown) => delivered.push(entry), () => "notice-1", (msg: any) => notices.push(msg), () => {},
     );
     const msg = { id: "message-1", text: "hello", ts: "now", type: "text" };
     expect(await deliver(msg)).toBe(brain || mode === "known");
@@ -261,9 +261,9 @@ function serverDelivery(capture: () => Promise<string>, brain = false) {
   expect(start).toBeGreaterThan(-1);
   const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
   const inbox: any[] = [], outbox: any[] = [], events: any[] = [];
-  const deliver = new Function("BRAIN_HARNESS", "captureFirstStartPane", "deliverUnlessFirstStart", "envValue", "appendFileSync", "INBOX", "generateId", "appendToOutbox", "broadcastToClients", code + "return deliverChatMessage;")(
+  const deliver = new Function("BRAIN_HARNESS", "captureFirstStartPane", "deliverUnlessFirstStart", "envValue", "appendInbox", "generateId", "appendToOutbox", "broadcastToClients", code + "return deliverChatMessage;")(
     brain, capture, deliverUnlessFirstStart, () => undefined,
-    (_file: string, text: string) => inbox.push(JSON.parse(text)), "inbox", () => crypto.randomUUID(),
+    (entry: any) => inbox.push(entry), () => crypto.randomUUID(),
     (msg: any) => outbox.push(msg), (event: any) => events.push(event),
   );
   return { deliver: () => deliver({ id: crypto.randomUUID(), text: "hello", ts: "now", type: "text" }), inbox, outbox, events };

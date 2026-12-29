@@ -476,6 +476,51 @@ export async function runDaemon(env: Env, pause?: RetryPause, modelPause: RetryP
   }
 }
 
+// Nothing new for this many model runs ends the working nights even if the model keeps proposing.
+const NIGHTS_AFTER_NEWEST_MAX = 14;
+/** A night is quiet when successful model runs in at least two nights (noon to noon) have seen the newest observation and nothing they
+ * proposed still waits for its second night: moods, resolutions and merges only take effect when proposed again.
+ * The worker's own notes are no news, and imported entries count from the day they came into the house
+ * (a date in the future is none). */
+async function quietNight(env: Env): Promise<boolean> {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(DISTINCT date(started_at, '-12 hours')) AS n FROM daemon_runs
+     WHERE ok = 1 AND COALESCE(mode, '') <> 'quiet'
+       AND started_at > COALESCE((SELECT MAX(MAX(CASE WHEN datetime(ts) <= datetime('now', '+1 day') THEN datetime(ts) ELSE '' END, COALESCE(datetime(migrated_at), ''))) FROM events_hot
+                                  WHERE kind = 'observation' AND COALESCE(source, '') <> 'daemon'), '')`,
+  ).first<{ n: number }>();
+  const runs = row?.n ?? 0;
+  if (runs < 2) return false;
+  if (runs >= NIGHTS_AFTER_NEWEST_MAX) return true;
+  // A proposal has had its second night once a successful run began at least twelve hours after it;
+  // failed nights in between do not count, however old the proposal has become.
+  const unanswered = (column: string) => `${column} >= (SELECT datetime(MAX(started_at), '-12 hours') FROM daemon_runs WHERE ok = 1 AND COALESCE(mode, '') <> 'quiet')`;
+  for (const waiting of [
+    `SELECT 1 AS n FROM mood_state WHERE id = 1 AND pending_label IS NOT NULL AND ${unanswered("pending_at")}`,
+    `SELECT 1 AS n FROM consolidation_proposals WHERE ${unanswered("proposed_at")} LIMIT 1`,
+    `SELECT 1 AS n FROM resolution_proposals WHERE ${unanswered("proposed_at")} LIMIT 1`,
+  ]) {
+    try { if (await env.DB.prepare(waiting).first()) return false; }
+    catch (error) { if (!String(error).includes("no such table")) throw error; }
+  }
+  return true;
+}
+
+/** The scheduled night. Without anything new it records a quiet run and calls no model;
+ * a manual run (`POST /daemon/run`) always calls it. */
+export async function runNight(env: Env, pause?: RetryPause, modelPause: RetryPause = waitFor): Promise<{ ok: boolean; mode: string; reason?: string }> {
+  let quiet = false;
+  // If the check itself fails, the ordinary run decides and records what is wrong.
+  try { quiet = await quietNight(env); } catch (error) { console.error("quiet-night check failed:", String(error).slice(0, 200)); }
+  if (!quiet) return runDaemon(env, pause, modelPause);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO daemon_runs (mode, ok, finished_at, events_seen) VALUES ('quiet', 1, datetime('now'), 0)`,
+    ).run();
+  } catch (error) { throw daemonFailure(error, "write_failed"); }
+  return { ok: true, mode: "quiet", reason: "no new observations" };
+}
+
 async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelPause: RetryPause): Promise<{ ok: boolean; mode: string; reason?: string }> {
   if (!env.OPENROUTER_API_KEY) return { ok: false, mode: "?", reason: "OPENROUTER_API_KEY missing" };
   const invocationBudget = invocationBudgets.get(env.DB);

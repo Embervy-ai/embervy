@@ -16,7 +16,7 @@ export function thoughtQueries(cls: { rag_queries: Query[]; turn_category?: stri
 }
 
 export const THOUGHT_FIND_ARGS = {
-  kind: "observation", mode: "hybrid", recency_boost: false, touch: false,
+  kind: "observation", mode: "hybrid", recency_boost: false, touch: false, include_json: true,
 } as const;
 
 export function parseThoughts(response: any): unknown[] {

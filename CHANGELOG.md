@@ -2,6 +2,48 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.1.0 (2026-12-30)
+
+### After updating
+
+- **Deploy the memory worker and the archive worker again** (`shared/memory/README.md` and `shared/rag/README.md`, "Deploy"). Deploy the archive worker first: the memory worker's new way of going through the chronicle asks it. No migration has to be run.
+- Restart the app and reload it once on each device. Brain takes its part with the next cut.
+- **Look at the doctor once.** It now names the day your Claude sign-in ends.
+
+### Finding memories
+
+- **Going through instead of searching.** A search brings the best matches, never all of them. `find` and `recall` now have a second way, `mode: "enumerate"`: everything from a period or about a topic, in order of time, page by page, with the total and a clear end. For the chronicle it can give one line per session with its topics and summary, and it says what it could not cover: files without a date, entries of which only a summary is at hand, or anything that changed between two pages. The handbook tells the agent when to use which: overviews, summaries, the order of events and "how many" need the complete list.
+- **Search results in Lore are shorter and fairer.** Short entries come whole, long ones as the passage that fits the question, with a number to load the rest. One long todo no longer pushes everything else out of the answer, and the same text is no longer sent twice.
+- **Single passages of the chronicle can be loaded in full**, with their neighbours.
+- **Journals stay out of every search.** `find` could still bring them up by keyword. The agent reads them with the `journal` tool.
+- **New sessions are filed at paragraphs.** Passages used to be cut every thousand characters, often in the middle of a word. Sessions already in the archive stay as they are.
+- **The age of a Lore entry is weighed as described.** The half-life was in truth fourteen and a half days instead of twenty-one, and entries with an unusual date were pushed back further than the oldest ones.
+- **A figure next to a name is no session.** "Session 97.4" was read as session 97, and everything else was left out without a word. An empty answer now also says when it only looked in one session.
+
+### The house speaks up in time
+
+- **The end of the Claude sign-in is announced.** A stored Claude sign-in ends on a fixed day, however often Claude Code renewed it in between; until now a house noticed only when its agent stopped answering. The doctor warns ten days ahead, and in the last five days the app offers the new sign-in above the chat, while the agent keeps working.
+- **An old Claude Code program is named.** It updates itself only in an interactive session, which Brain never opens, and new Claude models appear only after an update. After three weeks the doctor compares the installed version with the current stable one. It asks `registry.npmjs.org` for the version number and changes nothing by itself.
+- **Claude Code houses: the app's model list comes from the installed program.** It used to be written into the app and did not know new models.
+- **Nights without anything new cost nothing.** Once two nights have worked through the newest observations and nothing they proposed is waiting for its second night, the nightly worker calls no model until the agent writes an observation or old memories are imported. Fading, resting and repairs run every night as before.
+- **Kimi houses move on before their model disappears.** Kimi retires `kimi-for-coding` (K2.8 Preview), until now the default here, and `kimi-for-coding-highspeed` on 12 January 2027. The default is now `k3.2-flash`, which the same plans include, with the full window of a million tokens. A house whose settings or saved head still carry an old name runs on the successor after its next restart or cut. A context window that you set yourself, or that the saved head carries, stays. If you changed `Brain/heads.ts`, `Claude/scripts/start-claude-loop.sh` or `Claude/scripts/session-to-rag.sh`, take the new version of that file before 12 January. You can choose `k3.1-pro` if your plan has it; the smaller plans give it 262,144 tokens, so set `BRAIN_KIMI_CONTEXT` (Claude Code: `EMBERVY_KIMI_CONTEXT`) to that first.
+- **Kimi: helpers and archive headers work with the new models.** Helpers that ask for a model tier, such as `haiku`, used to reach Kimi under Anthropic's model names, which Kimi stops replacing on 31 December 2026; they now run on the house's own Kimi model. The new models always think first, and the space for an archive header was too small for that, so it is larger now.
+- **Kimi on Claude Code: `k3.1-*` uses its full window** of 1,048,576 tokens, as it already did in Brain. Set `EMBERVY_KIMI_CONTEXT` if your plan gives it less.
+- **`/model` and `/head` give a Kimi model its own window.** Switching from a large one to `k3` used to keep the million, and the cut would have come too late. In Brain, `BRAIN_KIMI_CONTEXT=1048576`, which the installer used to write, now counts only for `k3.1-*` and `k3.2-*`.
+- **A session ends properly when the server shuts down.** tmux goes in the same moment, and Brain stumbled over its lost terminal before the session was in the archive. Nothing was lost, the next start filed it, but under a number like `41.1` instead of `42`. Brain now finishes its archive first.
+
+### App
+
+- **Voice messages appear at once.** The app confirms a recording as soon as it is stored and listens to it afterwards. A restart in between loses nothing: the recording is heard afterwards. If the disk is full, confirmed recordings wait in their order until there is room. Voice messages keep their order, and words typed right behind one wait a few seconds for it.
+- **Claude Code houses with another engine** no longer offer Claude's models, which that engine does not know.
+- **A refused message says why.** Opened under an address the house does not know, the app said only "Message not confirmed". It now names the address as the reason.
+
+### Updates and archive
+
+- **A single mail or room message bears its sender's name** in the archive and in the bridge. Alone in a turn it used to stand under the name of the house's person.
+- **An unfinished update begins with what matters:** your own changes are safe. Then it names the two ways to go on.
+- **Files stored under old names** with spaces, brackets or umlauts can be read and removed again. Uploads accept plain names, as before, but none with a leading or a doubled dot.
+
 ## 1.0.18 (2026-12-23)
 
 ### After updating

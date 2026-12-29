@@ -2534,7 +2534,7 @@
       }
       const data = await res.json();
       if (!res.ok || data?.ok !== true || typeof data.id !== "string" || !data.id || data.blocked) {
-        const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid"].includes(data?.code) ? data.code : "chat.sendFailed";
+        const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid", "chat.wrongAddress"].includes(data?.code) ? data.code : "chat.sendFailed";
         if (code !== "chat.sendFailed" && pendingTextSend === sentAttempt) pendingTextSend = null;
         throw new Error(code);
       }
@@ -2556,8 +2556,8 @@
       // Never replace a new value entered while this request was in flight.
       if (keyField && !keyFieldInput.value) { setKeyFieldOpen(true); keyFieldInput.value = keyField; keyFieldInput.style.height = "auto"; keyFieldInput.style.height = Math.min(keyFieldInput.scrollHeight, 96) + "px"; }
       restoreCaption();
-      const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid"].includes(error?.message) ? error.message : "chat.sendFailed";
-      window.alert(code === "chat.sendFailed" ? t("chat.sendFailed") : t(code));
+      const code = ["keyField.tooLarge", "keyField.command", "keyField.invalid", "chat.wrongAddress"].includes(error?.message) ? error.message : "chat.sendFailed";
+      window.alert(code === "chat.sendFailed" ? t("chat.sendFailed") : code === "chat.wrongAddress" ? t("chat.wrongAddress") : t(code));
     } finally {
       messageSending = false;
       sendBtn.disabled = false;
@@ -4665,11 +4665,21 @@
         modelToggle.hidden = true;
         showBrainMenuButton(data.substrate === "brain");
         if (data.substrate === "brain") await loadBrainMenu();
+        else claudeAuthEnabled = data.claudeSignIn === true;
         return;
+      }
+      if (res.ok) modelToggle.hidden = false;
+      if (res.ok && data.ok && Array.isArray(data.models) && data.models.length) {
+        // The installed Claude Code program names its models; the built-in options are only the fallback.
+        modelToggle.replaceChildren(...data.models.map(m => new Option(m.label, m.id)));
+        const current = data.model || "";
+        if (!current) { modelToggle.add(new Option("—", ""), 0); modelToggle.value = ""; }
       }
       if (res.ok && data.ok && data.model) {
         const has = [...modelToggle.options].some(o => o.value === data.model);
-        if (has) modelToggle.value = data.model;
+        // Never show another model than the current one, also when the program's list is missing.
+        if (!has) modelToggle.add(new Option(data.model, data.model), 0);
+        modelToggle.value = data.model;
       }
       if (res.ok && data.ok) await loadBrainMenu();
       // Claude Code's model capability enables auth even without a Claude menu head.
@@ -4683,6 +4693,7 @@
     syncModel();
     modelToggle.addEventListener("change", async () => {
       const next = modelToggle.value;
+      if (!next) return;
       modelToggle.classList.add("switching");
       try {
         const res = await fetch("/api/internal/model", {
@@ -4710,8 +4721,11 @@
   function renderClaudeAuth(data) {
     const banner = claudeAuthEl("banner");
     if (!banner) return;
-    banner.hidden = data.expired !== true;
-    claudeAuthEl("text").textContent = data.kept ? t("claudeAuth.kept") : t("claudeAuth.resend");
+    const ending = data.expired !== true && data.endsAt ? new Date(data.endsAt) : null;
+    banner.hidden = data.expired !== true && !ending;
+    claudeAuthEl("text").textContent = ending
+      ? t("claudeAuth.ending", { date: ending.toLocaleDateString(I18N.language || undefined, { weekday: "long", day: "numeric", month: "long" }) })
+      : data.kept ? t("claudeAuth.kept") : t("claudeAuth.resend");
     claudeAuthEl("start").textContent = claudeAuthRetry ? t("brainMenu.claudeSignIn.again") : t("claudeAuth.again");
     claudeAuthEl("guide").textContent = t("brainMenu.claudeSignIn.step2");
     claudeAuthEl("link").textContent = t("claudeAuth.open");

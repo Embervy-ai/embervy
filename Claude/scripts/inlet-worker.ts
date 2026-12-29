@@ -132,7 +132,7 @@ async function memoryFindResponse(query: string, limit: number, extra = {}, sign
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "find", arguments: { query, limit, ...extra } },
+      params: { name: "find", arguments: { query, limit, include_json: true, ...extra } },
     }),
     signal,
   });

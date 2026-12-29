@@ -188,12 +188,14 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
     case "kimi": {
       const key = pick(env, "BRAIN_KIMI_API_KEY", "KIMI_CODE_KEY");
       const base = pick(env, "BRAIN_KIMI_BASE", "EMBERVY_KIMI_BASE") || "https://api.kimi.com/coding";
-      const model = pick(env, "BRAIN_KIMI_MODEL", "EMBERVY_KIMI_MODEL") || "kimi-for-coding";
-      const kimi1m = model === "kimi-for-coding" || /^k3\.1(?:-|$)/i.test(model);
-      const window = num(env, "BRAIN_KIMI_CONTEXT", kimi1m ? 1_048_576 : 262_144);
+      const model = currentKimiModel(pick(env, "BRAIN_KIMI_MODEL", "EMBERVY_KIMI_MODEL") || "k3.2-flash");
+      const kimi1m = /^k3\.[12](?:-|$)/i.test(model);
+      const configured = num(env, "BRAIN_KIMI_CONTEXT", 0);
+      // The installer once wrote the million for every house; it describes the k3.1 and k3.2 models only.
+      const window = configured && (kimi1m || configured !== 1_048_576) ? configured : kimi1m ? 1_048_576 : 262_144;
       return {
         name, transport: "pipe", pipeKind: "claude-cli", endpoint: base, apiKey: key, model, contextWindow: window,
-        pipeEnv: { ...engineEnv(base, key, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) },
+        pipeEnv: { ...engineEnv(base, key, window), CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window), ...kimiTierModels(env, model) },
         unavailable: key ? null : "KIMI_CODE_KEY (or BRAIN_KIMI_API_KEY) is not set",
         ...(!key ? { unavailableReason: "missing-key" as const } : {}),
       };
@@ -225,6 +227,25 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
 }
 
 // Kimi's default window depends on the model; engine and watchdog windows must agree.
+/**
+ * Kimi's provider withdraws these names. Houses carry them in brain.env and in the saved head,
+ * so each one leads to the successor that the same plans include; otherwise the head stops answering.
+ */
+const KIMI_SUCCESSORS: Readonly<Record<string, string>> = { "kimi-for-coding": "k3.2-flash", "kimi-for-coding-highspeed": "k3.1-pro-highspeed" };
+export function currentKimiModel(model: string): string {
+  return KIMI_SUCCESSORS[model.replace(/\[1m\]$/i, "")] ?? model;
+}
+
+/** Helpers ask for a tier ("haiku", "sonnet"); the CLI sends Anthropic's name for it unless told
+ * otherwise, and Kimi refuses names it does not know. A value the house set for Kimi stays. */
+function kimiTierModels(env: Env, model: string): Record<string, string> {
+  return Object.fromEntries(["OPUS", "SONNET", "HAIKU", "FABLE"].map(tier => `ANTHROPIC_DEFAULT_${tier}_MODEL`)
+    .map(key => {
+      const own = pick(env, key);
+      return [key, own && !/^claude-/i.test(own) ? currentKimiModel(own) : model];
+    }));
+}
+
 export function resolveHeadChoice(name: string, env: Env, choice: { model?: string; contextWindow?: number; transport?: Transport } = {}): HeadSpec {
   const selected = { ...env };
   const prefix = name === "api" ? "BRAIN" : `BRAIN_${name.toUpperCase()}`;

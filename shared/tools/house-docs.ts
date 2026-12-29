@@ -9,7 +9,7 @@ import { parseEnv } from "../scripts/env-file";
 import { roomConfigsFromEnv } from "../../Claude/app/room-door";
 import { peerConfigsFromEnv } from "../../Claude/app/peer-door";
 import { agyBuiltinSearchEnabled, webConfigFromEnv, webToolPlan } from "../../Brain/web-tools";
-import { isNativeClaudePipe, resolveHeadChoice } from "../../Brain/heads";
+import { isNativeClaudePipe, resolveHead, resolveHeadChoice } from "../../Brain/heads";
 import { validateHeadState } from "../../Brain/move";
 import HANDBOOK_TEMPLATE from "./house-docs/HANDBOOK.md" with { type: "text" };
 import { HOME_DIR, VAR_DIR } from "../scripts/legacy-names";
@@ -649,10 +649,15 @@ export function collectFacts(homeArg: string, options: { queryUnits?: boolean; o
   })();
   const head = (b ? savedHead?.head || brain.BRAIN_HEAD || "api" : env.EMBERVY_BACKEND) || "claude";
   const upper = head.toUpperCase();
-  const model = (b ? savedHead?.model || brain[`BRAIN_${upper}_MODEL`] || (head === "api" ? brain.BRAIN_MODEL : "") : env[`EMBERVY_${upper}_MODEL`]) || "CLI default";
-  const defaults: Record<string, [number, number]> = { claude: [800000, 900000], gpt: [200000, 220000], glm: [800000, 900000], kimi: [180000, 210000], minimax: [150000, 180000] };
-  const windows: Record<string, number> = { claude: 1000000, gpt: 1000000, grok: 500000, kimi: 256000, glm: 1000000 };
-  const window = savedHead?.window || positive(brain[`BRAIN_${upper}_CONTEXT`] || (head === "api" ? brain.BRAIN_CONTEXT_WINDOW : ""), windows[head] || 1000000);
+  const configuredModel = (b ? savedHead?.model || brain[`BRAIN_${upper}_MODEL`] || (head === "api" ? brain.BRAIN_MODEL : "") : env[`EMBERVY_${upper}_MODEL`]);
+  const kimi = head === "kimi" ? resolveHead("kimi", b ? { ...brain, BRAIN_KIMI_MODEL: configuredModel || brain.EMBERVY_KIMI_MODEL }
+    : { BRAIN_KIMI_MODEL: configuredModel, BRAIN_KIMI_CONTEXT: "" }) : undefined;
+  const kimiWindow = b ? kimi?.contextWindow ?? 262144 : positive(env.EMBERVY_KIMI_CONTEXT, kimi?.contextWindow ?? 262144);
+  const model = kimi?.model || configuredModel || "CLI default";
+  const kimiLimits = [180000, 210000].map(limit => Math.floor(kimiWindow * limit / 262144)) as [number, number];
+  const defaults: Record<string, [number, number]> = { claude: [800000, 900000], gpt: [200000, 220000], glm: [800000, 900000], kimi: kimiLimits, minimax: [150000, 180000] };
+  const windows: Record<string, number> = { claude: 1000000, gpt: 1000000, grok: 500000, kimi: kimiWindow, glm: 1000000 };
+  const window = (b && kimi ? resolveHeadChoice("kimi", brain, { model: kimi.model, contextWindow: savedHead?.window }).contextWindow : savedHead?.window) || positive(brain[`BRAIN_${upper}_CONTEXT`] || (head === "api" ? brain.BRAIN_CONTEXT_WINDOW : ""), windows[head] || 1000000);
   const preset = (b && !["claude", "gpt"].includes(head) ? undefined : defaults[head]) || [Math.floor(window * 0.8), Math.floor(window * 0.9)];
   const thresholds = b ? brain : existsSync(join(home, ".env")) ? root : app;
   const warn = positive(b ? thresholds[`BRAIN_${upper}_WATCHDOG_WARN`] || thresholds.BRAIN_WATCHDOG_WARN

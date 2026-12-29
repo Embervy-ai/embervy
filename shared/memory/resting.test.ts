@@ -69,7 +69,7 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
       for (const id of [1, 2, 3]) f.seed(id);
       f.db.exec("UPDATE events_hot SET resting_since = datetime('now'), ts = datetime('now') WHERE id IN (1, 3); UPDATE events_hot SET ts = datetime('now', '-60 days') WHERE id = 2");
       f.env.VECTORS.query = async () => ({ matches: [1, 2, 3].map(id => ({ id: `event-${id}`, score: id === 2 ? 0.6 : 0.9 })) });
-      const args = { query: "private needle", mode, recency_boost: true, touch: false };
+      const args = { query: "private needle", mode, recency_boost: true, touch: false, include_json: true };
       expect(data(await f.tool("find", { ...args, limit: 1 })).events.map((r: any) => r.id)).toEqual([1]);
       const result = await f.tool("find", { ...args, limit: 2 });
       const hits = data(result).events;
@@ -96,7 +96,7 @@ for (const mode of ["vector", "hybrid"]) {
       f.seed(1); f.seed(2);
       f.db.exec("UPDATE events_hot SET ts = datetime('now', '-240 days') WHERE id = 1; UPDATE events_hot SET ts = datetime('now') WHERE id = 2");
       const scores = (old: number, fresh: number) => { f.env.VECTORS.query = async () => ({ matches: [{ id: "event-1", score: old }, { id: "event-2", score: fresh }] }); };
-      const order = async () => data(await f.tool("find", { query: "private needle", mode, touch: false })).events.map((r: any) => r.id);
+      const order = async () => data(await f.tool("find", { query: "private needle", mode, touch: false, include_json: true })).events.map((r: any) => r.id);
       scores(0.75, 0.55);
       expect(await order()).toEqual([1, 2]);
       // Between near-equal matches the newer one still comes first.
@@ -119,7 +119,7 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
         ] });
         for (const entity of [undefined, 'subject']) {
           for (const recency_boost of [undefined, true, 7]) {
-            const args = { query: 'private needle', mode, entity, recency_boost, touch: false };
+            const args = { query: 'private needle', mode, entity, recency_boost, touch: false, include_json: true };
             f.db.run('UPDATE events_hot SET tags = ? WHERE id = 1', ['["not-canon"]']);
             const ordinary = data(await f.tool('find', args)).events;
             expect(ordinary.map((h: any) => h.id)).toEqual([2, 1]);
@@ -130,7 +130,7 @@ for (const mode of ["keyword", "vector", "hybrid"]) {
             expect(canon[1]._final_score).toBeCloseTo(ordinary[0]._final_score, 6);
           }
         }
-        const args = { query: 'private needle', mode, recency_boost: false, touch: false };
+        const args = { query: 'private needle', mode, recency_boost: false, touch: false, include_json: true };
         const canon = data(await f.tool('find', args)).events;
         f.db.exec('UPDATE events_hot SET tags = NULL WHERE id = 1');
         const ordinary = data(await f.tool('find', args)).events;
@@ -148,7 +148,7 @@ test("keyword tags and filters preserve the better matching resting result", asy
     f.db.exec(`UPDATE events_hot SET tags = '["unique-tag"]', content = 'unrelated content';
       UPDATE events_hot SET entity_name = 'target', resting_since = datetime('now') WHERE id = 1;
       UPDATE events_hot SET entity_name = 'target', ts = datetime('now', '-2000 days') WHERE id = 3;`);
-    const hits = data(await f.tool("find", { query: "unique-tag", mode: "keyword", entity: "target", limit: 1, touch: false })).events;
+    const hits = data(await f.tool("find", { query: "unique-tag", mode: "keyword", entity: "target", limit: 1, touch: false, include_json: true })).events;
     expect(hits.map((r: any) => r.id)).toEqual([1]);
   } finally { f.db.close(); }
 });

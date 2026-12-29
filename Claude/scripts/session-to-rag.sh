@@ -275,7 +275,12 @@ if [ -z "${DRY_RUN:-}" ] && [ -x "$EMBERVY_HOME/Claude/scripts/enrich-header.sh"
       kimi)
         export EMBERVY_ENRICH_ENDPOINT="${EMBERVY_KIMI_BASE:-https://api.kimi.com/coding}"
         export EMBERVY_ENRICH_API_KEY="${KIMI_CODE_KEY:-}"
-        export EMBERVY_ENRICH_MODEL="${EMBERVY_KIMI_MODEL:-kimi-for-coding}"
+        export EMBERVY_ENRICH_MODEL="${EMBERVY_KIMI_MODEL:-k3.2-flash}"
+        # The same successors as in start-claude-loop.sh.
+        case "$EMBERVY_ENRICH_MODEL" in
+          kimi-for-coding|"kimi-for-coding[1m]") export EMBERVY_ENRICH_MODEL=k3.2-flash ;;
+          kimi-for-coding-highspeed|"kimi-for-coding-highspeed[1m]") export EMBERVY_ENRICH_MODEL=k3.1-pro-highspeed ;;
+        esac
         ;;
       glm)
         export EMBERVY_ENRICH_ENDPOINT="https://api.z.ai/api/anthropic"

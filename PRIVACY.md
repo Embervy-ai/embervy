@@ -78,7 +78,9 @@ Playwright from PyPI and a Chromium build; entering a Kimi or Z.ai key or
 refreshing the head catalogue queries configured provider model/usage
 endpoints; and the doctor checks the OpenRouter key at
 `openrouter.ai/api/v1/key` and (on manual Claude runs) runs a single-word
-`"OK"` CLI canary — both skipped with `--offline`. Background doctor runs
+`"OK"` CLI canary, and, once the installed Claude Code is three weeks old,
+asks `registry.npmjs.org` for the current version number — all skipped with
+`--offline`. Background doctor runs
 (every 30 minutes by default; `EMBERVY_DOCTOR_INTERVAL_MIN=0` disables)
 use a synthetic probe with `OPENROUTER_API_KEY` cleared, so no archive
 themes or conversation content are sent to OpenRouter.

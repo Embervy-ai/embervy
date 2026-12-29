@@ -46,6 +46,49 @@ async function archive() {
   return { worker, env };
 }
 
+test("files stored under older names can be read and removed, never uploaded or used to escape", async () => {
+  const worker = await load(), env = fakeEnv();
+  const name = "Café (1).md";
+  await env.R2.put(`originals/${name}`, "**User**\n\nold words");
+  const path = `/original?filename=${encodeURIComponent(name)}`;
+  expect(await (await worker.fetch(get(path), env)).text()).toBe("**User**\n\nold words");
+  expect((await worker.fetch(get(`/head?filename=${encodeURIComponent(name)}`), env)).status).toBe(200);
+  for (const bad of ["../x.md", "a/b.md", "a\\b.md", 'a"b.md', "a`b.md", "a\nb.md", "a%b.md"]) {
+    expect([bad, (await worker.fetch(get(`/original?filename=${encodeURIComponent(bad)}`), env)).status]).toEqual([bad, 400]);
+  }
+  for (const old of ["Gespra\u0308ch 1.md", "Anna's plan – part 2?.md"]) {
+    expect([old, (await worker.fetch(get(`/chunk?filename=${encodeURIComponent(old)}&index=0`), env)).status]).toEqual([old, 404]);
+  }
+  const form = new FormData();
+  form.append("file", new File(["x"], name, { type: "text/markdown" }));
+  expect((await worker.fetch(new Request("https://rag.test/upload", { method: "POST", headers: auth, body: form }), env)).status).toBe(400);
+  // Names with leading or doubled dots were once accepted: no longer, but what is there can be read and removed.
+  for (const dotted of [".x.md", "a..b.md"]) {
+    await env.R2.put(`originals/${dotted}`, "old");
+    const at = `/original?filename=${encodeURIComponent(dotted)}`;
+    expect([dotted, await (await worker.fetch(get(at), env)).text()]).toEqual([dotted, "old"]);
+    expect([dotted, (await worker.fetch(post("/delete", { filename: dotted }), env)).status]).toEqual([dotted, 200]);
+    expect([dotted, (await worker.fetch(get(at), env)).status]).toEqual([dotted, 404]);
+    const again = new FormData();
+    again.append("file", new File(["x"], dotted, { type: "text/markdown" }));
+    expect([dotted, (await worker.fetch(new Request("https://rag.test/upload", { method: "POST", headers: auth, body: again }), env)).status]).toEqual([dotted, 400]);
+  }
+  const gone = await worker.fetch(post("/delete", { filename: name }), env);
+  expect(gone.status).toBe(200);
+  expect((await worker.fetch(get(path), env)).status).toBe(404);
+});
+
+test("a figure next to the name is not a session number", async () => {
+  const { worker, env } = await archive();
+  const filterOf = async (query: string) => ((await (await worker.fetch(post("/search", { query }), env)).json()) as any).session_filter;
+  for (const query of ["Session 97.4 garden", "Session 97,4 garden", "Session 97 % garden", "Session 97% garden", "Session 10:30 garden"]) {
+    expect([query, await filterOf(query)]).toEqual([query, null]);
+  }
+  for (const [query, filter] of [["Session 10 brake", "Session_10"], ["the brake in session 10.", "Session_10"], ["Session 10, the brake", "Session_10"], ["Session_10: brake", "Session_10"]] as const) {
+    expect([query, await filterOf(query)]).toEqual([query, filter]);
+  }
+});
+
 test("episodes cross missing session numbers within the neighbour span", async () => {
   const worker = await load(), env = fakeEnv();
   for (const n of [1, 3, 5]) await upload(worker, env, `Session_${n}.md`, sessionFile(`Session_${n}`, "2026-01-01", {}, turn("User", "Garden notes.")));

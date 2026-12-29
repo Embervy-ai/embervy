@@ -63,6 +63,11 @@ async function startHouse(env: Record<string, string>): Promise<House> {
     writeFileSync(file, `#!/bin/sh\necho "${name} $*" >> "$STUB_LOG"\n${name === "pgrep" ? 'cat "$STUB_PGREP_PIDS" 2>/dev/null\n' : ""}exit 0\n`);
     chmodSync(file, 0o755);
   }
+  // The installed Claude Code program as the fixture has it: silent unless a list is given.
+  const { STUB_CLAUDE_MODELS: claudeList, ...houseEnv } = env;
+  writeFileSync(join(binDir, "claude"), claudeList === undefined ? "#!/bin/sh\nexit 1\n"
+    : `#!/bin/sh\necho "claude $*" >> "${callsLog}"\nread line\nid=$(printf '%s' "$line" | sed 's/.*"request_id":"\\([^"]*\\)".*/\\1/')\nprintf '{"type":"control_response","response":{"request_id":"%s","response":{"models":%s}}}\\n' "$id" '${claudeList}'\n`);
+  chmodSync(join(binDir, "claude"), 0o755);
   const decoyScript = join(dir, `process-fixture-${crypto.randomUUID()}.ts`);
   writeFileSync(decoyScript, 'await Bun.write(process.argv[2], "ready"); setInterval(() => {}, 1000);\n');
   const decoy = Bun.spawn([process.execPath, decoyScript, join(dir, "owned-ready")], { cwd: homeDir, stdout: "ignore", stderr: "ignore" });
@@ -102,7 +107,7 @@ async function startHouse(env: Record<string, string>): Promise<House> {
       EMBERVY_TMUX_SESSION: "harness-test-no-such-session",
       AGENT_LABEL: "Testagent",
       USER_LABEL: "Sam",
-      ...env,
+      ...houseEnv,
     },
     stdout: "ignore",
     stderr: "ignore",
@@ -157,6 +162,46 @@ test("named house model injection uses its socket for both commands", async () =
     ]);
   } finally { await house.stop(); }
 }, 15_000);
+
+test("the model list of a Claude Code house comes from its installed program", async () => {
+  const listed = [
+    { value: "default", displayName: "Default (recommended)", resolvedModel: "claude-opus-9-1" },
+    { value: "opus", displayName: "Opus 9.1", resolvedModel: "claude-opus-9-1" },
+    { value: "sonnet", displayName: "Sonnet 9.1", resolvedModel: "claude-sonnet-9-1" },
+    { value: "claude-opus-5-5", displayName: "Opus 5.5" },
+    { value: "claude-x; rm -rf", displayName: "Broken" },
+  ];
+  const house = await startHouse({ EMBERVY_SUBSTRATE: "claude", STUB_CLAUDE_MODELS: JSON.stringify(listed) });
+  try {
+    const models = [{ id: "claude-opus-9-1", label: "Opus 9.1" }, { id: "claude-sonnet-9-1", label: "Sonnet 9.1" }, { id: "claude-opus-5-5", label: "Opus 5.5" }];
+    expect((await house.get("/api/internal/model", true)).body).toEqual({ ok: true, model: null, models });
+    const sent = () => house.calls().split("\n").filter(line => line.includes(" /model "));
+    // A model this version of the app has never heard of, with its large window; an unlisted one is refused.
+    expect((await house.post("/api/internal/model", { model: "claude-opus-9-1" }, true)).body).toMatchObject({ ok: true, resolved: "claude-opus-9-1[1m]" });
+    expect((await house.post("/api/internal/model", { model: "claude-sonnet-9-1" }, true)).body).toMatchObject({ resolved: "claude-sonnet-9-1" });
+    for (const model of ["claude-opus-9-2", "claude-x; rm -rf", "constructor", ["opus"], ""]) {
+      expect((await house.post("/api/internal/model", { model }, true)).status).toBe(400);
+    }
+    expect(sent().map(line => line.split(" /model ")[1])).toEqual(["claude-opus-9-1[1m] Enter", "claude-sonnet-9-1 Enter"]);
+    expect((await house.get("/api/internal/model", true)).body.model).toBe("claude-sonnet-9-1");
+    // The short name an earlier version stored points at the same entry.
+    writeFileSync(join(house.dataDir, "current_model"), "opus-5.5");
+    expect((await house.get("/api/internal/model", true)).body.model).toBe("claude-opus-5-5");
+    writeFileSync(join(house.dataDir, "current_model"), "opus");
+    expect((await house.get("/api/internal/model", true)).body.model).toBe("claude-opus-9-1");
+    expect(house.calls().split("\n").filter(line => line.startsWith("claude ")).length).toBe(1);
+  } finally { await house.stop(); }
+}, 20_000);
+
+test("without an answer from the program the app keeps its short names", async () => {
+  const house = await startHouse({ EMBERVY_SUBSTRATE: "claude" });
+  try {
+    writeFileSync(join(house.dataDir, "current_model"), "opus-5.5");
+    expect((await house.get("/api/internal/model", true)).body).toEqual({ ok: true, model: "opus-5.5" });
+    expect((await house.post("/api/internal/model", { model: "sonnet-5" }, true)).status).toBe(200);
+    expect((await house.post("/api/internal/model", { model: "claude-opus-9-1" }, true)).status).toBe(400);
+  } finally { await house.stop(); }
+}, 20_000);
 
 test("media proxy sends all routes to the configured video backend", async () => {
   const paths: string[] = [];

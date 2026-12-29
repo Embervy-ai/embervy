@@ -40,7 +40,7 @@ test("enabled thoughts use the real MCP contract and appear between entity and a
   expect(on.stdout.indexOf(heading)).toBeLessThan(on.stdout.indexOf("## Chronicle (RAG)"));
   expect(on.stdout.lastIndexOf("## Sure about the people named")).toBeGreaterThan(on.stdout.indexOf("## Chronicle (RAG)"));
   expect(byQuery(searches(on).map(call => call.body.params))).toEqual(byQuery(["storage query", "Discuss storage"].map(query => ({
-    name: "find", arguments: { query, limit: 6, kind: "observation", mode: "hybrid", recency_boost: false, touch: false },
+    name: "find", arguments: { query, limit: 6, kind: "observation", mode: "hybrid", recency_boost: false, touch: false, include_json: true },
   }))));
   const off = await run({ env: { INLET_THOUGHTS: "0" } });
   expect(on.stdout.replace(`${heading}\n- Thought from 2025-04-02 (topic): Storage conclusion: use separate volumes [#101]\n\n`, "")).toBe(off.stdout);

@@ -170,6 +170,13 @@ describe("update letter", () => {
     expect(text).toContain("old socket");
   });
 
+  test("UPDATE requires resolving a customised start script", () => {
+    const { letter } = mergeFixture(baseText, upstreamText, "conflicting script\n", "Claude/scripts/start-claude-loop.sh");
+    const text = readFileSync(join(letter, "UPDATE.md"), "utf8");
+    expect(text).toContain("## Must resolve before reporting applied");
+    expect(text).toContain("`Claude/scripts/start-claude-loop.sh`: any");
+  });
+
   test("UPDATE does not require resolving critical files absent from this letter or deleted upstream", () => {
     const { repo, from, to } = fixtureRepo();
     const letter = temp("update-letter-no-critical-");

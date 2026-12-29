@@ -193,6 +193,9 @@ describe("terminal speech and context filtering", () => {
   });
 
   test("system and task records stay out while person and room messages remain", () => {
+    // The tag counts as a speaker only in a house that knows this room.
+    const before = process.env.EMBERVY_ROOM_NAME;
+    process.env.EMBERVY_ROOM_NAME = "Workshop";
     const zone = renderRecords([
       { role: "user", content: "[task] Background command finished" },
       { role: "user", content: "[system] Internal status" },
@@ -201,6 +204,7 @@ describe("terminal speech and context filtering", () => {
       { role: "user", content: channel("Person's words") },
       { role: "user", content: channel("[Workshop/Peer] Room words") },
     ]);
+    if (before === undefined) delete process.env.EMBERVY_ROOM_NAME; else process.env.EMBERVY_ROOM_NAME = before;
     for (const absent of ["Background", "Internal", "Scheduled input", "**System**"]) expect(zone).not.toContain(absent);
     expect(zone).toContain("Person's words");
     expect(zone).toContain("**Peer**");

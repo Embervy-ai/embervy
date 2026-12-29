@@ -86,7 +86,7 @@ test("merging a duplicate is one pointer: text and vectors stay, delivery follow
     expect(row(f, dup).content).toBe("the duplicate conclusion");
     expect(meta(f, dup).consolidated_into).toBe(keep);
     expect(vectorsOf(f, dup)).toEqual([`event-${dup}`]);
-    const found = data(await f.tool("find", { query: "duplicate conclusion", mode: "keyword" })).events;
+    const found = data(await f.tool("find", { query: "duplicate conclusion", mode: "keyword", include_json: true })).events;
     expect(found.map((e: any) => e.id)).toEqual([keep]);
   } finally { f.db.close(); }
 });

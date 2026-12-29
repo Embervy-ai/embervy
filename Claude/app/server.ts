@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Serves the web app and exchanges messages with the agent over HTTP, WebSocket and inbox files.
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, watchFile, unlinkSync, renameSync, statSync, openSync, closeSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, watchFile, unlinkSync, renameSync, statSync, openSync, closeSync, readdirSync, fstatSync, readSync } from "node:fs";
 import { deliverUnlessFirstStart } from "./first-start-guard";
 import { SafeSharedFiles, validSharedFilename } from "./safe-shared-file";
 import { paneHasClaude } from "./pane-claude";
@@ -10,7 +10,7 @@ import { mediaPolicy } from "./send-file";
 import { inQuietHours } from "./quiet-hours";
 import { acceptedPushEndpoint } from "./push-endpoint";
 import { tmuxCommand, tmuxSocket, brainTmuxSocket, videoBackendUrl, housePids, ownsProcess, chatgptAuthFile, resolveChatGptAuthFile } from "../../shared/scripts/house-runtime";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { execSync, spawn } from "node:child_process";
 import { positiveFiniteSetting } from "./security-config";
 import { websocketOriginAllowed } from "./ws-origin";
@@ -30,7 +30,8 @@ import { serveStatic } from "hono/bun";
 import { checkEmailBlacklist } from "./config/email-blacklist";
 import { loadStrings, t as translate, clientScript, pageVersion, escapeHtml as escapeText } from "./strings";
 import { AGY_HEAD_ENV_KEYS, agyHeadEnvLines, agySignedIn, startAgySignIn, finishAgySignIn, validAgyCode } from "../../shared/scripts/agy-signin";
-import { claudeSignedIn, finishClaudeSignIn, localRunner, startClaudeSignIn, claudeScreenExpired, needsClaudeLogin, parseClaudeAuth, claudeProfile } from "../../shared/scripts/claude-signin";
+import { claudeChoices, claudeModelArgument, probeClaudeModels, type ClaudeChoice } from "../../shared/scripts/claude-models";
+import { claudeSignInEndsAt, claudeSignedIn, finishClaudeSignIn, localRunner, localRunnerEnv, startClaudeSignIn, claudeScreenExpired, needsClaudeLogin, parseClaudeAuth, claudeProfile } from "../../shared/scripts/claude-signin";
 import { chatgptAuthData, chatgptRoute, DEFAULT_CHATGPT_MODEL, DEVICE_UNAVAILABLE, exchangeChatGptCode, GPT_HEAD_ENV_KEYS,
   gptHeadEnvLines, probeChatGpt, startChatGptSignIn, startChatGptDeviceSignIn, pollChatGptDeviceSignIn,
   type ChatGptSignInAttempt, type ChatGptDeviceSignInAttempt, type ChatGptTokens } from "../../shared/scripts/chatgpt-signin";
@@ -291,13 +292,12 @@ function readText(file: string): string {
   try { return readFileSync(file, "utf8"); } catch { return ""; }
 }
 function claudeAuthContext() {
-  const brainEnv = envValues(BRAIN_ENV_FILES.map(readText).join("\n"), ["BRAIN_STATE_DIR", "CLAUDE_CONFIG_DIR"]);
+  const brainEnv = envValues(BRAIN_ENV_FILES.map(readText).join("\n"), ["BRAIN_STATE_DIR"]);
   const stateDir = process.env.BRAIN_STATE_DIR || brainEnv.BRAIN_STATE_DIR || join(BRAIN_DIR, "state");
-  const state = BRAIN_HARNESS ? parseClaudeAuth(readText(join(stateDir, "claude-auth.json"))) : null;
-  const profileEnv = BRAIN_HARNESS
-    ? { CLAUDE_CONFIG_DIR: brainEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR }
-    : readText(ENV_FILE);
-  return { state, configDir: claudeProfile(BRAIN_HARNESS, state, profileEnv) };
+  const stateFile = join(stateDir, "claude-auth.json");
+  const state = BRAIN_HARNESS ? parseClaudeAuth(readText(stateFile)) : null;
+  // Brain starts Claude with the default profile unless its own state names another.
+  return { state, stateFile, configDir: claudeProfile(BRAIN_HARNESS, state, BRAIN_HARNESS ? {} : readText(ENV_FILE)) };
 }
 const TERMINAL_PANEL_ENABLED = (envValue("EMBERVY_TERMINAL_PANEL") ?? "1") !== "0";
 const TERMINAL_TMUX_SESSION = (BRAIN_HARNESS ? process.env.BRAIN_TMUX_SESSION : undefined) || envValue("EMBERVY_TMUX_SESSION") || (BRAIN_HARNESS ? "brain" : "embervy");
@@ -1020,7 +1020,8 @@ app.use("*", async (c, publicNext) => {
   if (!["GET", "HEAD"].includes(c.req.method) && readSessionCookie(c.req.header("cookie") || "")
       && !websocketOriginAllowed(c.req.raw, calendarConfig.publicUrl)) {
     c.header("Cache-Control", "private, no-store");
-    return c.json({ error: "Forbidden origin" }, 403);
+    // Named so the app can say what is wrong; behind an own proxy "not confirmed" sends people searching in the wrong place.
+    return c.json({ error: "Forbidden origin", code: "chat.wrongAddress" }, 403);
   }
 
   // House appearance requires the same human cookie as private settings, including locally.
@@ -1328,7 +1329,7 @@ let lastInputGuardNotice = "";
 let lastInputGuardNoticeAt = 0;
 const INPUT_GUARD_NOTICE_QUIET_MS = 2 * 60_000;
 async function deliverChatMessage(msg: { id: string; text: string; ts: string; type: string }): Promise<boolean> {
-  const send = () => { appendFileSync(INBOX, JSON.stringify(msg) + "\n"); };
+  const send = () => { appendInbox(msg); };
   if (BRAIN_HARNESS) { send(); return true; }
   // Keep manual terminal input available so the user can answer the question.
   const delivered = await deliverUnlessFirstStart(captureFirstStartPane, send, (text) => {
@@ -1394,6 +1395,17 @@ async function acceptTextMessage(text: string, replyTo: ReturnType<typeof cleanR
   return entry.result;
 }
 
+const TEXT_BEHIND_VOICE_MS = 8_000;
+let voiceWaitedOut: Promise<void> | null = null;
+async function textBehindVoice() {
+  const tail = voiceDeliverChain;
+  // One wait per recording: while the ears hang, only the first text feels it.
+  if (!voiceSlotsOpen || voiceWaitedOut === tail) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([tail.then(() => false), new Promise<boolean>((r) => { timer = setTimeout(() => r(true), TEXT_BEHIND_VOICE_MS); })]);
+  clearTimeout(timer);
+  if (late) voiceWaitedOut = tail;
+}
 app.post("/api/message", async (c) => {
   const body = await c.req.json();
   const text = typeof body?.text === "string" ? body.text.trim().replace(/^\/cut(?=\s|$)/, "/respawn") : "";
@@ -1436,6 +1448,8 @@ app.post("/api/message", async (c) => {
   // The quoted id lands in an attribute on the page: only a safe one is kept.
   const replyTo = cleanReplyTo(body.reply_to);
 
+  // Words typed right behind a voice message belong behind it; a long recording must not hold them up for long.
+  await textBehindVoice();
   const answer = await acceptTextMessage(text, replyTo, body.client_id, keyField);
   return c.json({ ok: true, ...answer });
 });
@@ -1620,18 +1634,33 @@ const memoryMedia = (kind: "image" | "video") => async (c: any) => {
 };
 async function claudeAuthExpired(): Promise<boolean> {
   if (BRAIN_HARNESS) {
-    const { state } = claudeAuthContext();
-    if (!state) throw new Error("state-unavailable");
-    return state.state === "expired";
+    const { state, stateFile } = claudeAuthContext();
+    // Brain writes this file when a sign-in expires for the first time; until then there is none.
+    if (!state && existsSync(stateFile)) throw new Error("state-unavailable");
+    return state?.state === "expired";
   }
   // An agent that is working is signed in, whatever its screen quotes.
   if (activityState === "thinking" || activityState === "tool") return false;
   // Only the current screen counts: old scrollback must not keep the banner alive.
   return claudeScreenExpired(await captureTerminal([]));
 }
+// Early enough for a weekend away, late enough not to stand there for weeks.
+const CLAUDE_ENDING_MS = 5 * 86_400_000;
+function claudeSignInEnding(): number | null {
+  // A long-lived token in a settings file is used instead of the stored sign-in.
+  if (envValues([...(BRAIN_HARNESS ? BRAIN_ENV_FILES : []), ENV_FILE].map(readText).join("\n"), ["CLAUDE_CODE_OAUTH_TOKEN"]).CLAUDE_CODE_OAUTH_TOKEN?.trim()) return null;
+  const at = claudeSignInEndsAt(claudeAuthContext().configDir);
+  // Once it has ended, the expired state speaks, and only where Claude is really in use.
+  const left = at === null ? 0 : at - Date.now();
+  return left > 0 && left < CLAUDE_ENDING_MS ? at : null;
+}
 app.get("/api/claude-auth", async (c) => {
   c.header("Cache-Control", "no-store");
-  try { return c.json({ expired: await claudeAuthExpired(), kept: BRAIN_HARNESS }); }
+  try {
+    const expired = await claudeAuthExpired();
+    const ending = expired ? null : claudeSignInEnding();
+    return c.json({ expired, kept: BRAIN_HARNESS, ...(ending ? { endsAt: new Date(ending).toISOString() } : {}) });
+  }
   catch { return c.json({ error: S("claudeAuth.error.unavailable") }, 503); }
 });
 // Each code is named so the translation check sees every key, and an unknown code never reaches the user as a raw key.
@@ -1646,7 +1675,12 @@ function claudeSignInError(code: string | undefined): string {
     default: return S("claudeAuth.error.finishFailed");
   }
 }
-let claudeAttempt: { configDir: string | null; at: number } | null = null;
+let claudeAttempt: { configDir: string | null; at: number; endsAt: number | null } | null = null;
+/** While the agent works it renews its access by itself; only a later end date proves a new sign-in. */
+function claudeSignInRenewed(attempt: { configDir: string | null; endsAt: number | null }): boolean | null {
+  const at = claudeSignInEndsAt(attempt.configDir);
+  return attempt.endsAt === null || at === null ? null : at > attempt.endsAt && at > Date.now();
+}
 let claudeSignInBusy = false;
 app.post("/api/brain/claude-signin/start", async (c) => {
   c.header("Cache-Control", "no-store");
@@ -1655,14 +1689,15 @@ app.post("/api/brain/claude-signin/start", async (c) => {
   try {
     const { configDir } = claudeAuthContext();
     const expired = await claudeAuthExpired().catch(() => false);
-    const already = expired ? { signedIn: false } : await claudeSignedIn(localRunner, configDir);
+    // A sign-in that ends soon may be renewed while it still works, so the agent never goes quiet.
+    const already = expired || claudeSignInEnding() ? { signedIn: false } : await claudeSignedIn(localRunner, configDir);
     if (!needsClaudeLogin(expired, already.signedIn)) return c.json({ ok: true, already: true });
     claudeAttempt = null;
     const started = await startClaudeSignIn(localRunner, { configDir });
     // 424 instead of 502 so Cloudflare Tunnel preserves the JSON error body.
     if (!started.ok) return c.json({ error: claudeSignInError(started.error) }, 424);
     // Pin the profile to this login; a later head change cannot redirect the code.
-    claudeAttempt = { configDir, at: Date.now() };
+    claudeAttempt = { configDir, at: Date.now(), endsAt: claudeSignInEndsAt(configDir) };
     return c.json({ ok: true, url: started.url });
   } catch {
     return c.json({ error: S("claudeAuth.error.startFailed") }, 424);
@@ -1677,7 +1712,7 @@ app.post("/api/brain/claude-signin/code", async (c) => {
     if (!waiting || Date.now() - waiting.at > 15 * 60_000) return c.json({ error: S("claudeAuth.error.notWaiting") }, 409);
     const body = await c.req.json().catch(() => null);
     const code = typeof body?.code === "string" ? body.code : "";
-    const done = await finishClaudeSignIn(localRunner, code, { configDir: waiting.configDir });
+    const done = await finishClaudeSignIn(localRunner, code, { configDir: waiting.configDir, renewed: () => waiting.endsAt === null || claudeSignInRenewed(waiting) === true });
     claudeAttempt = null;
     return done.ok ? c.json({ ok: true, detail: S("claudeAuth.done") }) : c.json({ error: claudeSignInError(done.error) }, 400);
   } catch {
@@ -1968,9 +2003,10 @@ async function recordingDuration(path: string): Promise<number> {
       "ffprobe", "-v", "error", "-show_entries", "format=duration",
       "-of", "default=noprint_wrappers=1:nokey=1", path,
     ], { stdout: "pipe", stderr: "ignore" });
-    timer = setTimeout(() => proc?.kill(), 3000);
     const output = new Response(proc.stdout as ReadableStream).text();
-    const [code, text] = await Promise.all([proc.exited, output]);
+    const [code, text] = await Promise.race([Promise.all([proc.exited, output]), new Promise<[number, string]>((resolve) => {
+      timer = setTimeout(() => { proc?.kill("SIGKILL"); resolve([-1, ""]); }, 3000);
+    })]);
     const duration = Number(text.trim());
     return code === 0 && positiveDuration(duration) ? duration : 0;
   } catch {
@@ -2198,6 +2234,10 @@ const outboxHistory = new JsonlHistory(OUTBOX);
 function visibleMessages() {
   const inbox = inboxHistory.read()
     .map((m) => sanitizeMessageForClient({ ...m, role: m.source === "email" ? "email" : "user" }));
+  const inboxIds = new Set(inbox.map((m) => m.id).filter(Boolean));
+  const pendingVoice = (typeof listVoicePending === "function" ? listVoicePending() : [])
+    .filter((p) => p.id && !inboxIds.has(p.id))
+    .map((p) => sanitizeMessageForClient({ id: p.id, text: "", ts: p.ts, type: "voice", audio_url: p.audio_url, duration: p.duration, role: "user" }));
   const outbox = outboxHistory.read().map((m) => {
     if (m.type === "voice" && !m.audio_url && m.id && isSafeMessageId(m.id)) {
       for (const ext of ["mp3", "wav"]) {
@@ -2210,7 +2250,7 @@ function visibleMessages() {
     }
     return sanitizeMessageForClient({ ...m, role: "assistant" });
   });
-  const all = [...inbox, ...outbox].sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
+  const all = [...inbox, ...pendingVoice, ...outbox].sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
   return all;
 }
 app.get("/api/messages", (c) => c.json(visibleMessages()));
@@ -2302,12 +2342,12 @@ function recordReaction(c: any, body: any, opts: { byAgent: boolean; human?: boo
     const reactionText = snippet
       ? `[${emojiLabel}] on: "${snippet}${snippet.length >= 80 ? "..." : ""}"`
       : `[${emojiLabel}]`;
-    appendFileSync(INBOX, JSON.stringify({
+    appendInbox({
       id: crypto.randomUUID(),
       text: reactionText,
       ts,
       type: "reaction",
-    }) + "\n");
+    });
 
     try {
       const emailId = approvalCardEmailId(String(message_id));
@@ -2401,22 +2441,258 @@ app.post("/api/image", async (c) => {
     msg.file_url = `/api/images/${filename}`;
   }
 
-  appendFileSync(INBOX, JSON.stringify(msg) + "\n");
+  appendInbox(msg);
 
   return c.json({ ok: true, id, image_url: msg.image_url || msg.file_url });
 });
 
-// Recording retries share one promise while running and one persisted ID after restart, so lost answers cannot duplicate delivery.
+// Confirmed voice messages awaiting background hearing survive restarts in voice-pending/.
+interface PendingVoiceRecord {
+  id: string;
+  seq?: number;
+  ts: string;
+  type: "voice";
+  audio_url: string;
+  audio_path: string;
+  duration: number;
+  transcript?: string;
+  heard_text?: string;
+  voice_id?: string;
+  restarts?: number;
+}
+const VOICE_PENDING_DIR = join(DATA_DIR, "voice-pending");
+const SAFE_PENDING_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+let voiceDeliverChain: Promise<void> = Promise.resolve();
+let voiceSlotsOpen = 0;
+let voiceSeqCounter = 0;
+const voiceHearingActive = new Set<string>();
+
+function nextVoiceSequence(): number {
+  const nowSeq = Date.now() * 1000;
+  voiceSeqCounter = Math.max(voiceSeqCounter + 1, nowSeq);
+  return voiceSeqCounter;
+}
+
+const voiceUnreadable = new Set<string>();
+/** A record damaged by a power cut: the recording bears its id and is all that is needed to hear it. */
+function recordFromRecording(id: string): PendingVoiceRecord | null {
+  for (const ext of ["mp3", "webm", "m4a", "ogg"]) {
+    const audio_path = join(IMAGES_DIR, `${id}.${ext}`);
+    try { return { id, ts: statSync(audio_path).mtime.toISOString(), type: "voice", audio_url: `/api/images/${id}.${ext}`, audio_path, duration: 0 }; } catch {}
+  }
+  return null;
+}
+
+function listVoicePending(): PendingVoiceRecord[] {
+  let names: string[] = [];
+  try { names = readdirSync(VOICE_PENDING_DIR).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
+  const out: PendingVoiceRecord[] = [];
+  for (const name of names) {
+    const base = name.slice(0, -5);
+    if (!SAFE_PENDING_ID_RE.test(base)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(join(VOICE_PENDING_DIR, name), "utf8"));
+      // Require record id to match its validated filename so malformed files cannot target unrelated paths.
+      if (parsed && parsed.id === base && typeof parsed.audio_url === "string" && parsed.audio_url) {
+        out.push(parsed as PendingVoiceRecord);
+      }
+    } catch (err) {
+      const rebuilt = err instanceof SyntaxError ? recordFromRecording(base) : null;
+      if (rebuilt) out.push(rebuilt);
+      else if (!voiceUnreadable.has(base)) { voiceUnreadable.add(base); console.error("voice pending record unreadable:", base, err); }
+    }
+  }
+  return out.sort((a, b) => {
+    const hasSeqA = typeof a.seq === "number" && Number.isFinite(a.seq);
+    const hasSeqB = typeof b.seq === "number" && Number.isFinite(b.seq);
+    if (hasSeqA && hasSeqB && a.seq !== b.seq) return a.seq! - b.seq!;
+    const ta = typeof a.ts === "string" ? a.ts : "";
+    const tb = typeof b.ts === "string" ? b.ts : "";
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function writeVoicePending(record: PendingVoiceRecord) {
+  if (!SAFE_PENDING_ID_RE.test(record.id)) throw new Error("Invalid voice recording id");
+  mkdirSync(VOICE_PENDING_DIR, { recursive: true, mode: 0o700 });
+  const target = join(VOICE_PENDING_DIR, `${record.id}.json`);
+  const tmp = `${target}.tmp-${process.pid}`;
+  try {
+    // On the disk before the name changes: the person is told "arrived" right after this.
+    writeFileSync(tmp, JSON.stringify(record), { mode: 0o600, flush: true });
+    renameSync(tmp, target);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function clearVoicePending(id: string) {
+  if (!SAFE_PENDING_ID_RE.test(id)) return;
+  try { unlinkSync(join(VOICE_PENDING_DIR, `${id}.json`)); } catch {}
+}
+
+// Parse complete JSONL records and check only top-level entry.id so reply_to references never match.
+function inboxHasId(id: string): boolean {
+  if (!existsSync(INBOX)) return false;
+  const lines = readFileSync(INBOX, "utf8").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry && typeof entry === "object" && entry.id === id && entry.type === "voice") return true;
+    } catch { /* ignore incomplete or damaged line */ }
+  }
+  return false;
+}
+
+/** A write that a full disk cut short leaves a line without its end; the next entry must not join it. */
+function closeLastLine(path: string) {
+  let file: number;
+  try { file = openSync(path, "r"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error; // Unknown whether the line is closed: nothing may be added to it.
+  }
+  let last = "\n";
+  try {
+    const size = fstatSync(file).size, byte = Buffer.alloc(1);
+    if (size && readSync(file, byte, 0, 1, size - 1)) last = byte.toString("latin1");
+  } finally { closeSync(file); }
+  if (last !== "\n") appendFileSync(path, "\n");
+}
+
+function appendInbox(entry: object) {
+  closeLastLine(INBOX);
+  appendFileSync(INBOX, JSON.stringify(entry) + "\n");
+}
+
+/** Returns only once the message is in the inbox: whatever was confirmed after it waits behind it. */
+async function appendInboxUntilStored(entry: { id: string }, failed: () => void): Promise<void> {
+  const waits = [0, 100, 300, 800, 2_000, 5_000];
+  for (let attempt = 0; ; attempt++) {
+    const wait = waits[attempt] ?? 10_000;
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    try {
+      if (inboxHasId(entry.id)) closeLastLine(INBOX);
+      else appendInbox(entry);
+      return;
+    } catch (err) {
+      if (attempt < waits.length) console.error("voice inbox append failed:", entry.id, err);
+      if (attempt === waits.length) failed();
+    }
+  }
+}
+
+/** One place in the order of voice messages: `prev` ends when everything before it is delivered. */
+function voiceSlot(): { prev: Promise<void>; release: () => void } {
+  const prev = voiceDeliverChain;
+  let release!: () => void;
+  let open = true;
+  voiceSlotsOpen++;
+  voiceDeliverChain = new Promise<void>((resolve) => {
+    release = () => { if (open) { open = false; voiceSlotsOpen--; } resolve(); };
+  });
+  return { prev, release };
+}
+
+const VOICE_CONVERT_MS = Number(process.env.EMBERVY_VOICE_CONVERT_MS) || 60_000;
+const VOICE_EARS_WAIT_MS = Number(process.env.EMBERVY_VOICE_EARS_WAIT_MS) || 180_000;
+const VOICE_EARS_PAUSE_MS = Math.min(10_000, VOICE_EARS_WAIT_MS / 10);
+/** After a server restart the ears may need longer than the app. The recording keeps its place while it asks again. */
+async function hearAfterRestart(bare: PendingVoiceRecord): Promise<string> {
+  const until = Date.now() + VOICE_EARS_WAIT_MS;
+  for (;;) {
+    const heard = await hearVoice(bare.audio_path, true, bare.duration);
+    if (heard !== S("voice.hearingUnavailable") || Date.now() >= until) return heard;
+    await new Promise((r) => setTimeout(r, VOICE_EARS_PAUSE_MS));
+  }
+}
+
+/** Hears a stored recording in the background and hands it to the agent when its turn comes. */
+function hearAndDeliver(bare: PendingVoiceRecord, prev: Promise<void>, release: () => void) {
+  const { id, transcript } = bare;
+  voiceHearingActive.add(id);
+  const heardPromise = bare.heard_text ? Promise.resolve(bare.heard_text) : (bare.restarts ? hearAfterRestart(bare) : hearVoice(bare.audio_path, true, bare.duration)).catch((err) => {
+    console.error("voice hearing failed:", err);
+    return S("voice.hearingUnavailable");
+  });
+  void (async () => {
+    try {
+      await prev;
+      const heard = await heardPromise;
+      // Unheard audio still passes on the device's words, labelled as such.
+      const unheard = heard === S("voice.hearingUnavailable");
+      const agentText = unheard && transcript ? `${S("voice.unheardTranscript")}\n${transcript}` : heard || transcript || "[Voice message]";
+      const msg = {
+        id,
+        text: agentText, // for the agent; the person's bubble shows only the player
+        ts: typeof bare.ts === "string" ? bare.ts : new Date().toISOString(),
+        type: "voice" as const,
+        audio_url: bare.audio_url,
+        audio_path: bare.audio_path,
+        duration: bare.duration,
+        ...(bare.voice_id ? { voice_id: bare.voice_id } : {}),
+      };
+      // Heard words are kept, so that a restart in the meantime need not hear them again.
+      await appendInboxUntilStored(msg, () => { try { writeVoicePending({ ...bare, heard_text: agentText }); } catch {} });
+      clearVoicePending(id);
+    } catch (err) {
+      console.error("voice delivery failed:", err);
+    } finally {
+      voiceHearingActive.delete(id);
+      release();
+    }
+  })();
+}
+
+// Confirmed recordings left behind by a restart or a failed append. They are heard now: the person was
+// told "arrived", so nobody will send them again. Runs only after the server owns its listening port.
+const VOICE_RESTARTS_MAX = 5;
+function deliverPendingVoice(started = false) {
+  for (const bare of listVoicePending()) {
+    if (voiceHearingActive.has(bare.id)) continue;
+    try {
+      // An inbox that cannot be read just now is asked again in the recording's own turn; its place in the order stays.
+      let delivered = false;
+      try { delivered = inboxHasId(bare.id); if (delivered) closeLastLine(INBOX); } catch { delivered = false; }
+      if (delivered) { clearVoicePending(bare.id); continue; }
+      // Only a recording of this app is ever opened, whatever a damaged record names.
+      const audio = join(IMAGES_DIR, basename(String(bare.audio_path ?? "")));
+      const restarts = Math.max(1, (bare.restarts ?? 0) + (started ? 1 : 0));
+      let next: PendingVoiceRecord = { ...bare, restarts };
+      if (!bare.heard_text && (restarts > VOICE_RESTARTS_MAX || !existsSync(audio))) {
+        // The file is gone, or hearing it has ended the app several times.
+        const notice = S("voice.deliveredAfterRestart");
+        next = { ...next, heard_text: bare.transcript ? `${notice}\n${bare.transcript}` : notice };
+      } else if (!bare.heard_text) {
+        next.audio_path = audio;
+        // Without room for the count of restarts the recording still keeps its place.
+        try { writeVoicePending(next); } catch (err) { console.error("voice restart count not stored:", bare.id, err); }
+      }
+      const { prev, release } = voiceSlot();
+      hearAndDeliver(next, prev, release);
+    } catch (err) {
+      console.error("voice pending delivery failed, keeping pending record:", bare.id, err);
+    }
+  }
+}
+
+// Recording retries share one promise while storing and one persisted ID across hearing and restart.
 const RECORDING_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const voiceInFlight = new Map<string, Promise<{ id: string; audio_url: string }>>();
 function voiceAlreadyDelivered(voiceId: string): { id: string; audio_url: string } | null {
+  for (const p of listVoicePending()) {
+    if (p.voice_id === voiceId && p.id && p.audio_url) return { id: p.id, audio_url: p.audio_url };
+  }
   if (!existsSync(INBOX)) return null;
-  const needle = `"voice_id":"${voiceId}"`;
   const lines = readFileSync(INBOX, "utf8").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].includes(needle)) continue;
+    const line = lines[i].trim();
+    if (!line || !line.includes(voiceId)) continue;
     try {
-      const entry = JSON.parse(lines[i]);
+      const entry = JSON.parse(line);
       if (entry.voice_id === voiceId && entry.id && entry.audio_url) return { id: entry.id, audio_url: entry.audio_url };
     } catch { /* a broken line is not this recording */ }
   }
@@ -2436,66 +2712,113 @@ app.post("/api/voice", async (c) => {
   if (audio.size > MAX_VOICE_BYTES) {
     return c.json({ error: `audio too large (max ${MAX_VOICE_BYTES} bytes)` }, 413);
   }
-  if (voiceId) {
+
+  // Loop on retryable in-flight rejections so only one concurrent waiter claims the next attempt.
+  while (voiceId) {
     const pending = voiceInFlight.get(voiceId);
-    const known = pending ? await pending.catch(() => null) : voiceAlreadyDelivered(voiceId);
-    if (known) {
-      console.log(`[voice] repeat of ${voiceId}: answered with ${known.id}, not delivered again`);
-      return c.json({ ok: true, id: known.id, audio_url: known.audio_url, repeat: true });
+    if (pending) {
+      const known = await pending.catch(() => null);
+      if (known) {
+        console.log(`[voice] repeat of ${voiceId}: answered with ${known.id}, not delivered again`);
+        return c.json({ ok: true, id: known.id, audio_url: known.audio_url, repeat: true });
+      }
+      continue;
     }
+    const existing = voiceAlreadyDelivered(voiceId);
+    if (existing) {
+      console.log(`[voice] repeat of ${voiceId}: answered with ${existing.id}, not delivered again`);
+      return c.json({ ok: true, id: existing.id, audio_url: existing.audio_url, repeat: true });
+    }
+    break;
   }
+
   const work = storeAndHearVoice(audio, transcript, formData, voiceId);
   if (voiceId) {
     voiceInFlight.set(voiceId, work);
-    work.finally(() => voiceInFlight.delete(voiceId)).catch(() => {});
+    work.finally(() => {
+      if (voiceInFlight.get(voiceId) === work) voiceInFlight.delete(voiceId);
+    }).catch(() => {});
   }
-  const done = await work;
-  return c.json({ ok: true, id: done.id, audio_url: done.audio_url });
+  try {
+    const done = await work;
+    return c.json({ ok: true, id: done.id, audio_url: done.audio_url });
+  } catch (err) {
+    console.error("[voice] store failed:", err);
+    return c.json({ error: "could not save voice message" }, 500);
+  }
 });
 
+// Reserve arrival order before conversion, confirm only after the pending record is persisted,
+// then hear in the background and deliver in strict arrival order.
 async function storeAndHearVoice(audio: File, transcript: string, formData: FormData, voiceId: string): Promise<{ id: string; audio_url: string }> {
   const id = generateId();
+  const seq = nextVoiceSequence();
+  const ts = new Date().toISOString();
+  const { prev: slotPrev, release: releaseSlot } = voiceSlot();
+
   const ext = audio.type?.includes("webm") ? "webm" : audio.type?.includes("mp4") ? "m4a" : "ogg";
   const filename = `${id}.${ext}`;
   const filepath = join(IMAGES_DIR, filename);
-
-  const buffer = await audio.arrayBuffer();
-  writeFileSync(filepath, Buffer.from(buffer));
-
-  // mp3 for iOS Safari. Spawned with an argv array: no shell, no injection.
   const mp3Filename = `${id}.mp3`;
   const mp3Path = join(IMAGES_DIR, mp3Filename);
+
+  let audioPath = filepath;
+  let serveFilename = filename;
   try {
-    const proc = Bun.spawn(
-      ["ffmpeg", "-i", filepath, "-codec:a", "libmp3lame", "-qscale:a", "4", mp3Path, "-y"],
-      { stdout: "ignore", stderr: "ignore" },
-    );
-    await proc.exited;
+    const buffer = await audio.arrayBuffer();
+    writeFileSync(filepath, Buffer.from(buffer));
+
+    // mp3 for iOS Safari. Spawned with an argv array: no shell, no injection.
+    let mp3Valid = false;
+    try {
+      const proc = Bun.spawn(
+        ["ffmpeg", "-i", filepath, "-codec:a", "libmp3lame", "-qscale:a", "4", mp3Path, "-y"],
+        { stdout: "ignore", stderr: "ignore" },
+      );
+      // Later recordings wait for this one, so a conversion that hangs is given up; the original still plays and is heard.
+      let timer: ReturnType<typeof setTimeout>;
+      const exitCode = await Promise.race([proc.exited, new Promise<number>((resolve) => {
+        timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(-1); }, VOICE_CONVERT_MS);
+      })]).finally(() => clearTimeout(timer));
+      mp3Valid = exitCode === 0 && existsSync(mp3Path) && statSync(mp3Path).size > 0;
+    } catch (err) {
+      console.error("ffmpeg conversion failed:", err);
+    }
+    if (mp3Valid) {
+      serveFilename = mp3Filename;
+      audioPath = mp3Path;
+      try { unlinkSync(filepath); } catch {}
+    } else {
+      try { if (existsSync(mp3Path)) unlinkSync(mp3Path); } catch {}
+    }
+
+    const audioUrl = `/api/images/${serveFilename}`;
+    const duration = parseFloat((formData.get("duration") as string) || "0");
+    const bare: PendingVoiceRecord = {
+      id,
+      seq,
+      ts,
+      type: "voice",
+      audio_url: audioUrl,
+      audio_path: audioPath,
+      duration,
+      ...(transcript ? { transcript } : {}),
+      ...(voiceId ? { voice_id: voiceId } : {}),
+    };
+    // Confirm only after the durable pending record is written; failures propagate to HTTP 500.
+    writeVoicePending(bare);
+    hearAndDeliver(bare, slotPrev, releaseSlot);
+
+    return { id, audio_url: audioUrl };
   } catch (err) {
-    console.error("ffmpeg conversion failed:", err);
+    // Clean up uncommitted audio files and release the delivery slot so later uploads are never blocked.
+    try { if (existsSync(filepath)) unlinkSync(filepath); } catch {}
+    try { if (existsSync(mp3Path)) unlinkSync(mp3Path); } catch {}
+    clearVoicePending(id);
+    voiceHearingActive.delete(id);
+    void slotPrev.finally(() => releaseSlot());
+    throw err;
   }
-  const serveFilename = existsSync(mp3Path) ? mp3Filename : filename;
-
-  const duration = parseFloat((formData.get("duration") as string) || "0");
-  const heard = await hearVoice(existsSync(mp3Path) ? mp3Path : filepath, true, duration);
-  // Unheard audio still passes on the device's words, labelled as such.
-  const unheard = heard === S("voice.hearingUnavailable");
-  const agentText = unheard && transcript ? `${S("voice.unheardTranscript")}\n${transcript}` : heard || transcript || "[Voice message]";
-
-  const msg = {
-    id,
-    text: agentText, // for the agent; the person's bubble shows only the player
-    ts: new Date().toISOString(),
-    type: "voice" as const,
-    audio_url: `/api/images/${serveFilename}`,
-    audio_path: existsSync(mp3Path) ? mp3Path : filepath,
-    duration,
-    ...(voiceId ? { voice_id: voiceId } : {}),
-  };
-
-  appendFileSync(INBOX, JSON.stringify(msg) + "\n");
-
-  return { id, audio_url: msg.audio_url };
 }
 
 // Public: no login, the hard-to-guess file name is the only key.
@@ -2600,7 +2923,7 @@ app.post("/api/internal/mail-inbox", async (c) => {
       return c.json({ ok: true, duplicate: true });
     }
     const entry = { id: body.id, mailKey, mailKeys, from: body.from, text, ts: new Date().toISOString(), source: "email" };
-    appendFileSync(INBOX, JSON.stringify(entry) + "\n");
+    appendInbox(entry);
     return c.json({ ok: true, id: entry.id });
   } catch {
     return c.json({ ok: false, error: "Failed to store mailbox notification" }, 500);
@@ -2648,7 +2971,7 @@ app.post("/api/email-inbox", async (c) => {
     };
     // Independent receipt checks let retries complete a partially stored delivery.
     const delivered = readInboxEntries(true).some((item) => item.id === entry.id);
-    if (!delivered) appendFileSync(INBOX, JSON.stringify(inboxEntry) + "\n");
+    if (!delivered) appendInbox(inboxEntry);
 
     return c.json({ ok: true, id: entry.id, duplicate: !!stored && delivered });
   } catch (err) {
@@ -2792,7 +3115,7 @@ if (DOCTOR_INTERVAL_MIN > 0) {
 registerPeerRoutes(app, PEERS, {
   internalToken: INTERNAL_API_TOKEN,
   bearerMatches,
-  append: entry => appendFileSync(INBOX, JSON.stringify(entry) + "\n"),
+  append: entry => appendInbox(entry),
 });
 
 // New room messages go to the agent as foreign content. The cursor survives
@@ -2810,7 +3133,7 @@ for (const [index, room] of ROOMS.entries()) {
       const { entries, state: next } = await pollRoom(room, state);
       for (const entry of entries) {
         if (index > 0) entry.id = roomMessagePrefix(room.name) + entry.id.slice("room-".length);
-        appendFileSync(INBOX, JSON.stringify(entry) + "\n");
+        appendInbox(entry);
       }
       writeFileSync(stateFile, JSON.stringify(next), { mode: 0o600 });
       if (failures > 0) process.stderr.write(`embervy-app: room ${room.name} reachable again\n`);
@@ -3120,14 +3443,57 @@ app.post("/api/internal/broadcast", async (c) => {
   return c.json({ ok: true });
 });
 
+// What the installed Claude Code program offers. Its list grows with every update of that program,
+// so the app asks instead of carrying names of its own; without an answer the page keeps its built-in list.
+const CLAUDE_CHOICES_TTL_MS = 10 * 60_000;
+let claudeChoiceCache: { at: number; models: ClaudeChoice[] } | null = null;
+let claudeChoiceProbe: Promise<ClaudeChoice[] | null> | null = null;
+let claudeChoiceFailedAt = 0;
+async function installedClaudeModels(): Promise<ClaudeChoice[] | null> {
+  if (claudeChoiceCache && Date.now() - claudeChoiceCache.at < CLAUDE_CHOICES_TTL_MS) return claudeChoiceCache.models;
+  // A program that hangs or is missing is not asked again with every page that opens.
+  if (!claudeChoiceProbe && Date.now() - claudeChoiceFailedAt < 60_000) return claudeChoiceCache?.models ?? null;
+  claudeChoiceProbe ??= (async () => {
+    const env = localRunnerEnv() ?? { ...process.env };
+    // The app's service may run without the user's program directory in its path.
+    env.PATH = `${env.PATH || "/usr/local/bin:/usr/bin:/bin"}:${env.HOME}/.local/bin`;
+    const { configDir } = claudeAuthContext();
+    if (configDir) env.CLAUDE_CONFIG_DIR = configDir; else delete env.CLAUDE_CONFIG_DIR;
+    const models = claudeChoices(await probeClaudeModels({ env, timeoutMs: 8_000 }));
+    if (models.length) claudeChoiceCache = { at: Date.now(), models };
+    else claudeChoiceFailedAt = Date.now();
+    return models.length ? models : claudeChoiceCache?.models ?? null;
+  })().catch(() => claudeChoiceCache?.models ?? null).finally(() => { claudeChoiceProbe = null; });
+  return claudeChoiceProbe;
+}
+
+/** The engine the loop last started with; it answers behind Claude Code, so Claude's model names mean nothing to it. */
+function claudeCodeEngine(): string {
+  const started = readText(join(houseHome(process.env, existsSync), "state", "watchdog_engine_thresholds")).split("\n")[1]?.trim().split(" ")[0];
+  // A file cut short names no engine; it must not take the choice away.
+  return [started, envValue("EMBERVY_BACKEND")?.trim()].find((name) => name && ["claude", "glm", "kimi", "minimax", "gpt"].includes(name)) ?? "claude";
+}
+
 app.get("/api/internal/model", async (c) => {
   const substrate = BRAIN_HARNESS ? "brain" : envValue("EMBERVY_SUBSTRATE") || "claude";
   if (substrate !== "claude") return c.json({ ok: true, model: null, substrate, switchable: false });
+  const engine = claudeCodeEngine();
+  // Its app channel still needs the Claude sign-in.
+  if (engine !== "claude") return c.json({ ok: true, model: null, substrate: engine, switchable: false, claudeSignIn: true });
+  const models = await installedClaudeModels();
+  // Earlier versions stored short names; the program's list knows only full ones.
+  const current = (name: string) => {
+    const id = (CLAUDE_HEADER_MODELS[name] ?? name).replace(/\[1m\]$/, "");
+    // "opus" means the newest of its family, which the program lists first.
+    const family = /^(opus|sonnet|haiku|fable)$/.test(id) ? models?.find((m) => m.id.startsWith(`claude-${id}-`))?.id : undefined;
+    return family ?? (models?.some((m) => m.id === id) ? id : name);
+  };
+  const list = models ? { models } : {};
   try {
     const f = Bun.file(join(DATA_DIR, "current_model"));
     if (await f.exists()) {
       const model = (await f.text()).trim();
-      if (model) return c.json({ ok: true, model });
+      if (model) return c.json({ ok: true, model: current(model), ...list });
     }
   } catch {}
   try {
@@ -3152,12 +3518,12 @@ app.get("/api/internal/model", async (c) => {
           const bare = real.replace(/\[1m\]$/, "");
           const alias = Object.entries(CLAUDE_HEADER_MODELS).find(([, id]) => id.replace(/\[1m\]$/, "") === bare)?.[0]
             ?? bare.replace(/^claude-opus-4-(\d)$/, "opus-4.$1");
-          return c.json({ ok: true, model: alias });
+          return c.json({ ok: true, model: current(alias), ...list });
         }
       }
     }
   } catch {}
-  return c.json({ ok: true, model: null });
+  return c.json({ ok: true, model: null, ...list });
 });
 
 const CLAUDE_HEADER_MODELS: Record<string, string> = {
@@ -3194,11 +3560,15 @@ app.post("/api/internal/model", async (c) => {
     return c.json({ ok: true, mode: "respawn", to: model }, 202);
   }
 
+  if (claudeCodeEngine() !== "claude") return c.json({ error: "Claude models are unavailable while another engine answers" }, 409);
+
   // Strict allowlist — never pass user-supplied model strings through to
-  // tmux. Add new entries to modelMap above if you need more models.
-  const resolved = model ? modelMap[model] : null;
+  // tmux. Beside the short names only ids the installed program itself lists are accepted.
+  const known = typeof model === "string" && Object.hasOwn(modelMap, model) ? modelMap[model] : null;
+  const installed = known ? null : (await installedClaudeModels())?.find((m) => m.id === model)?.id;
+  const resolved = known ?? (installed ? claudeModelArgument(installed) : null);
   if (!resolved) {
-    return c.json({ error: "unsupported model", allowed: [...Object.keys(modelMap), ...ENGINES] }, 400);
+    return c.json({ error: "unsupported model", allowed: [...Object.keys(modelMap), ...ENGINES, ...(claudeChoiceCache?.models ?? []).map((m) => m.id)] }, 400);
   }
 
   try {
@@ -3383,7 +3753,7 @@ app.post("/api/brain/command", async (c) => {
   // Persist the UI origin so history can omit menu controls without hiding typed commands.
   const msg = { id: generateId(), text: picked.cmd, ts: new Date().toISOString(), type: "text", ui_origin: "brain-menu" };
   try {
-    appendFileSync(INBOX, JSON.stringify(msg) + "\n");
+    appendInbox(msg);
   } catch (err) {
     process.stderr.write(`embervy-app: brain menu: inbox write failed: ${err}\n`);
     return c.json({ error: S("brainMenu.error.notSent") }, 500);
@@ -3892,6 +4262,10 @@ setInterval(() => {
   }
 }, 30000);
 
+deliverPendingVoice(true);
 void recoverMailOutbox().catch(err => process.stderr.write(`mail recovery: ${err}\n`));
-setInterval(() => { void recoverMailOutbox().catch(err => process.stderr.write(`mail recovery: ${err}\n`)); }, 30_000);
+setInterval(() => {
+  deliverPendingVoice();
+  void recoverMailOutbox().catch(err => process.stderr.write(`mail recovery: ${err}\n`));
+}, 30_000);
 

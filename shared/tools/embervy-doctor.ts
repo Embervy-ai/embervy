@@ -4,12 +4,13 @@
  * Reports failures and suggested fixes as text or JSON without applying repairs.
  */
 
-import { existsSync, readFileSync, readdirSync, accessSync, constants, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, accessSync, constants, statSync } from "node:fs";
 import * as nodeFs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { release, tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { parseEnv } from "../scripts/env-file";
+import { claudeSignInEndsAt } from "../scripts/claude-signin";
 import { chatgptAuthFile, resolveChatGptAuthFile, isReadableRegularFile } from "../scripts/house-runtime";
 import { envValue, reserveFile } from "../scripts/legacy-names";
 import { configuredDirectories, doctorOwnership } from "./house-owner-doctor";
@@ -1538,6 +1539,57 @@ function checkClaudeChannelSignIn() {
     : "App messages cannot reach this agent: Claude Code has no Claude sign-in, and Anthropic opens its app channel only for a signed-in Claude account. Sign in with claude and /login." });
 }
 
+const DAY_MS = 86_400_000;
+/** The date after which only a new sign-in helps. Claude Code keeps renewing its access until then, so nothing else shows it. */
+function checkClaudeSignInEnd() {
+  const base = { id: "claude.signin-ends", group: "Claude", label: "Claude sign-in end date" };
+  // Brain's own settings count only where Brain runs, and it always uses the default profile.
+  const token = (BRAIN_HARNESS && BRAIN_ENV.CLAUDE_CODE_OAUTH_TOKEN?.trim()) || readEnv("CLAUDE_CODE_OAUTH_TOKEN");
+  if (token) return add({ ...base, status: "SKIP", detail: "this house uses a long-lived token instead of the stored sign-in; note its end date yourself" });
+  const at = claudeSignInEndsAt(BRAIN_HARNESS ? null : readEnv("CLAUDE_CONFIG_DIR") || null);
+  if (at === null) return add({ ...base, status: "SKIP", detail: "no stored Claude sign-in with an end date" });
+  const days = Math.floor((at - Date.now()) / DAY_MS);
+  const date = new Date(at).toISOString().slice(0, 10);
+  add({ ...base, status: days < 10 ? "WARN" : "OK",
+    detail: at < Date.now() ? `ended on ${date}` : `ends on ${date} (${days === 1 ? "1 day" : `${days} days`} left)`,
+    ...(days < 10 ? { fix: "Sign in to Claude again: in the last five days the app offers it above the chat; on the server, `claude auth login` works at any time. If this house no longer uses Claude, ignore this." } : {}) });
+}
+
+// Claude Code updates itself only inside an interactive session. Brain never opens one, so its copy can stand still for months.
+const CLAUDE_PROGRAM_MAX_AGE_DAYS = 21;
+async function checkClaudeProgramAge() {
+  const base = { id: "claude.program-age", group: "Claude", label: "Claude Code program up to date" };
+  const program = Bun.which("claude", { PATH: process.env.PATH });
+  if (!program) return add({ ...base, status: "SKIP", detail: "Claude Code is not installed for this account" });
+  let days: number;
+  // Package managers give files old modification times; the change time is when this copy arrived.
+  try { days = Math.floor((Date.now() - statSync(realpathSync(program)).ctimeMs) / DAY_MS); }
+  catch { return add({ ...base, status: "SKIP", detail: "its age could not be read" }); }
+  if (days < 0) return add({ ...base, status: "SKIP", detail: "its age is unknown: the program is newer than this server's clock" });
+  if (days < CLAUDE_PROGRAM_MAX_AGE_DAYS) return add({ ...base, status: "OK", detail: `installed ${days === 1 ? "1 day" : `${days} days`} ago` });
+  if (offline) return add({ ...base, status: "SKIP", detail: `installed ${days} days ago; newer versions not checked — offline` });
+  const installed = (spawnSync("claude", ["--version"], { encoding: "utf-8", timeout: 10_000 }).stdout || "").match(/\d+\.\d+\.\d+/)?.[0];
+  let newest = "";
+  // The background run repeats every half hour; the answer of the registry is good for a day.
+  const cache = resolve(EMBERVY_HOME, "state", "claude-stable-version.json");
+  try {
+    const kept = JSON.parse(readFileSync(cache, "utf8"));
+    if (Date.now() - kept.at < DAY_MS && Date.now() >= kept.at && /^\d+\.\d+\.\d+$/.test(kept.stable)) newest = kept.stable;
+  } catch { /* not asked yet */ }
+  if (!newest) try {
+    const answer = await fetch("https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags", { signal: AbortSignal.timeout(8_000) });
+    const tags = answer.ok ? await answer.json() as any : null;
+    if (typeof tags?.stable === "string" && /^\d+\.\d+\.\d+$/.test(tags.stable)) {
+      newest = tags.stable;
+      try { nodeFs.writeFileSync(cache, JSON.stringify({ at: Date.now(), stable: newest })); } catch { /* asked again next time */ }
+    }
+  } catch { /* reported as unknown below */ }
+  if (!installed || !newest) return add({ ...base, status: "SKIP", detail: `installed ${days} days ago; the newest version could not be looked up` });
+  if (Bun.semver.order(installed, newest) >= 0) return add({ ...base, status: "OK", detail: `${installed}, nothing newer among the stable versions` });
+  add({ ...base, status: "WARN", detail: `${installed} is ${days} days old, ${newest} is out; new Claude models appear in the menu only after an update`,
+    fix: "Run `claude update` on the server as the house's user (your agent can do it), then restart the agent from the app menu." });
+}
+
 async function startupChecks() {
   checkClaudeChannelSignIn();
   checkIdentity();
@@ -1586,6 +1638,8 @@ async function main() {
   await checkOpenRouterKey();
   await checkInlet();
   checkClaudeHeadless();
+  checkClaudeSignInEnd();
+  await checkClaudeProgramAge();
   if (SUBSTRATE === "gpt") await checkGptAdapter();
   checkMcp();
 
