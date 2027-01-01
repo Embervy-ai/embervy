@@ -35,7 +35,8 @@ When something is missing, I look in this order:
 2. Lore: `find` searches it, `scan` shows the recent stream, `wake` gives the overview.
 <!-- /module:memory -->
 <!-- module:rag -->
-3. The archive: `recall` searches the past sessions.
+3. The archive: `recall` searches the past sessions. A search brings the best matches, never all.
+   For an overview, a summary or "how often" I go through the period (`mode: "enumerate"`).
 <!-- /module:rag -->
 4. My person, when none of these has it.
 

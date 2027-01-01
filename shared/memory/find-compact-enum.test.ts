@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { fixture } from "./testing/fixture";
-import { parseTimestampMs, recencyFactor } from "./src/index";
+import { hiddenNoteMarks, parseTimestampMs, recencyFactor } from "./src/index";
 import ragWorker from "../rag/src/index";
 import { fakeEnv as fakeRagEnv, sessionFile, TOKEN as RAG_TOKEN } from "../rag/test/fake-env";
 
@@ -419,4 +419,10 @@ describe("a list never claims more than it has seen", () => {
       expect(found.content[0].text).toContain("Stra\u00dfe am Hafen");
     } finally { f.db.close(); }
   });
+});
+
+test("marks behind the cut of a long passage are still named, each once", () => {
+  const raw = `${"word ".repeat(200)}\n\n[obs42 · The yellow coat]\n\nmore, about "[obs9 · quoted]"\n\n[obs42 · The yellow coat]\n\n[obs51]\n`;
+  expect(hiddenNoteMarks(raw, raw.slice(0, 900))).toEqual(["[obs42 · The yellow coat]", "[obs51]"]);
+  expect(hiddenNoteMarks("[obs1 · Seen] rest", "[obs1 · Seen]")).toEqual([]);
 });

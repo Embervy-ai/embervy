@@ -31,6 +31,8 @@ for (const [name, transport] of [
     EMBERVY_ENRICH_HEAD: name, EMBERVY_ENRICH_TRANSPORT: transport,
     EMBERVY_ENRICH_MODEL: head.model, EMBERVY_ENRICH_API_KEY: head.apiKey,
     EMBERVY_ENRICH_ENDPOINT: name === "gpt" ? "http://127.0.0.1:3041/v1/chat/completions" : head.endpoint,
+    EMBERVY_ENRICH_TIMEOUT_S: "70",
+    EMBERVY_ENRICH_MAX_CHARS: String(name === "api" ? 150_000 : Math.min(480_000, Math.floor(head.contextWindow * 1.5))),
     ...(name === "agy" ? {
       EMBERVY_ENRICH_AGY_BIN: "/bin/test-client", EMBERVY_ENRICH_AGY_GEMINI_DIR: "/config dir",
       EMBERVY_ENRICH_AGY_APP_DATA_DIR: "/app data",

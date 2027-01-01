@@ -31,15 +31,20 @@ DYNAMIC=One sentence describing the relational dynamic in this session.
 
 - **Name and DATE** are passed to you explicitly in the user prompt. Echo
   them verbatim into the first line.
-- **THEMES**: 3–6 concrete topics, comma-separated. No filler. What was
-  actually being discussed — infrastructure, conflicts, projects,
-  decisions. Not "conversation", not "exchange".
-- **SUMMARY**: one sentence. What happened, what changed. Not "they
-  talked about X" — name the outcome.
+- **THEMES**: 3–8 concrete topics, comma-separated. Name the thing itself:
+  the project, the place, the person, the object. A theme that would fit
+  any other day ("trust", "communication", "technology", "relationship")
+  is worthless here; leave it out.
+- **SUMMARY**: one or two sentences. What happened, what changed, what
+  stayed open at the end. Not "they talked about X" — name the outcome.
 - **EMOTIONAL_ARC**: 2–4 stations connected with `→`. Use emotions that
   actually appear in the text. Don't invent.
-- **KEY_MOMENTS**: 1–4 specific moments, separated by `|`. The specific
+- **KEY_MOMENTS**: 2–8 specific moments in the order they happened, from
+  the beginning, the middle and the end, separated by `|`. The specific
   thing, not the abstraction.
+- Spell names exactly as in the transcript. Lines like `[obs42 · …]` mark
+  what the agent noted itself; they show what mattered. Do not copy the
+  number.
 - **DYNAMIC**: one sentence on how the speakers were with each other in
   this session — close, technical, playful, tense, tender. Be concrete.
 

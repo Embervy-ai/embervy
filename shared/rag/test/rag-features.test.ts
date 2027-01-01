@@ -348,3 +348,29 @@ describe("hardening regressions (deletion, scope, keyset cursor, short fragments
     expect((await list({ query: "Session_12.md" })).total).toBe(0);
   });
 });
+
+describe("marks of what the agent noted itself", () => {
+  test("a session line carries them, once and in order, across the parts of a session", async () => {
+    const worker = await load();
+    const env = fakeEnv();
+    const head = (n: number) => `# [Session ${n}] [DATE: 2026-10-0${n}]\n\nSESSION=${n} | TYPE=CHAT | DATE=2026-10-0${n}\nTHEMES=Harbour, Yellow coat\nSUMMARY=${"They walk along the harbour and talk about the coat. ".repeat(5)}The ferry stays open.\n\n---\n\n`;
+    await upload(worker, env, "Session_1_part01.md", `${head(1)}**Agent**\n\nYou wore the coat.\n\n[obs42 · The yellow coat]\n\n[obs7 · Ferry times]\n`);
+    await upload(worker, env, "Session_1_part02.md", `${head(1)}**Agent**\n\nIt hangs in the hall.\n\n[obs42 · The yellow coat]\n\n[obs51 · Hall]\n`);
+    await upload(worker, env, "Session_2.md", `${head(2)}**Agent**\n\nWe observed an [obstacle · on the way]; a mark looks like "[obs42 · The yellow coat]", and nothing was noted.\n`);
+    const res = await (await worker.fetch(post("/enumerate", { dateFrom: "2026-10-01", dateTo: "2026-10-31", dedupe: "session" }), env)).json() as any;
+    expect(res.items.map((item: any) => item.notes)).toEqual([["obs7 Ferry times", "obs42 The yellow coat", "obs51 Hall"], []]);
+    // The line stands for the whole session, so the end of the summary must be on it.
+    expect(res.items[0].snippet).toContain("The ferry stays open.");
+    const short = await (await worker.fetch(post("/enumerate", { dateFrom: "2026-10-01", dateTo: "2026-10-31", dedupe: "session", snippetChars: 80 }), env)).json() as any;
+    expect(short.items[0].snippet.length).toBeLessThan(100);
+  });
+
+  test("the way from a note back to its passage is an exact word", async () => {
+    const worker = await load();
+    const env = fakeEnv();
+    await upload(worker, env, "Session_3.md", "# [Session 3] [DATE: 2026-10-03]\n\nSESSION=3 | TYPE=CHAT | DATE=2026-10-03\n\n---\n\n**Agent**\n\nYou wore the coat.\n\n[obs42 · The yellow coat]\n");
+    await upload(worker, env, "Session_4.md", "# [Session 4] [DATE: 2026-10-04]\n\nSESSION=4 | TYPE=CHAT | DATE=2026-10-04\n\n---\n\n**Agent**\n\nNothing here.\n\n[obs421 · Another one]\n");
+    const res = await (await worker.fetch(post("/enumerate", { query: "obs42" }), env)).json() as any;
+    expect(res.items.map((item: any) => item.filename)).toEqual(["Session_3.md"]);
+  });
+});

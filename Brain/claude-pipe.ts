@@ -465,6 +465,7 @@ export interface SendResult {
   servedModel?: string;
   rateLimitInfo?: any;
   resultIndex?: number | null;
+  stopReason?: string | null;
   originKind?: string | null;
 }
 
@@ -887,6 +888,7 @@ export class TurnAccumulator {
         servedModel: this.servedModel,
         rateLimitInfo: this.rateLimitInfo,
         resultIndex: typeof evt.result_index === "number" ? evt.result_index : null,
+        stopReason: typeof evt.stop_reason === "string" && evt.stop_reason ? evt.stop_reason : undefined,
         originKind: typeof evt.origin?.kind === "string" ? evt.origin.kind : null,
       },
     };

@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import memory, { PRODUCT_VERSION } from "./src/index";
-import { daemonSettings, runDaemon } from "./src/daemon";
+import { nightReasoning, daemonSettings, runDaemon } from "./src/daemon";
 import dream, { dreamSettings, processDream } from "./dream-worker/src/index";
 
 const originalFetch = globalThis.fetch;
@@ -55,7 +55,7 @@ function fixture() {
     row: () => db.query("SELECT * FROM daemon_runs ORDER BY id DESC LIMIT 1").get() as any };
 }
 const pause = async () => {};
-const defaultModel = "mistralai/mistral-medium-3-5";
+const defaultModel = "mistralai/mistral-medium-3-5", nano = "mistralai/mistral-5-nano";
 
 test("default requests retain model, budgets, timeouts and other provider fields", async () => {
   const f = fixture();
@@ -85,6 +85,28 @@ test("configured settings reach both requests, timeouts and health", async () =>
   expect(timeout.mock.calls.map(c => c[0])).toEqual([240000, 180000]);
   expect(await f.health()).toMatchObject(daemonSettings(f.env));
   expect(await (await dream.fetch(new Request("https://dream.test/health"), f.env)).json()).toMatchObject(dreamSettings(f.env));
+});
+
+test("Mistral 5 Nano gets room to think, and only OpenRouter is asked to think briefly", () => {
+  expect(daemonSettings({ DAEMON_LLM_MODEL: nano })).toEqual({ daemon_llm_model: nano, daemon_max_tokens: 32000, daemon_timeout_ms: 300000 });
+  expect(daemonSettings({ DAEMON_LLM_MODEL: nano, DAEMON_MAX_TOKENS: "20000" }).daemon_max_tokens).toBe(20000);
+  expect(nightReasoning(nano, "https://openrouter.ai/api/v1/chat/completions")).toEqual({ reasoning: { effort: "low" } });
+  expect(nightReasoning(nano, "https://models.example.com/v1/chat/completions")).toEqual({});
+  expect(nightReasoning(defaultModel, "https://openrouter.ai/api/v1/chat/completions")).toEqual({});
+});
+
+test("if the provider no longer knows Mistral 5 Nano, the default model does the night", async () => {
+  for (const [status, configured, url, asked] of [[404, nano, "", [nano, defaultModel]], [400, nano, "", [nano, defaultModel]], [401, nano, "", [nano]],
+    [404, nano, "https://models.example.com/v1/chat/completions", [nano]], [404, "vendor/gone", "", ["vendor/gone"]]] as const) {
+    const f = fixture(), models: string[] = [], answer = globalThis.fetch;
+    f.env.DAEMON_LLM_MODEL = configured; if (url) f.env.DAEMON_LLM_URL = url;
+    spies.push(spyOn(globalThis, "fetch").mockImplementation((async (url: any, init: any) => {
+      const model = JSON.parse(init.body).model; models.push(model);
+      return model === defaultModel ? answer(url, init) : new Response("gone", { status });
+    }) as any));
+    const run = await runDaemon(f.env, pause, pause);
+    expect({ status, models, ok: run.ok }).toEqual({ status, models: [...asked], ok: asked.length === 2 });
+  }
 });
 
 for (const value of [undefined, "", " ", "0", "-1", "1.5", "1e4", "+8000", "NaN", "Infinity", "99999999999999999", "12ms"]) {

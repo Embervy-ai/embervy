@@ -902,6 +902,8 @@ if (import.meta.main) Bun.serve({
           model: MODEL, instructions, input,
           tools: withBuiltinSearch(chatToResponsesTools(cc.tools)),
           stream: true, store: false,
+          // The tools stay in the request, so the cached beginning stays valid.
+          ...(cc.tool_choice === "none" ? { tool_choice: "none" } : {}),
           prompt_cache_key: typeof cc.user === "string" && cc.user ? cc.user : CACHE_KEY,
         };
         applyReasoningKnobs(body, cc.reasoning_effort || EFFORT);

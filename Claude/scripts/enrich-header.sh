@@ -64,7 +64,20 @@ fi
 
 CONTENT=$(tail -n +9 "$MDFILE") || exit 1
 
-TRUNCATED=$(echo "$CONTENT" | head -c 150000)
+# The whole session when it fits. Otherwise the middle gives way, never the end: that is where
+# a session usually says what was decided and what stays open.
+MAX_CHARS="${EMBERVY_ENRICH_MAX_CHARS:-480000}"
+[[ "$MAX_CHARS" =~ ^[1-9][0-9]{3,}$ ]] || MAX_CHARS=480000
+TRUNCATED=$(
+  # Count characters, not bytes, whatever locale the caller has.
+  LC_ALL=C.UTF-8
+  if [ "${#CONTENT}" -gt "$MAX_CHARS" ]; then
+    START=$((MAX_CHARS * 2 / 5))
+    printf '%s\n\n[… part of the middle left out here …]\n\n%s' "${CONTENT:0:START}" "${CONTENT: -$((MAX_CHARS - START))}"
+  else
+    printf '%s' "$CONTENT"
+  fi
+)
 
 PROMPT=$(cat <<EOF
 First header line (echo it back unchanged as the first line of your output):
@@ -86,7 +99,7 @@ if [ "$ENRICH_HEAD" != claude ]; then
 else
   # A silent provider must not hold up the cut; without an answer the plain header stays.
   # CLI output may arrive as result, assistant or delta events.
-  NEW_HEADER=$(printf '%s' "$PROMPT" | timeout -k 5 180 claude -p \
+  NEW_HEADER=$(printf '%s' "$PROMPT" | timeout -k 5 "${EMBERVY_ENRICH_TIMEOUT_S:-180}" claude -p \
     --setting-sources project,local \
     --no-session-persistence \
     --agents "$AGENTS_JSON" --agent auto-rag-header \

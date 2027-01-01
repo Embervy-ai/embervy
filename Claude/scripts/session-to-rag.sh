@@ -148,6 +148,7 @@ import os
 import re
 from datetime import datetime
 sys.path.insert(0, sys.argv[1])
+from note_marks import NoteMarks
 from transcript_speech import TranscriptSpeech, strip_transcript_tags, user_speech
 
 session_file = os.environ.get("SESSION_FILE", "")
@@ -168,6 +169,8 @@ def entries(lines):
 
 
 messages = []
+notes = NoteMarks()
+early = []
 with open(session_file, 'r') as f:
     for entry, speech in TranscriptSpeech().entries(entries(f)):
         ts = entry.get("timestamp", "")
@@ -176,6 +179,13 @@ with open(session_file, 'r') as f:
             text = strip_transcript_tags(speech, reminders_only=True)
             if text:
                 messages.append((agent_label, text, ts))
+        # A note belongs to what was said last before it was written; one written
+        # before the first word follows that word.
+        early.extend(notes.next(entry))
+        if early and messages:
+            speaker, text, spoken_at = messages[-1]
+            messages[-1] = (speaker, "\n\n".join([text, *early]), spoken_at)
+            early = []
 
 if not messages:
     print("NO_MESSAGES")
@@ -241,6 +251,8 @@ output = header + "\n"
 for speaker, content, ts in messages:
     output += f"\n---\n\n**{speaker}**\n\n{content}\n"
 
+# Half an emoji (a message cut in the middle of one) cannot be written as UTF-8: pairs are joined, a lone half becomes U+FFFD.
+output = output.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 outpath = os.path.join(tmpdir, f"{name}.md")
 with open(outpath, 'w', encoding='utf-8') as f:
     f.write(output)
@@ -248,9 +260,11 @@ with open(outpath, 'w', encoding='utf-8') as f:
 size_kb = len(output) // 1024
 print(f"EXPORTED:{len(messages)} messages, {size_kb}KB")
 PYEOF
+EXPORT_STATUS=$?
 
 MDFILE="$TMPDIR/${NAME}.md"
-if [ ! -f "$MDFILE" ]; then
+# An empty file must never replace a session that is already in the archive.
+if [ "$EXPORT_STATUS" -ne 0 ] || [ ! -s "$MDFILE" ]; then
   echo "Export failed" >&2
   exit 1
 fi

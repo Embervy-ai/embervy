@@ -22,6 +22,9 @@ import tempfile
 source = Path(sys.argv[1])
 if not source.is_file() or not re.fullmatch(r'[A-Za-z0-9._-]+\.md', source.name):
     sys.exit('A valid Markdown file is required')
+# An empty file would replace a whole session in the archive.
+if not source.read_text(errors='replace').strip():
+    sys.exit('The file is empty; the archive keeps what it has')
 url = os.environ['RAG_URL'].rstrip('/')
 base = source.name[:-3]
 threshold = int(os.environ.get('SPLIT_THRESHOLD') or '81920')

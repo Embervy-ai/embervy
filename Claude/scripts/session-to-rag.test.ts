@@ -345,6 +345,23 @@ test.skipIf(!("roomUserSpeaker" in (await import("../../Brain/wake-bridge"))))("
   }
 });
 
+test("half an emoji does not empty the export", () => {
+  const root = mkdtempSync(join(tmpdir(), "half-emoji-"));
+  roots.push(root);
+  const session = join(root, "session.jsonl"), archive = join(root, "archive.md"), bridge = join(root, "bridge.md");
+  writeFileSync(join(root, ".env"), "");
+  writeFileSync(session, ["before \\ud83d after", "whole \\ud83d\\ude00 one"].map(text => JSON.stringify(user("2026-01-01T12:00:00Z", "TEXT")).replace("TEXT", text))
+    // Words that stand only in the terminal, in a turn without a delivered reply.
+    .concat('{"type":"assistant","uuid":"u1","timestamp":"2026-01-01T12:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"half \\ud83d note"}]}}').join("\n"));
+  const env = { PATH: process.env.PATH, HOME: root, EMBERVY_HOME: root, RAG_URL: "http://rag.invalid", SESSION_FILE: session, USER_LABEL: "Person", AGENT_LABEL: "Agent", DRY_RUN: "1", DRY_OUT: archive };
+  expect(Bun.spawnSync(["bash", script, "Session_1", "1"], { env }).exitCode).toBe(0);
+  expect(Bun.spawnSync(["python3", join(import.meta.dir, "extract_bridge.py"), "40", bridge], { env }).exitCode).toBe(0);
+  for (const file of [archive, bridge]) {
+    expect(readFileSync(file, "utf8")).toContain("before \ufffd after");
+    expect(readFileSync(file, "utf8")).toContain("whole 😀 one");
+  }
+});
+
 test("room senders are preserved in the archive and bridge", () => {
   const root = mkdtempSync(join(tmpdir(), "room-export-"));
   roots.push(root);
@@ -836,4 +853,35 @@ describe("session-to-rag.sh keeps room lines", () => {
     expect(md).toContain("**Rowan**\n\n[Direct/Rowan] Is the door open?");
     expect(md).toContain("[Direct/Rowan] It is.");
   });
+});
+
+test("the export marks where the agent wrote an observation into Lore", () => {
+  const root = mkdtempSync(join(tmpdir(), "note-export-"));
+  roots.push(root);
+  const session = join(root, "session.jsonl"), out = join(root, "archive.md");
+  const write = (id: string, input: object) => ({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__lore__write", input }] } });
+  const wrote = (id: string, content: unknown) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] } });
+  writeFileSync(session, [
+    { type: "user", message: { role: "user", content: "Do you remember the harbour?" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "r", name: "mcp__app__reply", input: { text: "You wore the yellow coat." } }] } },
+    write("a", { kind: "observation", content: "The yellow coat: she still has it." }),
+    wrote("a", [{ type: "text", text: "Wrote event 42 (kind=observation, weight=medium, embedded=1)" }]),
+    // Claude Code may write the same messages again under another type.
+    { ...write("a", { kind: "observation", content: "The yellow coat: she still has it." }), type: "api-request-blob" },
+    { ...wrote("a", "Wrote event 42 (kind=observation, weight=medium, embedded=1)"), type: "api-request-blob" },
+    // Only the copy of this confirmation reached the file.
+    write("c", { kind: "observation", content: "The green door: still open." }),
+    { ...wrote("c", "Wrote event 44 (kind=observation, weight=medium, embedded=1)"), type: "api-request-blob" },
+    write("b", { kind: "journal", content: "Private: rain." }),
+    wrote("b", "Wrote event 43 (kind=journal, weight=medium, embedded=0)"),
+    { type: "user", message: { role: "user", content: "It hangs in the hall." } },
+  ].map(row => JSON.stringify(row)).join("\n"));
+  const run = Bun.spawnSync(["bash", script, "Session_1", "1"], { env: { PATH: process.env.PATH!, HOME: root, EMBERVY_HOME: root,
+    SESSION_FILE: session, RAG_URL: "http://rag.invalid", DRY_RUN: "1", DRY_OUT: out }, stdout: "pipe", stderr: "pipe" });
+  expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: "" });
+  const output = readFileSync(out, "utf8");
+  expect(output).toContain("You wore the yellow coat.\n\n[obs42 · The yellow coat]\n\n[obs44 · The green door]\n\n---\n\n**User**");
+  expect(output.split("[obs42").length).toBe(2);
+  expect(output).not.toContain("obs43");
+  expect(output).not.toContain("rain");
 });

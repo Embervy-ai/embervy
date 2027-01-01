@@ -39,6 +39,7 @@ export interface AcpOptions {
   env?: Record<string, string | undefined>;
   geminiDir?: string;
   appDataDir?: string;
+  agent?: string;
   logEvent?: (event: any) => void;
   onNotification?: (method: string, params: any) => void;
   onRequest?: (method: string, params: any, afterResponse: (callback: () => void) => void) => unknown | Promise<unknown>;
@@ -95,7 +96,8 @@ export class AgyAcp {
     const binary = this.options.binary ?? "agy";
     this.proc = spawn([...(typeof binary === "string" ? [binary] : binary), "acp",
       ...(this.options.geminiDir ? ["--gemini-dir", this.options.geminiDir] : []),
-      ...(this.options.appDataDir ? ["--app-data-dir", this.options.appDataDir] : [])], {
+      ...(this.options.appDataDir ? ["--app-data-dir", this.options.appDataDir] : []),
+      ...(this.options.agent ? ["--agent", this.options.agent] : [])], {
       cwd: this.options.cwd, env: agyChildEnvironment(this.options.env), stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     this.diagnostics = this.readDiagnostics(this.proc.stderr);

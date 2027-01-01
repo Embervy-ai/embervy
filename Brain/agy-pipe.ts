@@ -40,7 +40,7 @@ export interface AgyPipeOptions extends Pick<PipeOptions,
   cwd: string; binary?: string | readonly string[]; env?: Record<string, string | undefined>;
   imageConfig?: AppImageConfig;
   systemPrompt: string; bridge?: string; mcpServers?: AgyMcpServer[]; lazyMcpServers?: ReadonlySet<string>; model?: string; effort?: string | null;
-  geminiDir?: string; appDataDir?: string; relay?: AgyRelayOptions;
+  geminiDir?: string; appDataDir?: string; agent?: string; relay?: AgyRelayOptions;
   onWindowUsage?: (used: number) => void;
   onLiveActivity?: (snapshot: AgyLiveActivity | null) => void;
   requestTimeoutMs?: number; sessionTimeoutMs?: number;
@@ -125,7 +125,7 @@ export class AgyPipe implements HeadPipe {
   private async initialize(): Promise<void> {
     if (this.stopped) throw new Error("AgyPipe: already stopped");
     this.acp = new AgyAcp({ cwd: this.options.cwd, binary: this.options.binary, env: this.options.env,
-      geminiDir: this.options.geminiDir, appDataDir: this.options.appDataDir,
+      geminiDir: this.options.geminiDir, appDataDir: this.options.appDataDir, agent: this.options.agent,
       // An open turn must drain buffered ACP completions before dropping its relay previews.
       logEvent: event => { this.log(event); if (event.type === "agy_acp_exit" && !this.turn) void this.relay?.stop(); }, onNotification: (method, params) => this.notification(method, params),
       onRequest: (method, params, afterResponse) => this.permission(method, params, afterResponse) });

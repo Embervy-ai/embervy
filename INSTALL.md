@@ -401,6 +401,8 @@ wrangler r2 bucket create embervy-archive
 wrangler d1 execute embervy-memory --remote --file=schema.sql
 
 # Set all vars and service bindings described below before this first deploy.
+# For a new house, also enable the recommended night model in wrangler.toml:
+# DAEMON_LLM_MODEL = "mistralai/mistral-5-nano"
 wrangler deploy
 # Secrets. Omit the model key only with the degraded mode described below.
 wrangler secret put OPENROUTER_API_KEY      # OpenRouter API key (openrouter.ai; DAEMON_LLM_URL overrides only the daemon)
@@ -1792,13 +1794,26 @@ BRAIN_API_KEY=<your-model-api-key>
 # BRAIN_MODEL=qwen/qwen3.5-9b
 # BRAIN_CONTEXT_WINDOW=262144
 
+# Your own model server: uncomment these lines instead. A server on another machine
+# is best reached through a tunnel that ends on 127.0.0.1.
+# BRAIN_ENDPOINT=http://127.0.0.1:8000/v1/chat/completions
+# BRAIN_MODEL=<the-name-your-server-reports>
+# BRAIN_CONTEXT_WINDOW=<the-window-your-server-really-gives>
+# Only if it accepts reasoning_effort:
+# BRAIN_API_EFFORTS=low,medium,high
+# A full window takes a local model minutes to read; 30 minutes are the default:
+# BRAIN_REQUEST_TIMEOUT_MIN=60
+
 # Leave BRAIN_TEMPERATURE unset unless your model needs it.
 # Brain sends temperature only when set; current Claude models reject it.
 ```
 
 Uncomment exactly one variant and replace the key privately before
-starting. Both variants have run end to end in a full house, including
-app replies, memory, archive recall, inlet, a controlled cut and a reboot.
+starting. The two provider variants have run end to end in a full house, including
+app replies, memory, archive recall, inlet, a controlled cut and a reboot;
+your own model server has run that way too, with a 30B model on a Mac, except for the reboot.
+A server without a key needs no `BRAIN_API_KEY`. The archive header is written by the same
+model; if it takes longer than 90 seconds, the session is filed with a plain header.
 The small OpenRouter model often needs a second try on compound requests
 and sometimes writes a tool call as text instead of calling the tool.
 Every turn is billed; prompt caching depends on the provider and the model.

@@ -53,6 +53,8 @@ export interface HeadSpec {
   unavailable: string | null;
   unavailableReason?: "missing-key";
   effort?: string | null;
+  /** Own endpoint only: the reasoning_effort values it accepts, from BRAIN_API_EFFORTS. */
+  effortLevels?: string[];
   pipeKind?: "claude-cli" | "agy";
   pipeBinary?: string;
   pipeCwd?: string;
@@ -219,6 +221,7 @@ export function resolveHead(nameRaw: string, env: Env, transportOverride?: Trans
         name: name === "api" ? "api" : name, transport: "api", endpoint,
         apiKey: pick(env, "BRAIN_API_KEY"), model: pick(env, "BRAIN_MODEL") || "worker-model",
         contextWindow: num(env, "BRAIN_CONTEXT_WINDOW", 1_000_000), pipeEnv: {},
+        ...(apiEfforts(env).length ? { effortLevels: apiEfforts(env) } : {}),
         unavailable: name !== "api" ? `unknown head '${name}' (known: ${HEAD_NAMES.join(", ")})`
           : endpoint ? null : "BRAIN_ENDPOINT is not set",
       };
@@ -306,6 +309,9 @@ export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type EffortLevel = typeof EFFORT_LEVELS[number];
 
 const EFFORT_NAME = /^[a-z][a-z0-9_-]{0,19}$/;
+function apiEfforts(env: Env): string[] {
+  return [...new Set((env.BRAIN_API_EFFORTS ?? "").toLowerCase().split(/[\s,]+/).filter((level) => EFFORT_NAME.test(level) && !["default", "auto", "reset", "none"].includes(level)))];
+}
 const isStandardEffort = (level: string) => (EFFORT_LEVELS as readonly string[]).includes(level);
 
 export function parseEffort(raw: unknown, extra: readonly string[] = []): string | "default" | null {
@@ -350,6 +356,7 @@ export function effortLevelsFor(head: HeadSpec, model?: { supportsEffort?: boole
   }
   const via = headEffortSupport(head).via;
   if (via === "none") return { supported: false, levels: [] };
+  if (head.name === "api") return { supported: true, levels: [...(head.effortLevels ?? [])] };
   if (model?.supportsEffort === false) return { supported: false, levels: [] };
   const listed = (model?.supportedEffortLevels ?? []).filter((l) => EFFORT_NAME.test(l));
   return { supported: true, levels: listed.length ? listed : via === "request" ? EFFORT_LEVELS.filter((l) => l !== "max") : [...EFFORT_LEVELS] };
@@ -379,11 +386,14 @@ export function headEffortSupport(head: HeadSpec): EffortSupport {
   }
   if (head.name === "gpt") return { via: "request", note: "reasoning_effort in every request (adapter → reasoning.effort); max is sent as xhigh" };
   if (head.name === "grok") return { via: "request", note: "reasoning_effort in every request (grok-4.5+: low/medium/high/xhigh, default high); max is sent as xhigh" };
-  return { via: "none", note: "no effort control on a generic OpenAI-compatible endpoint" };
+  if (head.name === "api" && head.effortLevels?.length) return { via: "request", note: `reasoning_effort in every request (${head.effortLevels.join("/")}, from BRAIN_API_EFFORTS)` };
+  return { via: "none", note: "no effort control on a generic OpenAI-compatible endpoint; name the levels it accepts in BRAIN_API_EFFORTS" };
 }
 
 export function requestEffort(head: HeadSpec, level: string | null | undefined): string | undefined {
   if (!level || headEffortSupport(head).via !== "request") return undefined;
+  // Only values the owner of the endpoint named; an unknown one may fail every request.
+  if (head.name === "api") return head.effortLevels?.includes(level) ? level : undefined;
   // A claude-catalog-only level (e.g. "ultracode") is no reasoning_effort value.
   if (!isStandardEffort(level)) return undefined;
   return level === "max" ? "xhigh" : level;
@@ -562,6 +572,7 @@ export function headChoices(
     for (const m of asked) add(m, "catalog");
     for (const m of configured) add(m, asked.length ? "more" : "catalog");
     if (!models.length) add({ id: head.model, label: head.model }, "catalog");
+    if (head.effortLevels?.length) for (const m of models) Object.assign(m, { supportsEffort: true, supportedEffortLevels: [...head.effortLevels] });
     return { name, label: HEAD_LABELS[name] ?? name, model: head.model, models, available: !head.unavailable, reason: head.unavailable,
       ...(KEY_SETUP_HEADS.has(name) && head.unavailableReason === "missing-key" ? { setup: "key" as const } : {}),
       // Presentation only: hiding setup never changes head availability.

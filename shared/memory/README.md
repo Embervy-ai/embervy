@@ -199,8 +199,8 @@ variables, not the house's root `.env` and not secrets.
 | Setting | Default | Allowed values |
 |---|---|---|
 | `DAEMON_LLM_MODEL` | `mistralai/mistral-medium-3-5` | Model identifier (see below) |
-| `DAEMON_MAX_TOKENS` | `8000` | Integer, 256–32768 |
-| `DAEMON_TIMEOUT_MS` | `120000` | Integer milliseconds, 1000–300000 |
+| `DAEMON_MAX_TOKENS` | `8000`, for Mistral 5 `32000` | Integer, 256–32768 |
+| `DAEMON_TIMEOUT_MS` | `120000`, for Mistral 5 `300000` | Integer milliseconds, 1000–300000 |
 | `DREAM_LLM_MODEL` | `mistralai/mistral-medium-3-5` | Model identifier (see below) |
 | `DREAM_MAX_TOKENS` | `2000` | Integer, 256–32768 |
 | `DREAM_TIMEOUT_MS` | `60000` | Integer milliseconds, 1000–300000 |
@@ -208,7 +208,15 @@ variables, not the house's root `.env` and not secrets.
 Use quoted decimal strings in TOML. Whitespace is trimmed. Empty, malformed,
 or out-of-range settings fall back to the defaults. Model identifiers must
 match `[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}` after trimming. A model that thinks
-before answering needs more output budget and more waiting time. Timeouts
+before answering needs more output budget and more waiting time. Mistral 5 is
+such a model: its thinking counts as output and is kept short through OpenRouter's
+`reasoning` field.
+
+**Recommended: `mistralai/mistral-5-nano`.** In nine nights from test houses it made one
+false link in 24 (Medium 3.5: 12 in 31) and no false pattern in 36 (13 in 55), at about a
+twelfth of the cost; it writes less. New houses are set up with it. An existing house keeps
+its model until you set `DAEMON_LLM_MODEL = "mistralai/mistral-5-nano"` and deploy the memory
+worker. It is a preview: if OpenRouter answers 400 or 404 for it, Medium 3.5 does that night. Timeouts
 apply per provider request; existing retry statuses and pauses are unchanged.
 The highest timeout combined with repeated retries can exceed the scheduled
 invocation's lifetime; choose conservative values rather than all maxima.

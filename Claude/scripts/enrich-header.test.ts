@@ -141,7 +141,7 @@ for (const status of [200, 500]) test(`gateway without a CLI: HTTP ${status} ${s
   if (awk) symlinkSync(awk, join(bin, "awk"));
   symlinkSync(process.execPath, join(bin, "bun"));
   const file = join(root, "input.md");
-  const body = "a".repeat(150000) + "not sent";
+  const body = "a".repeat(150000) + "the decision at the end";
   const original = `# [Input]\n\nSESSION=original\nTHEMES=—\nSUMMARY=—\nEMOTIONAL_ARC=—\nKEY_MOMENTS=—\nDYNAMIC=—\n${body}\n`;
   writeFileSync(file, original);
   const before = (await Bun.file(file).stat()).ino;
@@ -163,7 +163,7 @@ for (const status of [200, 500]) test(`gateway without a CLI: HTTP ${status} ${s
     expect(code).toBe(status === 200 ? 0 : 2);
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("# [Input]");
-    expect(prompts[0]!.split("Transcript:\n---\n")[1]).toBe("a".repeat(150000) + "\n---");
+    expect(prompts[0]!.split("Transcript:\n---\n")[1]).toBe(body + "\n---");
     expect(readFileSync(file + ".bak", "utf8")).toBe(original);
     expect(existsSync(file + ".new")).toBe(false);
     const after = (await Bun.file(file).stat()).ino;
@@ -177,4 +177,28 @@ for (const status of [200, 500]) test(`gateway without a CLI: HTTP ${status} ${s
       expect(readFileSync(file, "utf8")).toBe(original);
     }
   } finally { server.stop(true); }
+});
+
+test("a long session loses its middle, never its end", () => {
+  const root = mkdtempSync(join(dir, "long-"));
+  mkdirSync(join(root, "bin"));
+  const file = join(root, "input.md");
+  const body = `OPENING words\n${"filler é 🌟 line\n".repeat(4000)}CLOSING decision`;
+  writeFileSync(join(root, "bin/claude"), `#!/bin/bash\nif [ "\${1:-}" = --help ]; then echo '--agents <json>  JSON object defining custom agents'; exit 0; fi\ncat > "${root}/seen"\nprintf '%s\\n' '{"type":"result","result":"# [Input]\\nTHEMES=new"}'\n`, { mode: 0o755 });
+  const seen = (extra: Record<string, string>) => {
+    writeFileSync(file, "# [Input]\n\nSESSION=1\nTHEMES=old\nSUMMARY=old\nEMOTIONAL_ARC=old\nKEY_MOMENTS=old\nDYNAMIC=old\n\n" + body);
+    const run = Bun.spawnSync(["bash", join(import.meta.dir, "enrich-header.sh"), file], { env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, HOME: root, ...extra }, stdout: "pipe", stderr: "pipe" });
+    expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: "" });
+    return readFileSync(join(root, "seen"), "utf8");
+  };
+  const whole = seen({});
+  expect(whole).toContain("OPENING words");
+  expect(whole).toContain("CLOSING decision");
+  expect(whole).not.toContain("left out here");
+  const short = seen({ EMBERVY_ENRICH_MAX_CHARS: "5000", LC_ALL: "C" });
+  expect(short).toContain("OPENING words");
+  expect(short).toContain("part of the middle left out here");
+  expect(short).toContain("CLOSING decision");
+  expect(short).not.toContain("\uFFFD");
+  expect(short.length).toBeLessThan(6000);
 });

@@ -427,6 +427,11 @@ def app_tool_names():
         return {"mcp__app__" + tool for tool in ("reply", "send", "voice_reply", "email")}
 
 
+def utf8_bytes(text):
+    """Half an emoji becomes U+FFFD, as in the app; Python alone would write a question mark."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8")
+
+
 class TranscriptSpeech:
     def __init__(self):
         names = app_tool_names()
@@ -528,7 +533,7 @@ class TranscriptSpeech:
         missing = [text for text in undelivered if text not in delivered]
         composed = "\n\n".join(missing + plain)
         return bool(plain) and (uuid in self.uuids or
-                               hashlib.sha256(composed.encode("utf-8")).hexdigest() in self.hashes)
+                               hashlib.sha256(utf8_bytes(composed)).hexdigest() in self.hashes)
 
     def render(self, entry, delivered_plain=False, results=None, owed_delivered=False):
         if entry.get("type") != "assistant" or (entry.get("message") or {}).get("role") != "assistant":
@@ -593,7 +598,7 @@ class TranscriptSpeech:
                 uuid = entry.get("uuid") or uuid
         missing = [text for text in undelivered if text not in delivered]
         return bool(missing) and (uuid in self.uuids or
-                                  hashlib.sha256("\n\n".join(missing).encode("utf-8")).hexdigest() in self.hashes)
+                                  hashlib.sha256(utf8_bytes("\n\n".join(missing))).hexdigest() in self.hashes)
 
     def turn_entries(self, turn, results=None):
         delivered = self.delivered_plain(turn)

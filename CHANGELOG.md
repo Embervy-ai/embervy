@@ -2,6 +2,38 @@
 
 Embervy uses [semantic versioning](https://semver.org/). The current version is in `VERSION`. Installed houses receive updates as letters, and every letter names the changes it carries.
 
+## 1.1.1 (2027-01-01)
+
+### After updating
+
+- **Deploy the archive worker and then the memory worker again** (`shared/rag/README.md` and `shared/memory/README.md`, "Deploy"). No migration has to be run.
+- The new files load with the next cut. The app needs no restart this time.
+
+### Finding memories
+
+- **The chronicle shows what the agent noted itself.** Where the agent wrote an observation into Lore, the archived conversation now carries a mark, for example `[obs42 · The yellow coat]`: the number of the entry and its first words. It leads from the conversation to the entry, and from the entry back to the very words it came from. In the list of sessions the marks stand under each session, so a month can be read like a table of contents that the agent wrote itself. No model is asked for it, and it costs next to nothing. In a first small test on four long histories the answers were somewhat better on average, not in every kind of question. Sessions already in the archive stay as they are.
+- **The agent knows when to go through instead of searching.** The second way of 1.1.0 stood only in the handbook, which an agent reads when it moves in. `find` and `recall` now say so themselves, and new houses also get a sentence in the agent's own file.
+- **Archive headers are written from the whole session.** Until now only the beginning was read, and what was decided at the end was missing. If a session is too long even so, its middle is shortened, never its end. The header asks for the things themselves instead of words that fit any day, such as "trust" or "communication".
+- **The list of sessions has room for the summary** instead of cutting it off after the topics.
+
+### The nightly worker
+
+- **A recommendation for the night: Mistral 5 Nano.** We gave it and the present default, Mistral Medium 3.5, nine nights from test houses and had every statement checked without naming the author: false links fell from 12 of 31 to 1 of 24, false patterns from 13 of 55 to none of 36, and a night costs about a twelfth. It writes less: 36 true patterns where Medium found 42. **Your house keeps its model.** If you want Nano, set `DAEMON_LLM_MODEL = "mistralai/mistral-5-nano"` in `shared/memory/wrangler.toml` before you deploy the memory worker; it comes from the same provider over the same way. Until now it would have run out of room while thinking; the worker now gives it enough. It is still a preview, and if the provider no longer knows it, Medium does the night. New houses start with it. The dream worker stays as it is.
+
+### Your own model server
+
+- **A local model has run a whole house.** The README on GitHub names the settings.
+- **Long turns get through.** An API head was stopped after twelve model requests, too few to change something in the house. The limit is now 100 (`BRAIN_MAX_TOOL_HOPS`). If it is ever reached, the agent says itself where it stands; until now the app showed a sentence from the program as if the agent had written it.
+- **Choose how long it thinks.** Name the levels your server accepts in `BRAIN_API_EFFORTS`, and the model menu and `/effort` offer them.
+
+### Archive
+
+- **Half an emoji no longer empties an export** (Claude Code houses). A message cut in the middle of an emoji stopped the export after its file had been opened, and the empty file could replace the session in the archive; the bridge was not renewed either. Both are written now, and an empty export is never uploaded. The same holds for words that stand only in the terminal.
+
+### Safety
+
+- **An agent that ends its own session through the cut script asks first,** as it already did for `systemctl restart`, also when a timer such as `systemd-run` or `at` starts it. The watchdog, the buttons in the app and reading the script are not affected.
+
 ## 1.1.0 (2026-12-30)
 
 ### After updating

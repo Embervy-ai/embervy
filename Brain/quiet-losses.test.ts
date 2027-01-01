@@ -82,6 +82,17 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   if (p.type !== "user") return;
   if (!n++) out({ type: "system", subtype: "init", session_id: "s", model: "claude-opus-5-5" });
   if (fs.existsSync(${JSON.stringify(join(dir, "failing"))})) return out({ type: "result", subtype: "error_during_execution", is_error: true, result: "API Error: 529 overloaded", usage: { input_tokens: 0, output_tokens: 0 } });
+  if (JSON.stringify(p.message).includes("Remember the coat")) {
+    const usage = { input_tokens: 100, output_tokens: 5 }, model = "claude-opus-5-5", id = "note" + n;
+    const step = (use, input, result) => {
+      out({ type: "assistant", message: { id: id + use, model, content: [{ type: "tool_use", id: use, name: use, input }], usage } });
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: use, content: [{ type: "text", text: result }] }] } });
+    };
+    step("mcp__app__reply", { text: "It hangs in the hall." }, "sent");
+    step("mcp__lore__write", { kind: "observation", content: "The yellow coat: it hangs in the hall." }, "Wrote event 42 (kind=observation, weight=medium, embedded=1)");
+    out({ type: "assistant", message: { id: id + "b", model, content: [{ type: "text", text: "Done." }], usage } });
+    return out({ type: "result", subtype: "success", is_error: false, result: "Done.", usage });
+  }
   heard++;
   if (answering) return;
   const usage = { input_tokens: 100, output_tokens: 5 };
@@ -262,3 +273,17 @@ test("a head that cannot start is not asked again on every idle tick", async () 
   await until("second attempt", () => h.events("turn_error") >= 2);
   brain.kill("SIGKILL"); await brain.exited;
 }, 30_000);
+
+test("the archive of a cut shows where the agent noted something, on a pipe head too", async () => {
+  const h = house("note-marks");
+  const brain = await h.start();
+  h.say("Remember the coat");
+  await until("answer", () => h.events("assistant") >= 1);
+  h.say("Thank you");
+  await until("second answer", () => h.events("assistant") >= 2);
+  brain.kill("SIGTERM");
+  await brain.exited;
+  const text = [...h.archive.values()].join("\n");
+  expect(text).toContain("It hangs in the hall.\n\n[obs42 · The yellow coat]\n");
+  expect(text.match(/\[obs42/g)).toHaveLength(1);
+}, 40_000);

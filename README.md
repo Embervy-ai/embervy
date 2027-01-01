@@ -311,9 +311,11 @@ with what you find and we'll fix it fast.
 **A local model as the head:** Brain's `api` head speaks the OpenAI
 chat-completions format, so a model server you run yourself (vLLM,
 Ollama, llama.cpp) can be the head; it is only a different
-`BRAIN_ENDPOINT`. This is for building it yourself; local model servers
-have not been run end to end yet. The model needs reliable tool calling
-and a window large enough for the bridge and the inlet. The house itself
+`BRAIN_ENDPOINT`. This is for building it yourself. It has run end to end
+in a full house with a 30B model on a Mac: memory, archive, the app and
+changes to it, pictures, web search, a cut and approval cards. The model
+needs reliable tool calling and a window large enough for the bridge and
+the inlet. INSTALL.md names the settings. The house itself
 does not become offline: memory and the archive still run on Cloudflare,
 and the nightly daemon calls its model through OpenRouter.
 
@@ -495,8 +497,8 @@ for months before Brain.
    the installer and app menu ship five live-tested heads (**Claude,
    ChatGPT, Gemini, Kimi, and GLM**). **Grok** (Brain) and **MiniMax**
    (Claude Code path) are wired and stay labelled beta until run end to
-   end in a real house; DIY local OpenAI-compatible model servers
-   (vLLM, Ollama, llama.cpp via Brain's `api` head) are next for
+   end in a real house. A local model on a Mac has run a whole house through
+   Brain's `api` head; vLLM, Ollama and llama.cpp are next for
    end-to-end verification. On the Claude Code path, additional heads
    keep the Claude sign-in for the app channel.
 4. **Community-contributed adapters.** The memory core is

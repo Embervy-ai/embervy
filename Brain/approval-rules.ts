@@ -43,6 +43,7 @@ const COMMAND_RULES: Array<[string, string, boolean?]> = [
   ["deletes", String.raw`\bcrontab\b[^;&|\n]*\s-r\b`],
   ["stops a service", String.raw`\bsystemctl\b[^;&|\n]*\b(?:stop|disable|kill|restart)\b`],
   ["stops a service", String.raw`\b(?:shutdown|reboot|poweroff|halt|kill|pkill|killall)(?=\s|$)`],
+  ["stops a service", String.raw`(?:(?:^|[;&|(\n])\s*(?:\w+=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\;&|])*\s+)*|\b(?:bash|sh|setsid|nohup|exec|env)\s+(?:-(?!n\b)\S+\s+)*)["']?(?:[^\s;&|"']*/)?(?:brain-)?cutoff\.sh\b|(?:^|[;&|("']|(?<!\\)\n)[ \t]*(?:\w+=[^\s;&|]*\s+){0,8}(?:(?:setsid|nohup|env|exec)\s+)?(?:/[^\s;&|"']*/)?(?:systemd-run|timeout|nice|ionice|sudo)\s(?:(?!(?<=\s)(?:/[^\s;&|"']{0,60}/)?(?:cat|less|head|tail|grep|sed|ls|stat|wc|diff|(?:ba)?sh\s+-n)\s)[^;&|\n\\]|\\[\s\S])*?["'\s/](?:brain-)?cutoff\.sh\b|\bcutoff\.sh\b[^;&\n|]{0,40}\|\s*(?:at|batch)\b`],
   ["stops a service", String.raw`\btmux\b[^;&|\n]*\bkill-(?:server|session)\b`],
   ["publishes", String.raw`\bwrangler\b[^;&|\n]*\b(?:deploy|publish|delete|secret)\b`],
   ["publishes", String.raw`\bgit\b${NOT_STASH}*\bpush\b`],

@@ -410,6 +410,39 @@ export function headerFacts(head: string): { themes: string | null; summary: str
   };
 }
 
+// A real mark stands alone on its line; one quoted inside a sentence is only talk about it.
+const NOTE_MARK = /^\[obs(\d+)(?: · ([^\]\n]{1,240}))?\]$/gm;
+
+/** What the agent noted itself while a session ran: the archive carries the marks in its text. */
+export async function noteMarksByFile(env: { FTS: D1Database }, files: string[]): Promise<Map<string, Map<number, string>> | null> {
+  const found = new Map<string, Map<number, string>>();
+  const names = [...new Set(files)];
+  for (let i = 0; i < names.length; i += 80) {
+    const part = names.slice(i, i + 80);
+    try {
+      // The prefix keeps this to the few passages with a mark instead of reading every one.
+      const res = await env.FTS.prepare(
+        `SELECT filename, content FROM chunks WHERE chunks MATCH 'content : obs*' AND content GLOB '*[[]obs[0-9]*' AND filename IN (${part.map(() => "?").join(",")})`,
+      ).bind(...part).all<{ filename: string; content: string }>();
+      for (const row of res.results ?? []) for (const m of row.content.matchAll(NOTE_MARK)) {
+        const marks = found.get(row.filename) ?? new Map<number, string>();
+        if (!marks.get(Number(m[1]))) marks.set(Number(m[1]), (m[2] ?? "").trim());
+        found.set(row.filename, marks);
+      }
+    } catch (error) {
+      console.warn("note marks unavailable:", error);
+      return null;
+    }
+  }
+  return found;
+}
+
+export function sessionNotes(files: string[], byFile: Map<string, Map<number, string>>): string[] {
+  const all = new Map<number, string>();
+  for (const file of files) for (const [id, label] of byFile.get(file) ?? []) if (!all.get(id)) all.set(id, label);
+  return [...all].sort((a, b) => a[0] - b[0]).map(([id, label]) => `obs${id} ${label}`.trim());
+}
+
 export interface EnumerateScope {
   sql: string;
   params: (string | number)[];
@@ -735,12 +768,13 @@ export async function handleEnumerate(
 
     const total = groups.length;
     const { page, hasMore, next: nextCursor, shown, changed } = paged(groups, (group) => group.total_chunks);
+    const notesByFile = await noteMarksByFile(env, page.flatMap((group) => group.files));
 
     const items = await Promise.all(
       page.map(async (g) => {
         let facts = { themes: null as string | null, summary: null as string | null, key_moments: null as string | null };
         try {
-          const obj = await env.R2.get(`originals/${g.primary.filename}`, { range: { offset: 0, length: 900 } });
+          const obj = await env.R2.get(`originals/${g.primary.filename}`, { range: { offset: 0, length: 2400 } });
           if (obj) facts = headerFacts(await obj.text());
         } catch {
           // Optional header
@@ -759,7 +793,9 @@ export async function handleEnumerate(
           match_count: g.files.length,
           themes: facts.themes,
           summary: facts.summary,
-          snippet: snippetParts.length ? compactSnippet(snippetParts.join(" — "), "", snippetChars) : "",
+          notes: notesByFile ? sessionNotes(g.files, notesByFile) : [],
+          // One line stands for a whole session here: the summary must not fall behind the topics.
+          snippet: snippetParts.length ? compactSnippet(snippetParts.join(" — "), "", body.snippetChars === undefined ? 420 : snippetChars) : "",
         };
       }),
     );
@@ -772,6 +808,7 @@ export async function handleEnumerate(
         dedupe,
         order,
         total,
+        ...(notesByFile ? {} : { notes_unavailable: true }),
         total_raw: totalRaw,
         undated_files: await undated(),
         unlisted_files: await unlisted(),

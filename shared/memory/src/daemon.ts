@@ -10,6 +10,9 @@ import { eventVectorIds, ensureEdgesTable, isTemplateSurface, consolidateEvent, 
 
 const DEFAULT_LLM_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_LLM_MODEL = "mistralai/mistral-medium-3-5";
+// What new houses are set up with and older ones may choose. Still a preview: if the provider
+// no longer knows it, the default does the night.
+const PREVIEW_LLM_MODEL = "mistralai/mistral-5-nano";
 // Integer settings accept decimal digits only; bounds limit cost and invocation time.
 export function nightInteger(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return fallback;
@@ -21,11 +24,18 @@ export function nightModel(value: unknown, fallback = DEFAULT_LLM_MODEL): string
   const model = value.trim();
   return /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(model) ? model : fallback;
 }
+// Mistral 5 thinks before it answers, and the thinking counts as output: with 8000 tokens nothing was left for the answer.
+const thinksFirst = (model: string) => /^mistralai\/mistral-5-/.test(model);
+// Only OpenRouter knows this field; an endpoint of the house's own gets the plain request.
+export function nightReasoning(model: string, url: string): { reasoning?: { effort: "low" } } {
+  return thinksFirst(model) && /^https:\/\/openrouter\.ai\//.test(url) ? { reasoning: { effort: "low" } } : {};
+}
 export function daemonSettings(env: Pick<Env, "DAEMON_LLM_MODEL" | "DAEMON_MAX_TOKENS" | "DAEMON_TIMEOUT_MS">) {
+  const model = nightModel(env.DAEMON_LLM_MODEL);
   return {
-    daemon_llm_model: nightModel(env.DAEMON_LLM_MODEL),
-    daemon_max_tokens: nightInteger(env.DAEMON_MAX_TOKENS, 8000, 256, 32768),
-    daemon_timeout_ms: nightInteger(env.DAEMON_TIMEOUT_MS, 120_000, 1000, 300_000),
+    daemon_llm_model: model,
+    daemon_max_tokens: nightInteger(env.DAEMON_MAX_TOKENS, thinksFirst(model) ? 32_000 : 8000, 256, 32768),
+    daemon_timeout_ms: nightInteger(env.DAEMON_TIMEOUT_MS, thinksFirst(model) ? 300_000 : 120_000, 1000, 300_000),
   };
 }
 
@@ -598,8 +608,8 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
     const mode: "normal" | "backlog" = "normal";
     const prompt = buildPrompt(input, mode, (env as any).AGENT_NAME || "the agent");
 
-    const settings = daemonSettings(env);
-    const { response: llmResp } = await callModelWithRetry(async () => {
+    let settings = daemonSettings(env);
+    const ask = () => callModelWithRetry(async () => {
       const signal = AbortSignal.timeout(settings.daemon_timeout_ms);
       invocationBudget?.take();
       try {
@@ -615,6 +625,7 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
             response_format: { type: "json_object" },
             temperature: 0.4,
             max_tokens: settings.daemon_max_tokens,
+            ...nightReasoning(settings.daemon_llm_model, env.DAEMON_LLM_URL || DEFAULT_LLM_URL),
           }),
           signal,
         });
@@ -622,6 +633,11 @@ async function runDaemonInternal(env: Env, pause: RetryPause | undefined, modelP
         throw new DaemonFailure(signal.aborted || timeoutError(error) ? "provider_timeout" : "provider_unreachable");
       }
     }, modelPause);
+    let { response: llmResp } = await ask();
+    if ([400, 404].includes(llmResp.status) && settings.daemon_llm_model === PREVIEW_LLM_MODEL && !env.DAEMON_LLM_URL) {
+      settings = daemonSettings({ ...env, DAEMON_LLM_MODEL: DEFAULT_LLM_MODEL });
+      ({ response: llmResp } = await ask());
+    }
 
     // HTTP error bodies are provider diagnostics: never read or store them.
     // Model content from a successful response is the house's own output and may

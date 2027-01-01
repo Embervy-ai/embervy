@@ -57,7 +57,7 @@ import re
 import sys
 import subprocess
 from pathlib import Path
-from transcript_speech import TranscriptSpeech, strip_transcript_tags, user_speech
+from transcript_speech import TranscriptSpeech, strip_transcript_tags, user_speech, utf8_bytes
 
 EMBERVY_HOME = Path(os.environ.get("EMBERVY_HOME", "/opt/embervy"))
 # Use the shared data reader so a standalone bridge sees the same room as the exporter.
@@ -295,7 +295,7 @@ def render_message(message, state=None):
 
 def rendered_size(msgs):
     state = {}
-    return sum(len(render_message(m, state).encode("utf-8")) for m in msgs)
+    return sum(len(utf8_bytes(render_message(m, state))) for m in msgs)
 
 if BRIDGE_MODE == "turns" and BYTE_BUDGET > 0:
     while rendered_size(selected) > BYTE_BUDGET:
@@ -338,10 +338,13 @@ if BRIDGE_MODE == "sessions":
 
     output = render_sessions(turns)
     # Like turns mode, the newest turn always stays, even over budget.
-    while BYTE_BUDGET > 0 and len(turns) > 1 and len(output.encode("utf-8")) > BYTE_BUDGET:
+    while BYTE_BUDGET > 0 and len(turns) > 1 and len(utf8_bytes(output)) > BYTE_BUDGET:
         turns = turns[1:]
         output = render_sessions(turns)
     selected = [message for _, turn in turns for message in turn]
+
+# Half an emoji cannot be written as UTF-8, and the session would start without its bridge: a lone half becomes U+FFFD.
+output = output.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 
 out_path = Path(OUTPUT)
 out_path.parent.mkdir(parents=True, exist_ok=True)

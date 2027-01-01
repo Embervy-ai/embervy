@@ -39,6 +39,7 @@ import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
 import type { LiveTokensSnapshot } from "./live-tokens";
+import { NoteMarks, resultText } from "./note-marks";
 import { readPendingUploads, writePendingUploads, type PendingUpload } from "./pending-uploads";
 import { freshZoneCut } from "./fresh-zone";
 import { FlagHeldError, heldNotice, helperOutputHasStop, nativeFlagHold, nextStartOmission, previousHeld, missingMessagesLine, safeConversation, stoppedTool, undoLastCompletedTurn } from "./flag-hold";
@@ -162,7 +163,9 @@ const TEMPERATURE_RAW = (process.env.BRAIN_TEMPERATURE ?? "").trim();
 const TEMPERATURE_VALUE = Number(TEMPERATURE_RAW);
 const TEMPERATURE = TEMPERATURE_RAW && Number.isFinite(TEMPERATURE_VALUE) ? TEMPERATURE_VALUE : undefined;
 if (TEMPERATURE_RAW && TEMPERATURE === undefined) console.warn("brain: invalid BRAIN_TEMPERATURE ignored; using the provider default");
-const MAX_TOOL_HOPS = Number.parseInt(process.env.BRAIN_MAX_TOOL_HOPS ?? "12", 10);
+const configuredToolHops = Number.parseInt(process.env.BRAIN_MAX_TOOL_HOPS ?? "", 10);
+// Building something in the house takes dozens of requests; the limit only stops a loop.
+const MAX_TOOL_HOPS = configuredToolHops > 0 ? configuredToolHops : 100;
 const INLET_ENABLED = (process.env.BRAIN_INLET ?? "true").toLowerCase() === "true";
 // Keep each turn's retrieved context attached to its user message in later
 // requests. Otherwise that message changes shape after it was sent, the shared
@@ -210,7 +213,7 @@ export function bridgeShape(env: Record<string, string | undefined> = headEnviro
 const BRIDGE_NO_BRIDGE_MARKER = process.env.BRAIN_BRIDGE_NO_BRIDGE_MARKER ?? "";
 const SESSION_NAME_OVERRIDE = process.env.BRAIN_SESSION_NAME ?? "";
 const MIN_TURNS_FOR_UPLOAD = Math.max(1, Number.parseInt(process.env.BRAIN_MIN_TURNS_FOR_UPLOAD ?? "1", 10) || 1);
-const REQUEST_TIMEOUT_MIN = Number(process.env.BRAIN_REQUEST_TIMEOUT_MIN ?? "30");
+const REQUEST_TIMEOUT_MIN = Number.parseFloat(process.env.BRAIN_REQUEST_TIMEOUT_MIN ?? "") > 0 ? Number.parseFloat(process.env.BRAIN_REQUEST_TIMEOUT_MIN!) : 30;
 const SESSION_ARCHIVE_DIR = process.env.BRAIN_SESSION_ARCHIVE_DIR ?? join(LOG_DIR, "sessions");
 
 const STERILE = process.env.BRAIN_STERILE === "1";
@@ -330,6 +333,7 @@ const APP_BATCH_BYTES = inboxBatchBytes();
 const APP_CURSOR_FILE = join(STATE_DIR, "app-inbox-cursor.json");
 const MCP_CONFIG = process.env.BRAIN_MCP_CONFIG ?? "";
 const MCP_SERVERS = (process.env.BRAIN_MCP_SERVERS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const MCP_ONLY = process.env.BRAIN_MCP_ONLY === "1";
 const BROWSER_COMMAND = process.env.BRAIN_BROWSER_COMMAND ?? "";
 const APPROVAL_MODE = (process.env.BRAIN_APPROVAL ?? "off").toLowerCase();
 /** Off unless explicitly enabled, and never in a sterile instance. */
@@ -383,7 +387,7 @@ export interface PipeProfile {
 
 export function readPipeProfile(env: Record<string, string | undefined>, head?: HeadSpec): PipeProfile {
   const agy = head?.pipeKind === "agy";
-  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_LAZY_MCP", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
+  const keys = agy ? [...PIPE_WEB_KEYS, "BRAIN_AGY_HOUSE_TOOLS", "BRAIN_AGY_BIN", "BRAIN_AGY_CWD", "BRAIN_AGY_GEMINI_DIR", "BRAIN_AGY_APP_DATA_DIR", "BRAIN_AGY_AGENT", "BRAIN_AGY_AUTO_COMPACT_OVERRIDE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "BRAIN_AGY_MCP_RELAY", "BRAIN_AGY_LAZY_MCP", "BRAIN_AGY_HTTP_TIMEOUT_MS", "BRAIN_AGY_RELAY_DIR", "BRAIN_AGY_RELAY_RUNTIME", "BRAIN_AGY_RELAY_GROUP", "BRAIN_PIPE_MCP_CONFIG", "BRAIN_TOOL_RULES_FILE", "BRAIN_CONTEXT_FILE_MAX_BYTES", "BRAIN_NOTES_DIR", "BRAIN_NOTES_MAX_BYTES", "BRAIN_CLAUDE_SETTING_SOURCES"] : PIPE_PROFILE_KEYS;
   const selected = Object.fromEntries(keys.map((key) => [key, env[key]]));
   // For the reminder, unset means "0", not empty; /reload must notice that change.
   const stamps = Object.fromEntries(keys.map((key) => [key, createHash("sha256")
@@ -814,7 +818,7 @@ function logTurn(message: Message | Record<string, unknown>, fields: Record<stri
     ensureLogDirectory();
     const now = new Date();
     if (message.role === "assistant" && !speechIds.has(message)) speechIds.set(message, randomUUID());
-    appendFileSync(CONVERSATION_LOG, JSON.stringify({ ts: now.toISOString(), ...toolRecords.record(message), ...fields, ...(mailCalls.has(message) ? { mail_calls: mailCalls.get(message) } : {}), ...(speechIds.has(message) ? { speech_id: speechIds.get(message) } : {}), ...(syntheticInputs.has(message) ? { internal_input: true } : humanInputs.has(message) ? { human_input: true } : {}), ...(outreachTexts.has(message) ? { outreach_text: outreachTexts.get(message) } : {}) }) + "\n");
+    appendFileSync(CONVERSATION_LOG, JSON.stringify({ ts: now.toISOString(), ...toolRecords.record(message), ...fields, ...(mailCalls.has(message) ? { mail_calls: mailCalls.get(message) } : {}), ...(noteMarks.get(message)?.length ? { note_marks: noteMarks.get(message) } : {}), ...(speechIds.has(message) ? { speech_id: speechIds.get(message) } : {}), ...(syntheticInputs.has(message) ? { internal_input: true } : humanInputs.has(message) ? { human_input: true } : {}), ...(outreachTexts.has(message) ? { outreach_text: outreachTexts.get(message) } : {}) }) + "\n");
     noteLoggedAt(message, now.getTime());
     if ((message as any).flag_action === "held" || stoppedRecordMessages.has((message as any).provider_message)
       || (message.role === "tool" && (stoppedRecordTools.has((message as any).tool_call_id) || stoppedTool(message.content, (message as any).is_error !== false)))) sanitizeStoppedConversation();
@@ -849,7 +853,8 @@ function retainHeldConversation(state: RuntimeState, id: string, stage: import("
     flag_keep_completed: stage !== "first turn after a cut", flag_keep_user: keepUser });
   const records = readFileSync(CONVERSATION_LOG, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
   for (const record of safeConversation(records)) if (record.flag_turn === id && ["user", "assistant", "tool"].includes(record.role)) {
-    const message = { ...record, flag_at: record.flag_at ?? at };
+    // A pipe logs a tool result as a list of blocks; everything that reads the history expects text.
+    const message = { ...record, ...(Array.isArray(record.content) ? { content: resultText(record.content) } : {}), flag_at: record.flag_at ?? at };
     restoreInput(message, record);
     state.history.push(message);
   }
@@ -1180,7 +1185,14 @@ export function effortToolDef(): OpenAIToolDef {
 }
 
 function toolsForHead(state: RuntimeState, head: HeadSpec): OpenAIToolDef[] {
-  if (headEffortSupport(head).via === "request") return state.tools;
+  if (headEffortSupport(head).via === "request") {
+    if (!head.effortLevels?.length) return state.tools;
+    // The tool offers what this endpoint accepts, not Brain's usual five.
+    const levels = [...head.effortLevels, "default"];
+    return state.tools.map((tool) => tool.function.name !== "effort" ? tool : { ...tool, function: { ...tool.function,
+      description: tool.function.description?.replace(/low \| medium \| high \| xhigh \| max \| default/, levels.join(" | ")),
+      parameters: { type: "object", properties: { level: { type: "string", enum: levels } } } } });
+  }
   return state.tools.filter((tool) => tool.function.name !== "effort");
 }
 
@@ -1452,6 +1464,10 @@ const LOCAL_TOOL_NAMES = new Set([
 
 const mailCalls = new WeakMap<object, any[]>();
 const pipeMails = new WeakMap<HeadPipe, any[]>();
+// A pipe's tool calls live only in the log; the marks of a turn travel with its one message, like its mails.
+const noteMarks = new WeakMap<object, string[]>();
+const pipeNotes = new WeakMap<HeadPipe, { reader: NoteMarks; waiting: string[] }>();
+function takePipeNotes(pipe: HeadPipe): string[] { return pipeNotes.get(pipe)?.waiting.splice(0) ?? []; }
 const gatewayTexts = new WeakMap<Message, string>();
 const speechIds = new WeakMap<object, string>();
 
@@ -1705,6 +1721,16 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
   const records = resolveOutreachRecords(history.map(speechRecord));
   const speech = new Map(history.map((message, index) => [message, records[index]]));
   const archiveSpeech = (message: Message): string => outreachSpeech(speech.get(message)!);
+  const notes = new NoteMarks();
+  const placed = new Set<string>();
+  // Pipe turns bring their marks along; API turns still hold the calls themselves.
+  const marksOf = (message: Message): string[] => {
+    const own = notes.next(speech.get(message)!);
+    return [...(own ? [own] : []), ...(noteMarks.get(message) ?? [])].filter((mark) => {
+      const id = /^\[(obs\d+)/.exec(mark)?.[1] ?? mark;
+      return !placed.has(id) && Boolean(placed.add(id));
+    });
+  };
   if (style === "house") {
     const number = header.name.match(/(\d+(?:\.\d+)?)/)?.[1] ?? "0";
     let out = [
@@ -1717,18 +1743,31 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
       "KEY_MOMENTS=—",
       "DYNAMIC=—",
     ].join("\n") + "\n";
+    let spoken = false;
+    let early: string[] = [];
+    // A note belongs to what was said last before it was written; one written before the first word follows that word.
+    const placeNotes = (marks: string[] = []) => {
+      early.push(...marks);
+      if (!spoken) return;
+      for (const waiting of early) out += `\n${waiting}\n`;
+      early = [];
+    };
     for (const message of history) {
+      const marks = marksOf(message);
+      if (message.role === "tool") placeNotes(marks);
       if (message.role === "user") {
         const content = (message.content ?? "").trim();
         if (isHousePrompt(message, content)) continue;
         if (!content || isBridgeBlock(message, content)) continue;
         for (const block of splitArchiveUserBlocks(content, humanInputs.has(message), USER_NAME)) {
           out += `\n---\n\n**${block.speaker}**\n\n${block.content}\n`;
+          spoken = true;
         }
       } else if (message.role === "assistant") {
         const content = archiveSpeech(message);
-        if (content) out += `\n---\n\n**${WORKER_NAME}**\n\n${content}\n`;
+        if (content) { out += `\n---\n\n**${WORKER_NAME}**\n\n${content}\n`; spoken = true; }
       }
+      placeNotes(message.role === "tool" ? [] : marks);
     }
     return out;
   }
@@ -1745,7 +1784,15 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
     "---",
     "",
   ];
+  const opening = lines.length;
+  const early: string[] = [];
+  const placeNotes = (marks: string[] = []) => {
+    early.push(...marks);
+    if (lines.length > opening) for (const waiting of early.splice(0)) lines.push(waiting, "");
+  };
   for (const message of history) {
+    const marks = marksOf(message);
+    if (message.role === "tool") placeNotes(marks);
     if (message.role === "user") {
       const content = (message.content ?? "").trim();
       if (isHousePrompt(message, content)) continue;
@@ -1753,10 +1800,11 @@ export function historyToMarkdown(history: Message[], header: { name: string; da
       for (const block of splitArchiveUserBlocks(content, humanInputs.has(message), USER_NAME)) {
         lines.push(`**${block.speaker}**`, "", block.content, "");
       }
+      placeNotes(marks);
     } else if (message.role === "assistant") {
       const content = archiveSpeech(message);
-      if (!content) continue;
-      lines.push(`**${WORKER_NAME}**`, "", content, "");
+      if (content) lines.push(`**${WORKER_NAME}**`, "", content, "");
+      placeNotes(marks);
     }
   }
   return lines.join("\n");
@@ -2506,6 +2554,10 @@ export function headerEnrichEnv(head: HeadSpec, env: Record<string, string | und
     EMBERVY_ENRICH_ENDPOINT: head.name === "gpt" && head.transport === "pipe"
       ? `${head.endpoint.replace(/\/+$/, "")}/v1/chat/completions` : head.endpoint,
     EMBERVY_ENRICH_API_KEY: head.apiKey,
+    // Half the window leaves room for the answer. An own endpoint often reads far more slowly
+    // than a provider, and the cut waits only a short time for the header.
+    EMBERVY_ENRICH_TIMEOUT_S: "70",
+    EMBERVY_ENRICH_MAX_CHARS: String(Math.max(4_000, Math.min(head.name === "api" ? 150_000 : 480_000, Math.floor(head.contextWindow * 1.5)))),
   };
   if (head.name === "agy") {
     extra.EMBERVY_ENRICH_AGY_BIN = typeof head.pipeBinary === "string" ? head.pipeBinary : "";
@@ -2800,6 +2852,8 @@ async function archiveSessionLocked(state: RuntimeState, reason: string, strict:
 export function historyFromConversationLog(text: string): Message[] {
   const history: Message[] = [];
   let orphanSpeech: Message[] = [];
+  const orphanNotes = new NoteMarks();
+  const earlyNotes: string[] = [];
   const records = text.split("\n").flatMap((line) => {
     try { return [JSON.parse(line)]; } catch { return []; }
   });
@@ -2811,20 +2865,27 @@ export function historyFromConversationLog(text: string): Message[] {
         const message: Message = { role: "assistant", content: entry.content ?? null, tool_calls: entry.tool_calls };
         if (assistantSpeechText(message)) orphanSpeech.push(message);
       }
+      const mark = orphanNotes.next(entry), spoken = orphanSpeech.at(-1);
+      if (mark) earlyNotes.push(mark);
+      if (spoken && earlyNotes.length) noteMarks.set(spoken, [...(noteMarks.get(spoken) ?? []), ...earlyNotes.splice(0)]);
       continue;
     }
     if (entry.role !== "user" && entry.role !== "assistant" && entry.role !== "tool") continue;
-    const message: Message = { role: entry.role, content: typeof entry.content === "string" ? entry.content : entry.content == null ? null : JSON.stringify(entry.content) };
+    const message: Message = { role: entry.role, content: typeof entry.content === "string" ? entry.content : entry.content == null ? null : Array.isArray(entry.content) ? resultText(entry.content) || JSON.stringify(entry.content) : JSON.stringify(entry.content) };
     if (Array.isArray(entry.tool_calls)) message.tool_calls = entry.tool_calls;
     if (entry.tool_call_id) message.tool_call_id = entry.tool_call_id;
     if (entry.name) message.name = entry.name;
     restoreInput(message, entry);
     if (Array.isArray(entry.mail_calls)) mailCalls.set(message, entry.mail_calls);
+    if (Array.isArray(entry.note_marks)) noteMarks.set(message, entry.note_marks.filter((mark: unknown): mark is string => typeof mark === "string" && /^\[obs\d+(?: · [^\]\n]{1,240})?\]$/.test(mark)));
     if (typeof entry.outreach_text === "string") outreachTexts.set(message, entry.outreach_text);
     if (typeof entry.gateway_text === "string") gatewayTexts.set(message, entry.gateway_text);
-    if (entry.role === "assistant") orphanSpeech = [];
+    if (entry.role === "assistant") { orphanSpeech = []; earlyNotes.length = 0; }
     history.push(message);
   }
+  // Killed between the note and the reply: the mark goes to what was said last.
+  const last = orphanSpeech.at(-1) ?? history.at(-1);
+  if (last && earlyNotes.length) noteMarks.set(last, [...(noteMarks.get(last) ?? []), ...earlyNotes]);
   return [...history, ...orphanSpeech];
 }
 
@@ -3031,6 +3092,7 @@ async function approvalGate(name: string, args: Record<string, unknown>, display
 }
 
 export async function dispatchTool(name: string, args: Record<string, unknown>, state?: RuntimeState, displayName = name): Promise<string> {
+  if (MCP_ONLY && !state?.tools.some(tool => tool.function.name === name)) return "error: tool not available";
   const refusal = await approvalGate(name, args, displayName, state);
   if (refusal) return refusal;
   if (name === "effort" && state) return (await applyEffort(state, args?.level === undefined ? undefined : String(args.level), "agent")).text;
@@ -3613,6 +3675,7 @@ export function createHeadPipe(head: HeadSpec, options: PipeOptions, agy?: Pick<
     ...agy,
     env: Object.keys(head.pipeEnv).length ? { ...head.pipeEnv } : undefined,
     geminiDir: options.birthEnv?.BRAIN_AGY_GEMINI_DIR?.trim(), appDataDir: options.birthEnv?.BRAIN_AGY_APP_DATA_DIR?.trim(),
+    agent: options.birthEnv?.BRAIN_AGY_AGENT?.trim() || undefined,
     cwd: head.pipeCwd ?? HERE, binary: head.pipeBinary,
     systemPrompt: options.systemPrompt, model: head.model || undefined, effort: options.effort,
     mcpServers: agy?.mcpServers, logEvent: agy?.logEvent ?? options.logEvent,
@@ -3729,6 +3792,10 @@ async function ensurePipe(state: RuntimeState, head: HeadSpec, reason = "turn"):
     onCanonicalEvent: (event) => {
       const flagTurn = pipe.currentTurnIsSend() && activeRecordTurn ? activeRecordTurn.id : `${usagePipeId}:turn:${pipe.currentTurnNumber()}`;
       logTurn({ ...(event as unknown as Record<string, unknown>), origin: agy ? "agy_pipe" : "claude_pipe", flag_turn: flagTurn });
+      const notes = pipeNotes.get(pipe) ?? { reader: new NoteMarks(), waiting: [] };
+      pipeNotes.set(pipe, notes);
+      const mark = notes.reader.next(toolRecords.record(event as any));
+      if (mark) notes.waiting.push(mark);
       if (event.role === "assistant" && "tool_calls" in event) {
         for (const call of event.tool_calls) {
           if (isMailCall(call)) pendingMails.set(call.id, toolRecords.record({ tool_calls: [call] }).tool_calls[0]);
@@ -3889,6 +3956,7 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
     ...(head.pipeKind === "agy" ? { agy_tool_history: (result as import("./agy-pipe").AgySendResult).toolHistory } : {}) };
   lastTurnSpeech = { ...speech, message, deniedTools: denied };
   mailCalls.set(message, pipeMails.get(pipe)?.splice(0) ?? []);
+  noteMarks.set(message, takePipeNotes(pipe));
   outreachTexts.set(message, [...result.appReplyTexts, ...(result.roomTexts ?? []), ...(result.peerTexts ?? [])].filter(Boolean).join("\n\n").trim());
   state.history.push(message);
   logTurn(message, { via: "pipe", pipe_final_text: result.finalText ?? "" });
@@ -3904,7 +3972,11 @@ async function pipeTurn(state: RuntimeState, head: HeadSpec, userText: string, b
     if (state.pipe === pipe && pipe.isAlive()) await stopPipe(state, "agy_turn_bleed");
     state.pendingRebirth ??= "agy_turn_bleed";
   }
-  logEvent({ type: "assistant", via: "pipe", characters: answer.length, app_replies: result.appReplyTexts.length, app_replies_undelivered: result.undeliveredReplyTexts?.length ?? 0, last_hop: result.lastHopPromptTokens, result_index: result.resultIndex ?? null });
+  logEvent({ type: "assistant", via: "pipe", characters: answer.length, speech_id: speechIds.get(message),
+    // Claude reports no reason on older CLIs; an absent field stays absent.
+    finish_reason: (result as { stopReason?: string | null }).stopReason,
+    app_replies: result.appReplyTexts.length, app_replies_undelivered: result.undeliveredReplyTexts?.length ?? 0,
+    last_hop: result.lastHopPromptTokens, result_index: result.resultIndex ?? null });
   return answer;
 }
 
@@ -4076,6 +4148,7 @@ function onPipeSelfTurn(state: RuntimeState, pipe: HeadPipe, event: SelfTurnEven
     }
     const message: Message = Object.assign({ role: "assistant" as const, content: answer || "." }, { flag_turn: flagTurn, flag_at: new Date().toISOString(), flag_complete: true });
     mailCalls.set(message, pipeMails.get(pipe)?.splice(0) ?? []);
+    noteMarks.set(message, takePipeNotes(pipe));
     outreachTexts.set(message, [...result.appReplyTexts, ...(result.roomTexts ?? []), ...(result.peerTexts ?? [])].filter(Boolean).join("\n\n").trim());
     state.history.push(message);
     logTurn(message, { self_turn: event.kind, via: "pipe", pipe_final_text: result.finalText ?? "" });
@@ -4425,7 +4498,8 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
       if (!choice.message.tool_calls?.length) {
         const answer = choice.message.content ?? "";
         ending = answer;
-        logEvent({ type: "assistant", characters: answer.length });
+        logEvent({ type: "assistant", characters: answer.length, speech_id: speechIds.get(choice.message),
+          finish_reason: choice.finish_reason ?? null });
         return answer;
       }
       for (const toolCall of choice.message.tool_calls) {
@@ -4462,14 +4536,35 @@ async function apiTurn(state: RuntimeState, head: HeadSpec, preparedContext: Pre
       }
     }
 
+    logEvent({ type: "tool_hop_limit", hops: MAX_TOOL_HOPS });
+    // One last request without tools: the agent says itself where it stands. The person never
+    // gets a program's sentence as if the agent had written it.
+    let closing = "", closingFinish: string | null = null;
+    try {
+      const asked: Message = { role: "user", content: `[system] This turn has used its ${MAX_TOOL_HOPS} model requests. Say briefly where you stand and what is left; you can go on in the next turn.` };
+      const projected = projectForHead([...messages, asked], head.model, Boolean(state.drift?.substrateDrift));
+      const response = await chatRequest(head.model, images.request(projected.messages, messages), toolsForHead(state, head), head, "none", requestEffort(head, state.effort), usageSource, images);
+      const choice = response.choices?.[0];
+      if (choice?.message?.tool_calls?.length) throw new Error("the model asked for a tool again");
+      closing = (choice?.message?.content ?? "").trim();
+      closingFinish = choice?.finish_reason ?? null;
+      state.totalPromptTokens += response.usage?.prompt_tokens ?? 0;
+      state.totalCompletionTokens += response.usage?.completion_tokens ?? 0;
+      afterModelAnswer(state, head, response.model, response.usage?.prompt_tokens ?? estimatePromptTokens(messages), null);
+    } catch (error) { logEvent({ type: "tool_hop_limit_closing_failed", error: String(error).slice(0, 200) }); }
     const note = `(Tool-call limit reached after ${MAX_TOOL_HOPS} model requests. The saved state is ready for the next turn.)`;
-    const limitMessage: Message = { role: "assistant", content: note };
-    gatewayMessage = limitMessage;
+    const limitMessage: Message = { role: "assistant", content: closing || note };
     state.history.push(limitMessage);
     logTurn(limitMessage);
-    logEvent({ type: "tool_hop_limit", hops: MAX_TOOL_HOPS });
-    ending = note;
-    return note;
+    if (closing) {
+      gatewayMessage = limitMessage;
+      // Asked for without tools, it can reach the person only this way, even after an earlier reply.
+      // Rooms and other houses have their own way; a word-for-word repeat is not sent twice.
+      if (!roomTurn && !peerTurn && !apiReplies.delivered.some((text) => text.trim() === closing)) lastTurnSpeech.replied = false;
+      logEvent({ type: "assistant", characters: closing.length, speech_id: speechIds.get(limitMessage), finish_reason: "tool_limit", model_finish_reason: closingFinish });
+    }
+    ending = closing;
+    return closing || note;
   } finally {
     if (!contextCommitted && contextIndex >= 0) {
       if (hadInletBlock) state.inletBlocks[contextIndex] = prevInletBlock!;
@@ -5070,9 +5165,10 @@ export async function applyEffort(state: RuntimeState, raw: string | undefined, 
       return { ok: true, text: `effort = ${level ?? "default"} — thought_level applied` };
     } catch (error) { return { ok: false, text: `effort refused: ${String(error)}` }; }
   }
-  const extra = catalogEffortLevels(currentHead(state));
+  const named = currentHead(state).name === "api" ? currentHead(state).effortLevels : undefined;
+  const extra = named ?? catalogEffortLevels(currentHead(state));
   const parsed = parseEffort(raw, extra);
-  if (!parsed) return { ok: false, text: `effort: unknown level '${String(raw).trim()}' — ${[...new Set(["low", "medium", "high", "xhigh", "max", ...extra])].join("|")}|default` };
+  if (!parsed || (named?.length && parsed !== "default" && !named.includes(parsed))) return { ok: false, text: `effort: unknown level '${String(raw).trim()}' — ${[...new Set([...(named?.length ? [] : ["low", "medium", "high", "xhigh", "max"]), ...extra])].join("|")}|default` };
   const level = parsed === "default" ? null : parsed;
   const shown = level ?? "default";
   const previous = state.effort ?? null;
@@ -6337,7 +6433,7 @@ async function main(): Promise<void> {
   if (!memoryTools.length) startupFallback("memory-tools", "Memory tools are unavailable", "The agent cannot look up or save long-term memories through memory tools.", "Check BRAIN_MEMORY_URL and BRAIN_MEMORY_API_KEY, then restore the memory service.");
   // The chronicle is read through the memory service's recall tool; no tool carries the chronicle's own name.
   if (!memoryTools.some((tool) => tool.function.name === "recall")) startupFallback("chronicle", "Chronicle is unavailable", "The agent cannot read the chronicle of its past sessions.", "Restore the chronicle tool in the memory service and check BRAIN_MEMORY_URL.");
-  const tools = [...memoryTools, ...localToolDefs()];
+  const tools = MCP_ONLY ? [] : [...memoryTools, ...localToolDefs()];
   const state = makeInitialState(tools);
   const selected = loadHeadState(HEAD_FILE, process.env);
   state.head = selected.head;

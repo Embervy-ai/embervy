@@ -28,7 +28,7 @@ import { envValue, MEMORY_IMAGE_PATH, MEMORY_VIDEO_PATH } from "../../scripts/le
 
 const MEMORY_VERSION = "0.3.0";
 // Kept in sync with the root VERSION by product-guards.test.ts.
-export const PRODUCT_VERSION = "1.1.0";
+export const PRODUCT_VERSION = "1.1.1";
 
 
 export interface Env {
@@ -122,7 +122,7 @@ const TOOLS = [
   {
     name: "write",
     description:
-      "Write a new event into events_hot. Universal insert for observation, relation, entity, journal, todo, goal. The kind parameter discriminates. Journals and goals are NEVER embedded (inner space). Other kinds are embedded into Vectorize. Canon facts: tag 'canon:<key>' (e.g. canon:birthday, canon:employer) + entity — a new stamp with the same (entity, key) REPLACES the old one automatically: the old entry is kept and superseded, never deleted. A key names exactly one fact: two facts about the same person (for example a contract and the hours actually worked) need two keys and two entries, or rewriting one replaces the other. Phrase facts invariantly (date of birth, not age).",
+      "Write a new event into events_hot. Universal insert for observation, relation, entity, journal, todo, goal. The kind parameter discriminates. Journals and goals are NEVER embedded (inner space). Other kinds are embedded into Vectorize. Canon facts: tag 'canon:<key>' (e.g. canon:birthday, canon:employer) + entity — a new stamp with the same (entity, key) REPLACES the old one automatically: the old entry is kept and superseded, never deleted. A key names exactly one fact: two facts about the same person (for example a contract and the hours actually worked) need two keys and two entries, or rewriting one replaces the other. Phrase facts invariantly (date of birth, not age). An observation leaves a mark in the archive at the place where it was written, named by its first words; a few words that name the finding, then a colon, make a good start.",
     inputSchema: {
       type: "object",
       properties: {
@@ -254,7 +254,7 @@ const TOOLS = [
   {
     name: "find",
     description:
-      "Search hot memory (events_hot) and optional archive, load full entries by ID, or enumerate chronologically. Hybrid (vector+keyword) uses a fair per-hit text budget (short hits in full; long todos/entries as query-focused excerpts + ID, no duplicate JSON by default). Use event_id/event_ids to load full untruncated entries on demand, or mode='enumerate' with from/to/entity/kind/query + cursor for complete chronological listing.",
+      "Search hot memory (events_hot) and optional archive, load full entries by ID, or enumerate chronologically. Hybrid (vector+keyword) uses a fair per-hit text budget (short hits in full; long todos/entries as query-focused excerpts + ID, no duplicate JSON by default). Use event_id/event_ids to load full untruncated entries on demand, or mode='enumerate' with from/to/entity/kind/query + cursor for complete chronological listing. A search returns the best matches, never all of them: for an overview, a summary, an order of events or 'how often', enumerate instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -293,7 +293,7 @@ const TOOLS = [
   {
     name: "recall",
     description:
-      "Long-term chronicle (RAG): relevance search (mode='search', default, optional from/to date filter), complete chronological enumeration with pagination and deduplication (mode='enumerate'), or load a specific full chunk on demand (chunk_id='Session_12.md#4', optional neighbors=true).",
+      "Long-term chronicle (RAG): relevance search (mode='search', default, optional from/to date filter), complete chronological enumeration with pagination and deduplication (mode='enumerate'), or load a specific full chunk on demand (chunk_id='Session_12.md#4', optional neighbors=true). A search returns the best matches, never all of them: for an overview, a summary, an order of events or 'how often', enumerate the period instead (from/to with dedupe='session' gives one line per session), then load the passages you need.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2466,12 +2466,22 @@ async function recallEnumerate(env: Env, args: any) {
       const empty = it.chunk_id === null ? " [0 chunks]" : "";
       const dt = it.date ? ` ${it.date}` : "";
       const snip = it.snippet ? ` — ${it.snippet}` : "";
-      return `- [${it.source}]${dt}${cnt}${empty}${snip}`;
+      const notes = Array.isArray(it.notes) ? it.notes.map((note: unknown) => `\n    ${String(note)}`).join("") : "";
+      return `- [${it.source}]${dt}${cnt}${empty}${snip}${notes}`;
     })
     .join("\n");
-  const text = items.length ? `${head}${hint}\n\n${lines}` : head;
+  const noteHint = items.some((it) => Array.isArray(it.notes) && it.notes.length) ? NOTE_HINT : data.notes_unavailable ? "\n(The marks of your own notes could not be read this time.)" : "";
+  const text = items.length ? `${head}${hint}${noteHint}\n\n${lines}` : head;
   if (args.include_json === true) return jsonText(text, data);
   return { content: [{ type: "text", text }] };
+}
+
+const NOTE_HINT = "\n(obsN = what you noted yourself at that point; the whole entry: find(event_ids=[N]))";
+
+/** Marks behind the cut would be lost, and they name what the agent noted at this very place. */
+export function hiddenNoteMarks(raw: string, shown: string): string[] {
+  const marks = raw.match(/^\[obs\d+(?: · [^\]\n]{1,240})?\]$/gm) ?? [];
+  return [...new Set(marks)].filter((mark) => !shown.includes(mark));
 }
 
 async function toolRecall(env: Env, args: any) {
@@ -2489,12 +2499,14 @@ async function toolRecall(env: Env, args: any) {
       const body = raw.length > 900
         ? `${raw.slice(0, safeEnd(raw, 900))}…\n  [truncated — full chunk: recall(chunk_id="${h.source}")]`
         : raw;
-      return `[${i + 1}] ${h.source ?? ""}${dt} (${(h.score ?? 0).toFixed(2)})\n${body}`;
+      const hidden = raw.length > 900 ? hiddenNoteMarks(raw, body).map((mark) => `\n  ${mark}`).join("") : "";
+      return `[${i + 1}] ${h.source ?? ""}${dt} (${(h.score ?? 0).toFixed(2)})\n${body}${hidden}`;
     })
     .join("\n\n");
+  const noteHint = /^\s*\[obs\d+(?: · |\])/m.test(lines) ? NOTE_HINT : "";
   // The archive reads "Session 97" as one session; without this line an empty answer looks like "never discussed".
   const only = session ? ` in ${session} only${hits.length ? "" : " (the query names that session; leave the number out to search everything)"}` : "";
-  const text = `RAG recall: ${hits.length} hits${only}\n\n${lines}`;
+  const text = `RAG recall: ${hits.length} hits${only}${noteHint}\n\n${lines}`;
   if (args.include_json === true) return jsonText(text, { hits });
   return { content: [{ type: "text", text }] };
 }
